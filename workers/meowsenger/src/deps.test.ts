@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { prodDeps } from "./deps";
+import { prodDeps, jwksCachingFetch } from "./deps";
 import type { Env } from "./types";
 
 // Minimal fake D1Database: prodDeps only needs d1Client(env.DB) to construct an
@@ -24,10 +24,22 @@ describe("prodDeps", () => {
     const deps = prodDeps(env);
     expect(deps.auth()).toBe(deps.auth());
   });
-  it("shares one auth client across requests (JWKS cache), rebuilt when an env value changes", () => {
-    const a = prodDeps(env).auth();
-    expect(prodDeps({ ...env }).auth()).toBe(a);
-    expect(prodDeps({ ...env, OIDC_CLIENT_SECRET: "rotated" } as Env).auth()).not.toBe(a);
+  it("auth clients are per request (no shared in-flight promise)", () => {
+    expect(prodDeps(env).auth()).not.toBe(prodDeps(env).auth());
+  });
+  it("jwksCachingFetch serves the last good JWKS within the TTL, refetches after it, never caches junk or other URLs", async () => {
+    let t = 0, calls = 0, body = JSON.stringify({ keys: [{ kid: "a", kty: "EC" }] });
+    const f = jwksCachingFetch((async () => { calls++; return new Response(body); }) as unknown as typeof fetch, () => t);
+    const u = "https://iss/jwks";
+    expect(await (await f(u)).text()).toBe(body);
+    expect(await (await f(u)).text()).toBe(body);
+    expect(calls).toBe(1);
+    t = 61_000; await f(u);
+    expect(calls).toBe(2);
+    await f("https://iss/token"); await f("https://iss/token");
+    expect(calls).toBe(4);
+    body = "<html>"; t = 200_000; await f(u); await f(u);
+    expect(calls).toBe(6); // junk was not cached
   });
   it("newId() returns a non-empty base64url string", () => {
     const id = prodDeps(env).newId();

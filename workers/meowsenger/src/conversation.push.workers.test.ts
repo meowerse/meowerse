@@ -176,6 +176,19 @@ describe("Conversation offline push decision", () => {
     expect(decisionLogs()).toEqual(["push_decision targets=0 active_excluded=0", "push_decision targets=1 active_excluded=0"]);
   });
 
+  it("(e2) a push a visible window swallowed does not debounce the first push after that user goes away", async () => {
+    const c = newChat(); await seed(c, ["sender", "rcpt"], ["rcpt"]); await configureVapid(c);
+    const sender = await connect(c, "sender");
+    const rcpt = await connect(c, "rcpt"); // visible: the push is sent, its SW withholds the toast
+    await send(sender, "first");
+    await vi.waitFor(() => expect(pushCalls()).toHaveLength(1));
+    const away = waitFor(sender, (t) => t.includes('"presence"') && t.includes('"away":true'));
+    rcpt.send(JSON.stringify({ type: "away", away: true }));
+    await away;
+    await send(sender, "second"); // well inside the 30 s window
+    await vi.waitFor(() => expect(pushCalls()).toHaveLength(2));
+  });
+
   it("(f) with targets, the debounce still coalesces a burst", async () => {
     const c = newChat(); await seed(c, ["sender", "rcpt"], ["rcpt"]); await configureVapid(c);
     const sender = await connect(c, "sender");

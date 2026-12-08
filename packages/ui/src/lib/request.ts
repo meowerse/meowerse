@@ -12,10 +12,12 @@ async function body(res: Response): Promise<unknown> {
   try { return await res.json(); } catch { return null; }
 }
 
-/** `Retry-After` as delta-seconds only (what the Meowsenger worker emits); an HTTP-date is ignored. */
+/** Client-side ceiling for a server `Retry-After` floor: a proxy's huge value must not stall a retry loop (or overflow setTimeout). */
+export const MAX_RETRY_AFTER_MS = 60_000;
+/** `Retry-After` as delta-seconds only (what the Meowsenger worker emits; an HTTP-date is ignored), capped at MAX_RETRY_AFTER_MS. */
 function retryAfter(res: Response): { retryAfterMs?: number } {
   const v = res.headers?.get("Retry-After");
-  return v && /^\d+$/.test(v.trim()) ? { retryAfterMs: Number(v) * 1000 } : {};
+  return v && /^\d+$/.test(v.trim()) ? { retryAfterMs: Math.min(MAX_RETRY_AFTER_MS, Number(v) * 1000) } : {};
 }
 
 /** fetch with a timeout, credentials, `res.ok` checks and a typed result — never throws. */

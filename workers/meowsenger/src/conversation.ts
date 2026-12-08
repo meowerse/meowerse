@@ -551,10 +551,11 @@ export class Conversation extends DurableObject<Env> {
     // the critical path — a failed write is non-fatal), then tell peers "seen".
     if (msg.type === "read") {
       // The cursor is a SERVER timestamp: a client value (device clock, an optimistic bubble's
-      // Date.now()) is clamped to the newest message in this room, so a fast clock can never
-      // park last_read_at in the future (which would hide later unread + stall the seen tick).
-      const newest = Number(this.ctx.storage.sql.exec("SELECT MAX(created_at) AS m FROM messages").toArray()[0]?.m ?? 0);
-      const upTo = Math.min(Number(msg.upTo) || 0, newest);
+      // Date.now()) is clamped to server "now", so a fast clock can never park last_read_at in the
+      // future (which would hide later unread + stall the seen tick). "now", not the newest row:
+      // chats.last_activity never moves back when a tombstone is hard-purged, so a newest-row clamp
+      // could leave a chat unread forever; every later message is created at >= now.
+      const upTo = Math.min(Number(msg.upTo) || 0, Date.now());
       if (upTo <= 0) return;
       this.queueRead(att.chatId, att.userId, upTo);
       this.broadcast({ type: "read_receipt", userId: att.userId, upTo }, ws);
@@ -564,7 +565,8 @@ export class Conversation extends DurableObject<Env> {
     // user's DERIVED status (away iff ALL their sockets are away). Peers-only.
     if (msg.type === "away") {
       ws.serializeAttachment({ ...att, away: !!msg.away });
-      if (!msg.away) this.lastPush.delete(att.userId); // back on screen → reset their push window
+      // ANY visibility change resets their push window: a push a visible window swallowed (its SW withholds the toast) must not debounce the first push after they go away.
+      this.lastPush.delete(att.userId);
       this.broadcast({ type: "presence", userId: att.userId, online: true, away: this.awayUsers().includes(att.userId) }, ws);
       return;
     }
@@ -1384,12 +1386,14 @@ export class Conversation extends DurableObject<Env> {
     const key = clientId && TEMP_ID_RE.test(clientId) ? `fwd:${clientId}` : undefined;
     if (key) {
       const hit = this.ctx.storage.sql
-        .exec(
-          "SELECT d.message_id AS id FROM send_dedupe d JOIN messages m ON m.id = d.message_id WHERE d.sender_id = ? AND d.temp_id = ? AND d.created_at >= ?",
-          senderId, key, Date.now() - DEDUPE_TTL_MS,
-        )
+        .exec("SELECT message_id FROM send_dedupe WHERE sender_id = ? AND temp_id = ? AND created_at >= ?", senderId, key, Date.now() - DEDUPE_TTL_MS)
         .toArray()[0];
-      if (hit) return String(hit.id);
+      if (hit) {
+        const live = this.ctx.storage.sql.exec("SELECT 1 AS n FROM messages WHERE id = ?", String(hit.message_id)).toArray()[0];
+        if (live) return String(hit.message_id);
+        // The original was purged: drop the stale key so the fresh insert below records its own.
+        this.ctx.storage.sql.exec("DELETE FROM send_dedupe WHERE sender_id = ? AND temp_id = ?", senderId, key);
+      }
     }
     if (this.isAppendRateLimited(senderId)) throw new Error("rate_limited");
     return this.insertAndBroadcast(senderId, chatId, body, { forwarded, tempId: key });

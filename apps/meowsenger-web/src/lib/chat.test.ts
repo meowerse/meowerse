@@ -691,15 +691,26 @@ describe("forwardMessages", () => {
     vi.stubGlobal("fetch", vi.fn(async () => { throw new Error("offline"); }));
     expect(await forwardMessages(BASE, "t1", ["x"])).toEqual({ error: "network" });
   });
-  it("sends an empty messages array when given no bodies", async () => {
+  it("sends nothing for no bodies", async () => {
     const mock = stubFetch({ forwarded: 0 });
     expect(await forwardMessages(BASE, "t1", [])).toEqual({ forwarded: 0 });
-    expect(mock).toHaveBeenCalledWith(`${BASE}/api/chats/t1/forward`, {
-      method: "POST",
-      credentials: "include",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ messages: [] }),
-    });
+    expect(mock).not.toHaveBeenCalled();
+  });
+  it("chunks a long selection into requests of at most 20 (none silently dropped), summing the counts", async () => {
+    const sizes: number[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_u: string, init: { body: string }) => {
+      const n = (JSON.parse(init.body) as { messages: unknown[] }).messages.length;
+      sizes.push(n);
+      return new Response(JSON.stringify({ forwarded: n }));
+    }));
+    expect(await forwardMessages(BASE, "t1", Array.from({ length: 45 }, (_, i) => `m${i}`))).toEqual({ forwarded: 45 });
+    expect(sizes).toEqual([20, 20, 5]);
+  });
+  it("stops at the first refused chunk and reports what was forwarded so far with the error", async () => {
+    let n = 0;
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(++n === 1 ? { forwarded: 20 } : { error: "rate_limited", forwarded: 3 }), { status: n === 1 ? 200 : 429 })));
+    expect(await forwardMessages(BASE, "t1", Array.from({ length: 45 }, (_, i) => `m${i}`))).toEqual({ forwarded: 23, error: "rate_limited" });
+    expect(n).toBe(2);
   });
   it("surfaces a 403 error code (forbidden / read_only)", async () => {
     stubFetch({ error: "read_only" });

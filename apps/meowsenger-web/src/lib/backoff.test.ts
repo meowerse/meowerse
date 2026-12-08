@@ -44,6 +44,9 @@ describe("Retry-After", () => {
     expect(retryDelay(0, () => 0, 60_000)).toBe(60_000);
     expect(retryDelay(0, () => 0)).toBe(500);
   });
+  it("a floor above 60 s is capped there", () => {
+    expect(retryDelay(0, () => 0, 3_600_000)).toBe(60_000);
+  });
   it("retryAfterOf reads only an http failure's value", () => {
     expect(retryAfterOf({ ok: false, error: { kind: "http", retryAfterMs: 10_000 } })).toBe(10_000);
     expect(retryAfterOf({ ok: false, error: { kind: "network" } })).toBeUndefined();

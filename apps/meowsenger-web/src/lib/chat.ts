@@ -789,6 +789,9 @@ export async function setPrivacy(
 
 // ---- Slice 8: forward messages ---------------------------------------------
 
+/** The worker's per-request forward cap (handleForward). */
+const FORWARD_BATCH = 20;
+
 /**
  * POST /api/chats/:id/forward { messages:[{body}] } — forward one or more message
  * bodies into a target chat. The caller must be a member of the target (a channel
@@ -804,22 +807,31 @@ export async function forwardMessages(
   targetId: string,
   bodies: string[],
 ): Promise<{ forwarded?: number; error?: string }> {
-  // One id per message, minted once per call and reused by the retry: the server returns the
-  // original rows for a repeated id, so a lost response never duplicates the batch.
-  const payload = JSON.stringify({ messages: bodies.map((body) => ({ body, id: `f-${crypto.randomUUID()}` })) });
-  for (let attempt = 0; ; attempt++) {
-    try {
-      const r = await fetch(`${base}/api/chats/${encodeURIComponent(targetId)}/forward`, {
-        method: "POST",
-        credentials: "include",
-        headers: { "Content-Type": "application/json" },
-        body: payload,
-      });
-      return (await r.json()) as { forwarded?: number; error?: string };
-    } catch {
-      if (attempt >= 1) return { error: "network" };
+  // The server refuses a batch over FORWARD_BATCH (nothing is silently truncated), so a longer
+  // selection goes out in sequential chunks. One id per message, minted once per chunk and reused
+  // by its retry: the server returns the original rows for a repeated id, so a lost response
+  // never duplicates a chunk.
+  let total = 0;
+  for (let i = 0; i < bodies.length; i += FORWARD_BATCH) {
+    const payload = JSON.stringify({ messages: bodies.slice(i, i + FORWARD_BATCH).map((body) => ({ body, id: `f-${crypto.randomUUID()}` })) });
+    let out: { forwarded?: number; error?: string } | null = null;
+    for (let attempt = 0; out === null; attempt++) {
+      try {
+        const r = await fetch(`${base}/api/chats/${encodeURIComponent(targetId)}/forward`, {
+          method: "POST",
+          credentials: "include",
+          headers: { "Content-Type": "application/json" },
+          body: payload,
+        });
+        out = (await r.json()) as { forwarded?: number; error?: string };
+      } catch {
+        if (attempt >= 1) out = { error: "network" };
+      }
     }
+    total += out.forwarded ?? 0;
+    if (out.error) return total > 0 ? { forwarded: total, error: out.error } : { error: out.error };
   }
+  return { forwarded: total };
 }
 
 // ---- Slice 9: within-chat search + account deletion ------------------------

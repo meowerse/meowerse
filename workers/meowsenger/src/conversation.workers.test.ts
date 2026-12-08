@@ -419,11 +419,14 @@ describe("Conversation DO", () => {
     const wa = await connect("cclamp", "u1");
     const wb = await connect("cclamp", "u2");
     const peerGot = waitFor(wb, (t) => t.includes("read_receipt") && t.includes('"u1"'));
-    wa.send(JSON.stringify({ type: "read", upTo: Date.now() + 600_000 })); // device clock 10 min fast
-    expect(JSON.parse(await peerGot)).toMatchObject({ type: "read_receipt", upTo: 3000 });
+    const t0 = Date.now();
+    wa.send(JSON.stringify({ type: "read", upTo: t0 + 600_000 })); // device clock 10 min fast
+    const receipt = JSON.parse(await peerGot) as { upTo: number };
+    expect(receipt.upTo).toBeGreaterThanOrEqual(t0);
+    expect(receipt.upTo).toBeLessThan(t0 + 60_000); // server now, never the device's future
     await vi.waitFor(async () => {
       const r = await DB.prepare("SELECT last_read_at FROM chat_members WHERE chat_id = ? AND user_id = ?").bind("cclamp", "u1").first<{ last_read_at: number | null }>();
-      expect(r?.last_read_at).toBe(3000);
+      expect(r?.last_read_at).toBe(receipt.upTo);
     });
     wa.close();
     wb.close();
@@ -805,6 +808,31 @@ describe("Conversation DO", () => {
     const rows = await s.historyFor("cfwdid", null);
     expect(rows.filter((m) => m.body === "fwd once")).toHaveLength(1);
     expect(rows).toHaveLength(3);
+  });
+
+  it("a stale forward key (original purged) is dropped and the fresh insert records its own, so the retry stays idempotent", async () => {
+    await seedChat("cfwdstale");
+    const s = stub("cfwdstale");
+    const a = await s.appendMessage("cfwdstale", "u1", "x", true, "f-9");
+    await runInDurableObject(s, async (_i: Conversation, ctx: DurableObjectState) => { ctx.storage.sql.exec("DELETE FROM messages WHERE id = ?", a); });
+    const b = await s.appendMessage("cfwdstale", "u1", "x", true, "f-9");
+    expect(b).not.toBe(a);
+    expect(await s.appendMessage("cfwdstale", "u1", "x", true, "f-9")).toBe(b);
+    expect(await s.historyFor("cfwdstale", null)).toHaveLength(1);
+  });
+
+  it("read cursor is not clamped below last_activity after the newest row is gone (no stuck unread)", async () => {
+    await seedChat("cstuck");
+    await seedChatMember("cstuck", "u1", 0);
+    await seedMessage("cstuck", "m-old", 500); // the newer tombstone was purged: newest row is 500
+    const wa = await connect("cstuck", "u1");
+    const upTo = Date.now() - 1000; // a legit client cursor later than every remaining row
+    wa.send(JSON.stringify({ type: "read", upTo }));
+    await vi.waitFor(async () => {
+      const r = await DB.prepare("SELECT last_read_at FROM chat_members WHERE chat_id = ? AND user_id = ?").bind("cstuck", "u1").first<{ last_read_at: number | null }>();
+      expect(r?.last_read_at).toBe(upTo);
+    });
+    wa.close();
   });
 
   it("re-ack replay flood is metered: past REACK_MAX lookups the frames are dropped, not answered", async () => {
