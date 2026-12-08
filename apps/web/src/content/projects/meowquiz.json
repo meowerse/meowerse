@@ -1,0 +1,35 @@
+{
+  "name": "meowquiz",
+  "order": 7,
+  "service": false,
+  "summary": "A team quiz in Russian that keeps everything on your own device.",
+  "what": [
+    "A quiz for teams, in Russian: make questions, run a round and see the results.",
+    "No account is needed. Your quizzes and results stay in your browser, or in a portable folder on your computer on desktop.",
+    "It keeps working offline once it has loaded."
+  ],
+  "how": [
+    "Quizzes are stored in the browser (IndexedDB) or in a local folder you pick; nothing is sent to a server.",
+    "A service worker keeps the app's own files so it opens without a network.",
+    "Static assets served from Cloudflare Workers, with no analytics and no third-party scripts."
+  ],
+  "diagram": {
+    "label": "Everything stays local: the app loads once, then runs from your browser, with quizzes kept on your device.",
+    "steps": [
+      { "title": "static app", "note": "served from the edge" },
+      { "title": "service worker", "note": "keeps it for offline use" },
+      { "title": "your device", "note": "browser storage or a folder" }
+    ]
+  },
+  "facts": [
+    { "k": "language", "v": "Russian" },
+    { "k": "data", "v": "stays in your browser or a local folder" },
+    { "k": "accounts", "v": "none" },
+    { "k": "hosting", "v": "Cloudflare Workers (static assets)" }
+  ],
+  "status": { "kind": "static", "state": "info", "text": "runs on your own device: there's no server to check" },
+  "links": [
+    { "label": "open meowquiz", "href": "https://quiz.alxnko.dev/" },
+    { "label": "source", "href": "https://github.com/meowerse/meowquiz" }
+  ]
+}

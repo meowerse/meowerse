@@ -7,7 +7,7 @@ import { APP_KINDS, CONTACTS, PARTNERS, POLICY_VERSION, SCOPES } from "../lib/le
 <Layout title="privacy · meowerse" wide>
   <div class="mw-prose">
     <h1>privacy policy</h1>
-    <p class="mw-muted">One page for every meowerse service: meow.alxnko.dev, alxnko.dev, meowerse accounts (auth), Meowsenger, meow-sim and the Minecraft server. Version {POLICY_VERSION}.</p>
+    <p class="mw-muted">One page for every meowerse service: meow.alxnko.dev, alxnko.dev, meowerse accounts (auth), Meowsenger, MeowQuiz and the Minecraft server. Version {POLICY_VERSION}.</p>
 
     <!-- The joke is an aside, shown once, followed at once by the punchline and the real list. Never a disclosure. -->
     <aside class="joke" aria-label="a joke, followed by the truth">
@@ -68,10 +68,11 @@ import { APP_KINDS, CONTACTS, PARTNERS, POLICY_VERSION, SCOPES } from "../lib/le
       </ul>
     </Card>
 
-    <Card title="meow-sim (sim.alxnko.dev)">
+    <Card title="MeowQuiz (quiz.alxnko.dev)">
       <ul>
-        <li>A read-only spectator view: no account and no cookies. The server streams public simulation state and accepts only your map viewport.</li>
-        <li>It keeps your connection address in memory only while you are connected, to limit connections per address; a refused connection can write that address to the server's log. Nothing about you is written to a database.</li>
+        <li>A team quiz in Russian. No account, no cookies, no analytics and no third-party scripts. The quizzes you make and your results are stored only in your browser (IndexedDB), or in a portable folder on your own computer if you choose one on desktop. Nothing is sent to our servers and we keep no quizzes.</li>
+        <li>It works offline through a service worker, which keeps a copy of the app's own files in your browser. Clearing your browser's site data removes everything it stored.</li>
+        <li>Cloudflare serves the app (static files on Workers) and sees each request, as in the table.</li>
       </ul>
     </Card>
 

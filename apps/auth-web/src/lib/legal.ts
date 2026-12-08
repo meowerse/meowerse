@@ -4,7 +4,7 @@
 // plugins/faststats/config.properties submitErrors=false (NexusCore 2.1.8 decompiled for the payload); AuthMe
 // sessions.enabled=false; cron "17 4 * * * mc-log-retention --apply" (source: minicraft/go-live/mc-log-retention)
 // deletes rotated logs older than 30 days and trims plugins/AuthMe/authme.log to its last 30 days.
-export const POLICY_VERSION = "v5, 2026-11-26";
+export const POLICY_VERSION = "v6, 2026-12-08";
 
 export const CONTACTS = {
   privacy: "privacy@alxnko.dev",
@@ -32,14 +32,14 @@ export const PARTNERS: readonly Partner[] = [
   { partner: "Turso", why: "stores the meowerse accounts database (region: AWS eu-west-1, Ireland)", gets: "your account: username, display name, avatar link, password hash, Telegram link, any old recovery-code hashes, sessions, app consents, the security audit log (truncated IP, browser hash) and abuse-counter hashes", when: "if you have an account" },
   { partner: "Telegram", why: "optional sign-in, and our Telegram bot", gets: "we RECEIVE your Telegram ID, username, name and photo from Telegram when you use Telegram login. Telegram receives your use of our bot. Our public /avatar/<account id> address also fetches your current Telegram photo from Telegram on demand and serves it to anyone who has your account ID", when: "only if you use Telegram sign-in or link Telegram" },
   { partner: "Your browser's push service (Google, Mozilla or Apple, depending on your browser)", why: "delivers Meowsenger notifications", gets: "a wake-up ping with no message content, plus your device's push address", when: "only if you turn on notifications" },
-  { partner: "Hetzner", why: "runs the meow-sim server", gets: "your connection (IP address) while you watch the sim", when: "when you open sim" },
+  { partner: "Hetzner", why: "server hosting for infrastructure services", gets: "your connection (IP address) when you use a service that runs on those servers", when: "when you use such a service" },
   { partner: "Mojang / MineSkin (via SkinsRestorer)", why: "Minecraft skins", gets: "your Minecraft username, to fetch its skin", when: "when you join the Minecraft server" },
   { partner: "bStats (bstats.org)", why: "anonymous plugin and server statistics; bStats is built into most of the server's plugins", gets: "statistics about the server and its plugins (a random server ID, versions, counts), not your name or IP", when: "continuously, while the Minecraft server runs" },
   { partner: "FastStats (inside the NexusCore plugin)", why: "plugin usage statistics; its error reporting is switched off (submitErrors=false)", gets: "the server's IP address (from the connection itself), a random server ID, the server, Java and OS versions, the CPU core count, the number of players online (not their names), plugin settings such as language and auto-update, and which of that developer's plugins are installed", when: "every 30 minutes while the Minecraft server runs" },
   { partner: "synkdev.cc (the NexusCore plugin's developer)", why: "NexusCore checks for plugin updates and downloads its settings and translations from there (automatic updates are off)", gets: "the Minecraft server's IP address and the request itself, no player data. Only if an operator runs its report or support command does it also upload plugin settings or open a support session", when: "when the Minecraft server starts or reloads the plugin, then hourly" },
   { partner: "Cloudflare Email Routing", why: "receives and forwards messages sent to our role addresses", gets: "the messages you send to privacy@, security@ or contact@alxnko.dev (sender address, subject, content)", when: "only if you email us" },
   { partner: "Google (Gmail)", why: "stores the forwarded messages in the owner's mailbox", gets: "the same forwarded messages", when: "only if you email us" },
-  { partner: "Us (alxnko.dev, meow, auth, Meowsenger, sim, Minecraft)", why: "the services themselves", gets: "what each service needs; see \"what each service keeps\"", when: "when you use them" },
+  { partner: "Us (alxnko.dev, meow, auth, Meowsenger, MeowQuiz, Minecraft)", why: "the services themselves", gets: "what each service needs; see \"what each service keeps\"", when: "when you use them" },
 ];
 
 export interface AppKind {

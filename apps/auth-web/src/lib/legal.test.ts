@@ -39,7 +39,7 @@ describe("shared privacy page copy", () => {
     expect(rendered).not.toMatch(/Google Analytics/i);
   });
   it("carries the version, the retention rules and the deletion text with its KEEP IN SYNC marker", () => {
-    expect(POLICY_VERSION).toBe("v5, 2026-11-26");
+    expect(POLICY_VERSION).toBe("v6, 2026-12-08");
     expect(privacy).toContain("365 days");
     expect(privacy).toContain("30 days after they expire");
     expect(privacy).toContain("KEEP IN SYNC");
@@ -245,7 +245,10 @@ describe("shared privacy page: recipients, retention and honest state", () => {
 
 describe("shared terms page copy", () => {
   it("has a shared section plus a section per service", () => {
-    for (const s of ["accounts", "acceptable use", "no warranty", "changes and contact", "Meowsenger", "meow-sim", "Minecraft server"]) expect(terms, s).toContain(s);
+    for (const s of ["accounts", "acceptable use", "no warranty", "changes and contact", "Meowsenger", "MeowQuiz", "Minecraft server"]) expect(terms, s).toContain(s);
+    expect(terms).not.toMatch(/meow-sim/i);
+    expect(privacy).not.toMatch(/meow-sim|sim\.alxnko/i);
+    expect(PARTNERS.map((p) => JSON.stringify(p)).join()).not.toMatch(/meow-sim|\bsim\b/i);
     expect(terms).toContain("not end-to-end encrypted");
   });
 });
