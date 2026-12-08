@@ -500,3 +500,47 @@ describe("AccountSettings ordering (PR-21 review 2)", () => {
     expect(screen.queryByText("a app")).toBeNull();
   });
 });
+
+describe("AccountSettings sign out everywhere else", () => {
+  const WITH_PW = { ...ACCOUNT, hasPassword: true };
+  const GRANT = { clientId: "mw_a", displayName: "a app", approvedScopes: ["openid"], updatedAt: null };
+  function setup(res: unknown, status = 200) {
+    const posts: { url: string; body: Record<string, unknown> }[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      const u = String(url);
+      if (init?.method === "POST") { posts.push({ url: u, body: JSON.parse(String(init.body)) }); return u.endsWith("/sessions/revoke-all") ? new Response(JSON.stringify(res), { status, headers: { "Content-Type": "application/json" } }) : json({ ok: true }); }
+      return u.endsWith("/grants") ? json({ grants: [GRANT] }) : json(WITH_PW);
+    });
+    page();
+    return posts;
+  }
+
+  it("needs a second click: the first only asks, cancel posts nothing", async () => {
+    const posts = setup({ ok: true, csrf: "c-new" });
+    fireEvent.click(await screen.findByRole("button", { name: "sign out everywhere else" }));
+    expect(posts).toHaveLength(0);
+    fireEvent.click(screen.getByRole("button", { name: "cancel" }));
+    expect(screen.queryByRole("button", { name: "yes, sign out everywhere else" })).toBeNull();
+    expect(posts).toHaveLength(0);
+  });
+
+  it("posts the current csrf, adopts the new one in place, and the next action uses it", async () => {
+    const posts = setup({ ok: true, csrf: "c-new" });
+    fireEvent.click(await screen.findByRole("button", { name: "sign out everywhere else" }));
+    fireEvent.click(screen.getByRole("button", { name: "yes, sign out everywhere else" }));
+    await screen.findByText("signed out everywhere else.");
+    expect(posts[0]).toEqual({ url: "https://api/api/account/sessions/revoke-all", body: { csrf: "c" } });
+    fireEvent.click(screen.getByRole("button", { name: "revoke" }));
+    fireEvent.click((await screen.findAllByRole("button", { name: "revoke access" })).at(-1)!);
+    await waitFor(() => expect(posts.at(-1)!.url).toMatch(/grants\/revoke$/));
+    expect(posts.at(-1)!.body.csrf).toBe("c-new");
+    expect(screen.queryByText(/to manage your account/)).toBeNull();
+  });
+
+  it("rate limit and an ended session are reported honestly", async () => {
+    setup({ error: "rate_limited" }, 429);
+    fireEvent.click(await screen.findByRole("button", { name: "sign out everywhere else" }));
+    fireEvent.click(screen.getByRole("button", { name: "yes, sign out everywhere else" }));
+    expect(await screen.findByText("too many attempts. try again later.")).not.toBeNull();
+  });
+});

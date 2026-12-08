@@ -15,6 +15,7 @@ import {
   createClient,
   getAccount,
   postAccountPassword,
+  postRevokeAll,
   getGrants,
   revokeGrant,
   unlinkTelegram,
@@ -109,6 +110,11 @@ test("account helpers hit the right endpoints", async () => {
   await postAccountPassword("http://x", "c", "old", "new");
   expect(pw.mock.calls[0][0]).toBe("http://x/api/account/password");
   expect(JSON.parse(pw.mock.calls[0][1].body)).toMatchObject({ current_password: "old", new_password: "new" });
+
+  const ra = mockJson({ ok: true, csrf: "c2" });
+  expect(await postRevokeAll("http://x", "c")).toEqual({ ok: true, csrf: "c2" });
+  expect(ra.mock.calls[0][0]).toBe("http://x/api/account/sessions/revoke-all");
+  expect(JSON.parse(ra.mock.calls[0][1].body)).toEqual({ csrf: "c" });
 
   const gr = mockJson({ grants: [{ clientId: "mw_1", approvedScopes: ["openid"], updatedAt: null }] });
   expect((await getGrants("http://x")).grants?.length).toBe(1);

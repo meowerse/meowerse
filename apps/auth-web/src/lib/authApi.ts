@@ -120,6 +120,10 @@ export function getAccount(base: string): Promise<AccountInfo> {
 export function postAccountPassword(base: string, csrf: string, current: string, next: string): Promise<{ ok?: boolean; csrf?: string; error?: string }> {
   return postJson(`${base}/api/account/password`, { csrf, current_password: current, new_password: next });
 }
+/** Ends every OTHER session and token of this account; the server rotates this session and returns the new CSRF token. */
+export function postRevokeAll(base: string, csrf: string): Promise<{ ok?: boolean; csrf?: string; error?: string }> {
+  return postJson(`${base}/api/account/sessions/revoke-all`, { csrf });
+}
 export function getGrants(base: string): Promise<{ grants?: Grant[]; error?: string }> {
   return getJson(`${base}/api/account/grants`);
 }

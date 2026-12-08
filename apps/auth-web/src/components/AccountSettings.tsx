@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Button, Field, Card, Badge, Alert, ConfirmDialog, useToast, Skeleton, StatusLine, clearSessionCache } from "@meowerse/ui";
-import { getAccount, postAccountPassword, getGrants, revokeGrant, unlinkTelegram, deleteAccount, startAccountDelete, wantsDeleteReauth, type AccountInfo, type Grant } from "../lib/authApi";
+import { getAccount, postAccountPassword, postRevokeAll, getGrants, revokeGrant, unlinkTelegram, deleteAccount, startAccountDelete, wantsDeleteReauth, type AccountInfo, type Grant } from "../lib/authApi";
 
 /**
  * What auth deletion does NOT do to the services you signed in to with meowerse (Meowsenger and any other app): nothing
@@ -31,6 +31,7 @@ function AccountSkeleton() {
           <Button variant="primary" disabled>update password</Button>
         </div>
       </Card>
+      <Card title="sessions"><Skeleton height={ROW_H} /></Card>
       <Card title="connected apps"><Skeleton height={ROW_H} /></Card>
     </div>
   );
@@ -51,6 +52,8 @@ export default function AccountSettings({ base }: { base: string }) {
   const [needTelegram, setNeedTelegram] = useState(false); // stale login on a Telegram-only account: sign in again
 
   const [pwBusy, setPwBusy] = useState(false);
+  const [signOutAsk, setSignOutAsk] = useState(false); // two-step confirm for "sign out everywhere else"
+  const [signOutBusy, setSignOutBusy] = useState(false);
   const seq = useRef(0); // reload counter: only the latest request's answer may change state (a late 200 must not undo a newer 401)
   const acctRef = useRef(acct);
   acctRef.current = acct;
@@ -126,10 +129,27 @@ export default function AccountSettings({ base }: { base: string }) {
       // The server rotated this session: adopt its CSRF token in place (acctRef too, so the csrf-changed reset in reload() doesn't fire).
       const cur0 = acctRef.current; // not the submit-time `acct`: a reload may have landed during the request
       if (r.csrf && cur0) { const a = { ...cur0, csrf: r.csrf }; acctRef.current = a; setAcct(a); }
-      toast({ message: "password changed. you were signed out everywhere else.", variant: "success" }); setCur(""); setNext("");
+      toast({ message: "password changed. other sessions and apps were signed out.", variant: "success" }); setCur(""); setNext("");
     }
     else if (r.error === "conflict" || r.error === "no_session") toast({ message: "your password may have been changed from somewhere else or your session ended. reload the page and sign in again if needed.", variant: "error" });
     else toast({ message: r.error === "wrong_password" ? "current password is wrong" : "could not change password", variant: "error" });
+  }
+
+  async function signOutEverywhere() {
+    if (!acct || signOutBusy) return;
+    setSignOutBusy(true);
+    let r: Awaited<ReturnType<typeof postRevokeAll>>;
+    try { r = await postRevokeAll(base, acct.csrf); } catch { r = { error: "network" }; } finally { setSignOutBusy(false); }
+    setSignOutAsk(false);
+    if (r.ok) {
+      supersedeReloads(); // same as a password change: the server rotated THIS session, an older account read would bring back the old csrf
+      const cur0 = acctRef.current;
+      if (r.csrf && cur0) { const a = { ...cur0, csrf: r.csrf }; acctRef.current = a; setAcct(a); }
+      toast({ message: "signed out everywhere else.", variant: "success" });
+    }
+    else if (r.error === "rate_limited") toast({ message: "too many attempts. try again later.", variant: "error" });
+    else if (r.error === "no_session") toast({ message: "your session ended. reload the page and sign in again.", variant: "error" });
+    else toast({ message: "could not sign out other sessions", variant: "error" });
   }
 
   /** Delete flow: fresh-auth step-up (token), then the delete itself. Keeps the dialog open only when a password is needed/wrong. */
@@ -231,6 +251,18 @@ export default function AccountSettings({ base }: { base: string }) {
           </form>
         </Card>
       )}
+
+      <Card title="sessions">
+        <p className="mw-muted" style={{ marginTop: 0 }}>ends every other browser, device and app session. this one stays signed in.</p>
+        {signOutAsk ? (
+          <div className="mw-row">
+            <Button variant="danger" onClick={signOutEverywhere} disabled={signOutBusy}>yes, sign out everywhere else</Button>
+            <Button variant="secondary" onClick={() => setSignOutAsk(false)} disabled={signOutBusy}>cancel</Button>
+          </div>
+        ) : (
+          <Button variant="secondary" onClick={() => setSignOutAsk(true)}>sign out everywhere else</Button>
+        )}
+      </Card>
 
       <Card title="connected apps">
         {!grantsLoaded ? (grantsFailed ? <p className="mw-muted">couldn't load your connected apps. <Button size="sm" variant="secondary" onClick={reload} disabled={refreshing}>try again</Button></p> : <div role="status" aria-label="loading connected apps"><Skeleton height={ROW_H} /></div>) : grants.length === 0 ? <p className="mw-muted" style={{ minHeight: ROW_H, margin: 0 }}>no apps have access.</p> : (
