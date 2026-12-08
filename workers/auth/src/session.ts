@@ -1,6 +1,7 @@
 import { sha256Hex } from "./crypto";
 import { randomId } from "./security";
 import { accountPresent } from "./codeguard";
+import { revokeFamiliesStmts } from "./refresh";
 import type { DbClient } from "./types";
 
 /** Idle (sliding) and absolute session lifetimes, in seconds (spec §3, §7). */
@@ -134,10 +135,23 @@ export async function whoami(db: DbClient, rawId: string | undefined, now: numbe
   };
 }
 
-/** Server-side revoke (logout) — a stolen cookie dies immediately. */
+/**
+ * Server-side revoke (logout) — a stolen cookie dies immediately, and so do the token families minted from this session
+ * (oauth_codes.session_id_hash -> jti_family): their refresh tokens are marked revoked and their access tokens revoked, in the
+ * SAME transaction. A refresh racing the logout either commits first (its successors share the family and are revoked here)
+ * or loses its guard (the refresh row is revoked) and mints nothing.
+ * Limit: families minted under a session id that was LATER rotated (re-login, Telegram link) stay bound to the old id;
+ * sign-out-everywhere (account-wide) ends those.
+ */
 export async function revokeSession(db: DbClient, rawId: string): Promise<void> {
   const idHash = await sha256Hex(rawId);
-  await db.execute({ sql: "UPDATE sessions SET revoked_at = datetime('now') WHERE id_hash = ?", args: [idHash] });
+  await db.batch(
+    [
+      { sql: "UPDATE sessions SET revoked_at = datetime('now') WHERE id_hash = ?", args: [idHash] },
+      ...revokeFamiliesStmts({ sql: "(SELECT jti_family FROM oauth_codes WHERE session_id_hash = ?)", args: [idHash] }),
+    ],
+    "write",
+  );
 }
 
 /**

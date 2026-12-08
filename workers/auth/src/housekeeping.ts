@@ -3,6 +3,7 @@ import type { DbClient } from "./types";
 import { TICKET_CLAIM_GRACE, TICKET_TTL } from "./telegram";
 import { REFRESH_ABS_TTL } from "./refresh";
 import { ACCESS_TTL } from "./token";
+import { minimiseDeletedAudit } from "./lifecycle";
 
 /** One day margin kept past every expiry before a row is physically deleted. */
 export const HOUSEKEEPING_MARGIN = 86400;
@@ -31,7 +32,7 @@ export interface HousekeepingResult {
 }
 
 /** Tables added after the manual prod migration baseline; pruning them is skipped silently while absent. */
-const OPTIONAL_TABLES = new Set(["account_delete_confirmations", "login_ticket_ctx"]);
+const OPTIONAL_TABLES = new Set(["account_delete_confirmations", "login_ticket_ctx", "lifecycle_outbox", "lifecycle_recipients", "account_tombstones"]);
 
 interface Target {
   /** Result/failure key (a table may have more than one target). */
@@ -96,6 +97,16 @@ function targets(now: number): Target[] {
       where: "consumed_at IS NULL AND expires_at < ?",
       args: [now - RETENTION_GRACE],
     },
+    // Lifecycle outbox (spec §5.7): delivered rows 30 d after delivery, resolved rows 37 d after creation. NEVER pending or dead
+    // rows (I2): an undelivered event is only ever closed by an operator.
+    {
+      key: "lifecycle_outbox",
+      table: "lifecycle_outbox",
+      where: "(state = 'delivered' AND COALESCE(delivered_at, created_at) < ?) OR (state = 'resolved' AND created_at < ?)",
+      args: [now - 30 * 86400, now - 37 * 86400],
+    },
+    // Deletion tombstones outlive the 365-day audit rows by 35 days.
+    { key: "account_tombstones", table: "account_tombstones", where: "deleted_at < ?", args: [now - 400 * 86400] },
   ];
 }
 
@@ -146,8 +157,9 @@ export async function runHousekeeping(db: DbClient, now: number, opts: Housekeep
 export async function scheduledHousekeeping(deps: Deps, now: number = Math.floor(Date.now() / 1000)): Promise<void> {
   try {
     const r = await runHousekeeping(deps.getDb(), now);
+    const minimised = await minimiseDeletedAudit(deps.getDb(), now); // audit rows of accounts deleted > 30 d ago lose IP + UA hash
     const counts = Object.entries(r.deleted).map(([k, v]) => `${k}=${v}`).join(" ");
-    console.log(`housekeeping ${counts}${r.skipped.length ? ` skipped=${r.skipped.join(",")}` : ""}${r.failed.length ? ` failed=${r.failed.join(",")}` : ""}`);
+    console.log(`housekeeping ${counts} audit_minimised=${minimised}${r.skipped.length ? ` skipped=${r.skipped.join(",")}` : ""}${r.failed.length ? ` failed=${r.failed.join(",")}` : ""}`);
   } catch {
     console.error("housekeeping_failed");
   }

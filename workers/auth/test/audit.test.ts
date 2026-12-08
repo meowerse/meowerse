@@ -4,6 +4,7 @@ import { recordAudit, truncIp, uaHash } from "../src/audit";
 import { hashPassword, hmacSha256Hex } from "../src/crypto";
 import { internalConfirmString } from "../src/telegram";
 import { STATEMENTS } from "../src/db";
+import { mintTokens } from "../src/token";
 import type { DbClient } from "../src/types";
 import { genSigningKeys, memStore, routedDb, cookieValue, type Route } from "./helpers";
 
@@ -316,23 +317,26 @@ test("token.revoke -> one row with the authenticated client; unauthenticated rec
   expect((await h.call("/token/revoke", { body: { ...auth, token: "at_foreign" } })).status).toBe(200);
   expect(h.rows()).toHaveLength(0);
   expect(h.store.tables.access_tokens[0]!.revoked_at).toBeNull();
-  h.store.tables.access_tokens.push({ jti: "at_real", account_id: "a", client_id: "mw_conf", scope: "openid", family_id: "f", issued_at: 0, expires_at: 9e9, revoked_at: null });
+  // A real access JWT for mw_conf (revoke only accepts the JWT: the raw-jti form was removed).
+  const sk = await crypto.subtle.importKey("jwk", (JSON.parse(h.env.AUTH_SIGNING_KEYS) as { privateJwk: JsonWebKey }[])[0]!.privateJwk, { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]);
+  const minted = await mintTokens({ accountId: "a", clientId: "mw_conf", scope: ["openid"], nonce: null, authTime: 1000, verified: false, issuer: "https://iss", resourceAud: "https://api.meow", signingKey: sk, kid: "k1", family: "f", now: 1000 });
+  h.store.tables.access_tokens.push({ jti: minted.jti, account_id: "a", client_id: "mw_conf", scope: "openid", family_id: "f", issued_at: 0, expires_at: 9e9, revoked_at: null });
   const row = await h.one(async () => {
-    expect((await h.call("/token/revoke", { body: { ...auth, token: "at_real" } })).status).toBe(200);
+    expect((await h.call("/token/revoke", { body: { ...auth, token: minted.access_token } })).status).toBe(200);
   });
   expect(row).toMatchObject({ event: "token.revoke", client_id: "mw_conf", account_id: null });
   // Re-revoking an already-revoked token is a no-op: still 200 (RFC 7009), no second row, first time kept.
   const atRow = () => {
-    const r = h.store.tables.access_tokens.find((t) => t.jti === "at_real");
-    if (!r) throw new Error("at_real row missing");
+    const r = h.store.tables.access_tokens.find((t) => t.jti === minted.jti);
+    if (!r) throw new Error("minted row missing");
     return r;
   };
   const firstRevokedAt = atRow().revoked_at;
   const before = h.rows().length;
-  expect((await h.call("/token/revoke", { body: { ...auth, token: "at_real" } })).status).toBe(200);
+  expect((await h.call("/token/revoke", { body: { ...auth, token: minted.access_token } })).status).toBe(200);
   expect(h.rows()).toHaveLength(before);
   expect(atRow().revoked_at).toBe(firstRevokedAt);
-  expect(JSON.stringify(h.seen)).not.toContain("at_real");
+  expect(JSON.stringify(h.seen)).not.toContain(minted.jti);
   expect(JSON.stringify(h.seen)).not.toContain("at_x");
   expect(JSON.stringify(h.seen)).not.toContain("mws_sec");
 });

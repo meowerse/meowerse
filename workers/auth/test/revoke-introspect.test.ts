@@ -69,12 +69,15 @@ test("revoking an access JWT kills introspect AND userinfo", async () => {
   expect((await f.userinfo(m.access_token)).status).toBe(401);
 });
 
-test("legacy raw-jti form still revokes and introspects", async () => {
+test("the pre-#140 raw-jti form is not accepted: introspect is inactive and revoke is a no-op (the JWT still works)", async () => {
+  // Audit (WP3): nothing sends a bare jti (the only credential a client holds is the JWT; SDK/Meowsenger/docs never do), and
+  // a jti is readable by every holder of the token, so the compatibility path was removed.
   const f = await fixture();
   const m = await f.mint("mw_a");
-  expect((await f.intro("mw_a", m.jti)).active).toBe(true);
-  expect((await f.post("/token/revoke", "mw_a", { token: m.jti })).status).toBe(200);
   expect((await f.intro("mw_a", m.jti)).active).toBe(false);
+  expect((await f.post("/token/revoke", "mw_a", { token: m.jti })).status).toBe(200);
+  expect((await f.intro("mw_a", m.access_token)).active).toBe(true);
+  expect((await f.post("/token/revoke", "mw_a", { token: m.access_token })).status).toBe(200);
   expect((await f.intro("mw_a", m.access_token)).active).toBe(false);
 });
 
