@@ -131,23 +131,22 @@ describe("Conversation offline push decision", () => {
     expect(decisionLogs()).toEqual(["push_decision targets=1 active_excluded=0"]);
   });
 
-  it("(b) recipient with a VISIBLE socket is not pushed", async () => {
+  it("(b) recipient with a VISIBLE socket is still pushed: suppression is per DEVICE (only that device's own service worker can judge it)", async () => {
     const c = newChat(); await seed(c, ["sender", "rcpt"], ["rcpt"]); await configureVapid(c);
     const sender = await connect(c, "sender");
     await connect(c, "rcpt"); // never reported → treated as visible (default)
     await send(sender, "hi");
-    expect(decisionLogs()).toEqual(["push_decision targets=0 active_excluded=1"]);
-    expect(pushCalls()).toHaveLength(0);
+    await vi.waitFor(() => expect(pushedTo()).toEqual([EP(`${c}-rcpt`)]));
+    expect(decisionLogs()).toEqual(["push_decision targets=1 active_excluded=0"]);
   });
 
-  it("(b2) a user with one away and one visible socket counts as active → no push", async () => {
+  it("(b2) a user with one away and one visible socket is pushed once (all of their devices, one window)", async () => {
     const c = newChat(); await seed(c, ["sender", "rcpt"], ["rcpt"]); await configureVapid(c);
     const sender = await connect(c, "sender");
     await connectAway(c, "rcpt", sender);
     await connect(c, "rcpt");
     await send(sender, "hi");
-    expect(decisionLogs()).toEqual(["push_decision targets=0 active_excluded=1"]);
-    expect(pushCalls()).toHaveLength(0);
+    await vi.waitFor(() => expect(pushedTo()).toEqual([EP(`${c}-rcpt`)]));
   });
 
   it("(c) recipient with no socket is pushed", async () => {
@@ -166,18 +165,15 @@ describe("Conversation offline push decision", () => {
     expect(pushedTo()).toEqual([EP(`${c}-rcpt`)]);
   });
 
-  it("(e) no targets does not stamp the debounce: a second message right after the recipient goes away is pushed", async () => {
-    const c = newChat(); await seed(c, ["sender", "rcpt"], ["rcpt"]); await configureVapid(c);
+  it("(e) no targets does not stamp the debounce: a recipient who subscribes right after is pushed on the next message", async () => {
+    const c = newChat(); await seed(c, ["sender", "rcpt"], []); await configureVapid(c);
     const sender = await connect(c, "sender");
-    const rcpt = await connect(c, "rcpt"); // visible
     await send(sender, "first");
     expect(pushCalls()).toHaveLength(0);
-    const away = waitFor(sender, (t) => t.includes('"presence"') && t.includes('"away":true'));
-    rcpt.send(JSON.stringify({ type: "away", away: true }));
-    await away;
+    await seed(c, ["rcpt"], ["rcpt"]);
     await send(sender, "second");
     await vi.waitFor(() => expect(pushedTo()).toEqual([EP(`${c}-rcpt`)]));
-    expect(decisionLogs()).toEqual(["push_decision targets=0 active_excluded=1", "push_decision targets=1 active_excluded=0"]);
+    expect(decisionLogs()).toEqual(["push_decision targets=0 active_excluded=0", "push_decision targets=1 active_excluded=0"]);
   });
 
   it("(f) with targets, the debounce still coalesces a burst", async () => {
@@ -196,14 +192,14 @@ describe("Conversation offline push decision", () => {
     const sender = await connect(c, "sender");
     await connect(c, "watcher");
     await send(sender, "hi");
-    await vi.waitFor(() => expect(pushCalls()).toHaveLength(1));
+    await vi.waitFor(() => expect(pushCalls()).toHaveLength(2));
     await vi.waitFor(() => expect(logSpy.mock.calls.some((x: unknown[]) => String(x[0]).startsWith("push_delivery"))).toBe(true));
     const lines = logSpy.mock.calls.map((x: unknown[]) => String(x[0])).filter((l: string) => l.startsWith("push_"));
     expect(lines.length).toBeGreaterThanOrEqual(2);
     for (const l of lines) {
       for (const secret of [c, "sender", "rcpt", "watcher", "secret-endpoint", "https://"]) expect(l).not.toContain(secret);
     }
-    expect(decisionLogs()).toEqual(["push_decision targets=1 active_excluded=1"]);
+    expect(decisionLogs()).toEqual(["push_decision targets=2 active_excluded=0"]);
   });
 
   it("(h) burst: N concurrent messages push each recipient exactly once (window reserved before any await)", async () => {
@@ -237,16 +233,14 @@ describe("Conversation offline push decision", () => {
     } finally { nowSpy.mockRestore(); }
   });
 
-  it("(j) group: pushing Carol does not silence Dave (per-recipient window)", async () => {
-    const c = newChat(); await seed(c, ["sender", "carol", "dave"], ["carol", "dave"]); await configureVapid(c);
+  it("(j) group: pushing Carol does not silence Dave (per-recipient window), active or not", async () => {
+    const c = newChat(); await seed(c, ["sender", "carol", "dave"], ["carol"]); await configureVapid(c);
     const sender = await connect(c, "sender");
-    const dave = await connect(c, "dave"); // active → excluded from the first push
+    await connect(c, "dave"); // active, no subscription yet
     await send(sender, "one");
     await vi.waitFor(() => expect(pushedTo()).toEqual([EP(`${c}-carol`)]));
-    const away = waitFor(sender, (t) => t.includes('"presence"') && t.includes('"away":true'));
-    dave.send(JSON.stringify({ type: "away", away: true }));
-    await away;
-    await send(sender, "two"); // within 30 s: Carol debounced, Dave pushed
+    await seed(c, ["dave"], ["dave"]);
+    await send(sender, "two"); // within 30 s: Carol debounced, Dave (active on a device) pushed
     await vi.waitFor(() => expect(pushedTo()).toEqual([EP(`${c}-carol`), EP(`${c}-dave`)]));
   });
 
@@ -641,6 +635,24 @@ describe("Conversation offline push decision", () => {
     });
   });
 
+  it("(ag2) a 429 with Retry-After: 600 defers the retry to >= 600 s (not the fixed 10 s), then delivers once", async () => {
+    await withFakeTime(3_500_000, async (at) => {
+      let n = 0;
+      fetchSpy.mockImplementation(async () => (++n === 1 ? new Response(null, { status: 429, headers: { "Retry-After": "600" } }) : new Response(null, { status: 201 })));
+      const c = newChat(); await seed(c, ["sender", "rcpt"], ["rcpt"]); await configureVapid(c);
+      const runAlarm = await manualAlarms(c);
+      const sender = await connect(c, "sender");
+      await send(sender, "one");
+      await vi.waitFor(async () => expect(await queued(c)).toBeTruthy());
+      expect((await queued(c))!.notBefore).toEqual({ rcpt: 3_500_000 + 600_000 });
+      at(60_000); await runAlarm(); // far past the old 10 s retry, still inside Retry-After: nothing sent
+      expect(pushCalls()).toHaveLength(1);
+      at(600_000); await runAlarm();
+      expect(pushCalls()).toHaveLength(2);
+      expect(await queued(c)).toBeUndefined();
+    });
+  });
+
   it("(ah) transient 503 on every attempt: exactly 3 attempts, then dropped and logged (counts only), key gone", async () => {
     await withFakeTime(4_000_000, async (at) => {
       fetchSpy.mockImplementation(async () => new Response(null, { status: 503 }));
@@ -766,25 +778,25 @@ describe("Conversation offline push decision", () => {
     await connect(c, "watcher");
     await send(sender, "hi");
     await vi.waitFor(() => expect(outcomeLogs()).toHaveLength(1));
-    expect(outcomeLogs()[0]).toBe("push_decision outcome eligible=3 attempted=3 accepted=1 transient_failed=1 permanent_failed=1 dropped=0 suppressed_active=1 suppressed_debounce=0 deferred=0");
+    expect(outcomeLogs()[0]).toBe("push_decision outcome eligible=4 attempted=4 accepted=2 transient_failed=1 permanent_failed=1 dropped=0 suppressed_active=0 suppressed_debounce=0 deferred=0");
     await send(sender, "again");
     await vi.waitFor(() => expect(outcomeLogs()).toHaveLength(2));
     expect(outcomeLogs()[1]).toContain("attempted=0");
     expect(outcomeLogs()[1]).toContain("suppressed_debounce=");
   });
 
-  it("(z) the debounce never suppresses a recipient's FIRST delivery; a user active on any device is excluded on all (known limitation)", async () => {
+  it("(z) the debounce never suppresses a recipient's FIRST delivery; a user active on one device is still pushed on their other devices", async () => {
     const c = newChat(); await seed(c, ["sender", "early", "late", "desk"], ["early", "desk"]); await configureVapid(c);
     const sender = await connect(c, "sender");
     await connect(c, "desk"); // "desk" has the chat open on desktop; their phone is not connected
     await send(sender, "one");
-    await vi.waitFor(() => expect(pushedTo()).toEqual([EP(`${c}-early`)]));
+    await vi.waitFor(() => expect(pushedTo().sort()).toEqual([EP(`${c}-desk`), EP(`${c}-early`)].sort()));
     // a recipient who subscribes later is pushed on the next message even inside the window
     await seed(c, ["late"], ["late"]);
     await send(sender, "two");
-    await vi.waitFor(() => expect(pushedTo().sort()).toEqual([EP(`${c}-early`), EP(`${c}-late`)].sort()));
-    // active exclusion is per USER (any non-away socket): "desk" never gets a push, phone included
-    expect(pushedTo()).not.toContain(EP(`${c}-desk`));
+    await vi.waitFor(() => expect(pushedTo().sort()).toEqual([EP(`${c}-desk`), EP(`${c}-early`), EP(`${c}-late`)].sort()));
+    // "desk" has a live socket, but that says nothing about their phone: pushed too (the desktop's SW suppresses its own toast)
+    expect(pushedTo()).toContain(EP(`${c}-desk`));
   });
 
   it("(c-retry) a 429 is logged as transient and retried at most once per 10 s window (bounded)", async () => {
@@ -970,17 +982,20 @@ describe("Conversation offline push decision", () => {
     expect(pushCalls()).toHaveLength(1);
   });
 
-  it("(aq) follow-up suppressed_active counts only PENDING recipients who were skipped as active", async () => {
+  it("(aq) the follow-up pushes a pending recipient who has a live socket too (suppression is per device); suppressed_active stays 0", async () => {
     await withFakeTime(10_000_000, async (at) => {
-      let n = 0;
-      fetchSpy.mockImplementation(async () => new Response(null, { status: ++n === 1 ? 503 : 201 }));
+      let aFailed = false;
+      fetchSpy.mockImplementation(async (url: unknown) => {
+        if (String(url).includes("-a-") && !aFailed) { aFailed = true; return new Response(null, { status: 503 }); }
+        return new Response(null, { status: 201 });
+      });
       const c = newChat(); await seed(c, ["sender", "a", "b"], ["a", "b"]); await configureVapid(c);
       const runAlarm = await manualAlarms(c);
       const sender = await connect(c, "sender");
-      await connect(c, "b"); // active and subscribed -> counted by the first send only
+      await connect(c, "a"); // live socket on one device, transient failure on the push
       await send(sender, "one");
       await vi.waitFor(async () => expect((await queued(c))?.push).toEqual(["a"]));
-      expect(outcomeLogs().at(-1)).toContain("suppressed_active=1");
+      expect(outcomeLogs().at(-1)).toContain("suppressed_active=0");
       at(10_000); await runAlarm();
       expect(outcomeLogs().at(-1)).toContain("suppressed_active=0");
       expect(outcomeLogs().at(-1)).toContain("accepted=1");
@@ -1113,7 +1128,7 @@ describe("Conversation offline push decision", () => {
     });
   });
 
-  it("(at) target read failure fallback excludes users who were active at send time (and the sender)", async () => {
+  it("(at) target read failure fallback queues every member but the sender (active users included: per-device)", async () => {
     await withFakeTime(13_000_000, async () => {
       const c = newChat(); await seed(c, ["sender", "act", "other"], ["act", "other"]); await configureVapid(c);
       await manualAlarms(c);
@@ -1125,7 +1140,7 @@ describe("Conversation offline push decision", () => {
         await send(sender, "one");
         await vi.waitFor(async () => expect(await queued(c)).toBeTruthy());
       } finally { await setEnv(c, { DB }); }
-      expect((await queued(c))!.push).toEqual(["other"]);
+      expect((await queued(c))!.push.sort()).toEqual(["act", "other"]);
     });
   });
 

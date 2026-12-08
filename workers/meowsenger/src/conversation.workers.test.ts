@@ -52,6 +52,13 @@ async function seedChat(chatId: string): Promise<void> {
 }
 
 /** Insert a chat_members row so the DO's read-receipt markRead has a target. */
+/** Put a message with a given server created_at straight into the room's log (a read cursor is clamped to the newest). */
+async function seedMessage(chatId: string, id: string, createdAt: number): Promise<void> {
+  await runInDurableObject(stub(chatId), async (_i: Conversation, ctx: DurableObjectState) => {
+    ctx.storage.sql.exec("INSERT INTO messages (id, sender_id, body, created_at) VALUES (?, 'u2', 'x', ?)", id, createdAt);
+  });
+}
+
 async function seedChatMember(chatId: string, userId: string, unread: number): Promise<void> {
   await DB.prepare(
     "INSERT OR IGNORE INTO chat_members (chat_id, user_id, role, unread_count, last_read_at, joined_at) VALUES (?, ?, 'member', ?, NULL, 0)",
@@ -372,6 +379,7 @@ describe("Conversation DO", () => {
   it("read → peer gets read_receipt and D1 last_read_at advances (unread derived, not counted)", async () => {
     await seedChat("c11");
     await seedChatMember("c11", "u1", 0);
+    await seedMessage("c11", "m-new", 5000);
     const wa = await connect("c11", "u1");
     const wb = await connect("c11", "u2");
 
@@ -400,6 +408,23 @@ describe("Conversation DO", () => {
       .first<{ last_read_at: number | null }>();
     expect(after?.last_read_at).toBe(5000);
 
+    wa.close();
+    wb.close();
+  });
+
+  it("read cursor is clamped to the room's newest SERVER timestamp (a fast device clock cannot park it in the future)", async () => {
+    await seedChat("cclamp");
+    await seedChatMember("cclamp", "u1", 0);
+    await seedMessage("cclamp", "m-old", 3000);
+    const wa = await connect("cclamp", "u1");
+    const wb = await connect("cclamp", "u2");
+    const peerGot = waitFor(wb, (t) => t.includes("read_receipt") && t.includes('"u1"'));
+    wa.send(JSON.stringify({ type: "read", upTo: Date.now() + 600_000 })); // device clock 10 min fast
+    expect(JSON.parse(await peerGot)).toMatchObject({ type: "read_receipt", upTo: 3000 });
+    await vi.waitFor(async () => {
+      const r = await DB.prepare("SELECT last_read_at FROM chat_members WHERE chat_id = ? AND user_id = ?").bind("cclamp", "u1").first<{ last_read_at: number | null }>();
+      expect(r?.last_read_at).toBe(3000);
+    });
     wa.close();
     wb.close();
   });
@@ -767,6 +792,38 @@ describe("Conversation DO", () => {
     expect(chat?.last_message).toBe("forwarded body");
   });
 
+  it("appendMessage RPC with a client id is idempotent: a retried forward returns the original id and inserts nothing", async () => {
+    await seedChat("cfwdid");
+    const s = stub("cfwdid");
+    const a = await s.appendMessage("cfwdid", "u1", "fwd once", true, "f-1");
+    const b = await s.appendMessage("cfwdid", "u1", "fwd once", true, "f-1"); // lost response -> client retries
+    const other = await s.appendMessage("cfwdid", "u2", "other sender, same id", true, "f-1"); // keyed per sender
+    const noId = await s.appendMessage("cfwdid", "u1", "no id", true); // legacy callers stay non-idempotent
+    expect(b).toBe(a);
+    expect(other).not.toBe(a);
+    expect(noId).not.toBe(a);
+    const rows = await s.historyFor("cfwdid", null);
+    expect(rows.filter((m) => m.body === "fwd once")).toHaveLength(1);
+    expect(rows).toHaveLength(3);
+  });
+
+  it("re-ack replay flood is metered: past REACK_MAX lookups the frames are dropped, not answered", async () => {
+    await seedChat("creack");
+    await seedChatMember("creack", "u1", 0);
+    const wa = await connect("creack", "u1");
+    const acked = waitFor(wa, (t) => t.includes('"sent"') && t.includes('"tr1"'));
+    wa.send(JSON.stringify({ type: "send", tempId: "tr1", body: "once" }));
+    await acked;
+    let sent = 0;
+    wa.addEventListener("message", (e) => { if (String(e.data).includes('"sent"')) sent++; });
+    for (let i = 0; i < 300; i++) wa.send(JSON.stringify({ type: "send", tempId: "tr1", body: "once" }));
+    await new Promise((r) => setTimeout(r, 500));
+    expect(sent).toBeGreaterThan(0);
+    expect(sent).toBeLessThanOrEqual(120); // REACK_MAX per window
+    expect(await stub("creack").historyFor("creack", null)).toHaveLength(1); // never re-inserted either
+    wa.close();
+  });
+
   it("appendMessage RPC: broadcasts {message} to a connected peer (no ack, forwarder not connected)", async () => {
     await seedChat("c27");
     const peer = await connect("c27", "u2");
@@ -1016,6 +1073,7 @@ describe("Conversation DO", () => {
   it("read frames are coalesced: 100 frames in ~1s cause at most 2 markRead D1 writes (latest cursor wins, flushed on close)", async () => {
     await seedChat("cread1");
     await seedChatMember("cread1", "u1", 0);
+    await seedMessage("cread1", "m-new", 1000);
     const wa = await connect("cread1", "u1");
     const writes: unknown[][] = [];
     await runInDurableObject(stub("cread1"), async (inst: Conversation) => {

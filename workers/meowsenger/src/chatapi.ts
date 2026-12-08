@@ -348,14 +348,14 @@ export async function handleGlobalSearch(
 }
 
 /**
- * POST /api/chats/:id/forward { messages:[{body}] } — forward up to 20 messages
+ * POST /api/chats/:id/forward { messages:[{body, id?}] } — forward up to 20 messages
  * into a TARGET chat. Gated server-side against the TARGET (never the source):
  * the caller must be a member, and if the target is a channel only owner/admin may
  * post (same broadcast rule the DO enforces for live sends). Each body is trimmed
- * + length-checked (1..4000); a bad/empty body is skipped, not fatal. Each kept
- * message is appended via the target DO's `appendMessage` RPC with is_forwarded=1
- * (so it broadcasts to live members + shows the "forwarded" badge). Returns the
- * count actually forwarded.
+ * + length-checked (1..4000); ONE bad body (or an empty/over-20 batch) refuses the whole
+ * batch with 400 {error, index} and forwards nothing. Each message is appended via the target DO's `appendMessage` RPC with is_forwarded=1
+ * (so it broadcasts to live members + shows the "forwarded" badge). A client `id` per
+ * message makes a retried batch idempotent. Returns the count forwarded.
  */
 export async function handleForward(
   req: Request,
@@ -381,20 +381,29 @@ export async function handleForward(
     return json({ error: "bad_json" }, 400, cors, { "Cache-Control": "no-store" });
   }
   if (!Array.isArray(body.messages)) return json({ error: "bad_messages" }, 400, cors, { "Cache-Control": "no-store" });
-  // Cap the batch at 20; validate each body (trim, 1..4000) — skip anything empty
-  // or over-long rather than fail the whole request.
-  const bodies = body.messages
-    .slice(0, 20)
-    .map((m) => (m && typeof (m as { body?: unknown }).body === "string" ? String((m as { body: string }).body).trim() : ""))
-    .filter((b) => b.length > 0 && b.length <= MAX_BODY);
+  // Validate the WHOLE batch before touching the room (1..20 messages, each body trimmed
+  // 1..MAX_BODY): an invalid batch is refused with 400 and nothing is forwarded, so no message
+  // is ever silently dropped behind a 200. `id` (optional, client-minted) makes a message
+  // idempotent: a retried batch re-uses the ids and the room returns the original rows.
+  if (body.messages.length === 0 || body.messages.length > 20) return json({ error: "bad_messages" }, 400, cors, { "Cache-Control": "no-store" });
+  const items: Array<{ body: string; id?: string }> = [];
+  for (const [index, m] of body.messages.entries()) {
+    const raw = m as { body?: unknown; id?: unknown } | null;
+    const b = raw && typeof raw.body === "string" ? raw.body.trim() : "";
+    const id = raw?.id;
+    if (b.length === 0 || b.length > MAX_BODY || (id !== undefined && (typeof id !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(id)))) {
+      return json({ error: "bad_message", index }, 400, cors, { "Cache-Control": "no-store" });
+    }
+    items.push({ body: b, ...(id !== undefined ? { id: id as string } : {}) });
+  }
   const ns = conversation(env);
   const stub = ns.get(ns.idFromName(chatId));
   let forwarded = 0;
   try {
-    for (const b of bodies) {
+    for (const it of items) {
       // Pass the real chatId: a target DO with no live socket can't recover it, so
       // without it the preview mirror + pushOffline would silently no-op.
-      await stub.appendMessage(chatId, me, b, true);
+      await stub.appendMessage(chatId, me, it.body, true, it.id);
       forwarded++;
     }
   } catch (e) {

@@ -94,7 +94,7 @@ async function vapidAuth(endpoint: string, env: Env, now: number, preKey?: Crypt
 
 /** Deliver one payloadless push. Returns the HTTP status (0 on a network error).
  *  201/2xx = delivered; 404/410 = the subscription is dead (caller should delete). */
-export async function sendPush(endpoint: string, env: Env, now: number, fetchFn = fetch, key?: CryptoKey | null): Promise<number> {
+export async function sendPush(endpoint: string, env: Env, now: number, fetchFn = fetch, key?: CryptoKey | null, info?: { retryAfterMs?: number }): Promise<number> {
   // Defense in depth: re-validate right before the request, whatever is in D1.
   if (!isAllowedPushEndpoint(endpoint)) return 0;
   const auth = await vapidAuth(endpoint, env, now, key);
@@ -107,10 +107,26 @@ export async function sendPush(endpoint: string, env: Env, now: number, fetchFn 
     });
     // A 3xx (or an opaque redirect) is a failure: it was not followed and nothing was delivered.
     if (res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400)) return 0;
+    // The push service's own back-off request (429/503): handed to the caller via `info`.
+    if (info && (res.status === 429 || res.status === 503)) {
+      const ms = parseRetryAfter(res.headers?.get("Retry-After") ?? null, now);
+      if (ms !== undefined) info.retryAfterMs = ms;
+    }
     return res.status;
   } catch {
     return 0;
   }
+}
+
+/** Longest push-service back-off we honour; a larger Retry-After is clamped, not trusted. */
+export const MAX_RETRY_AFTER_MS = 60 * 60 * 1000;
+
+/** `Retry-After` (delta-seconds or HTTP-date) as a delay in ms, clamped to [0, MAX_RETRY_AFTER_MS]; undefined when absent/unparseable. */
+export function parseRetryAfter(v: string | null, now: number): number | undefined {
+  if (!v) return undefined;
+  const t = v.trim();
+  const ms = /^\d+$/.test(t) ? Number(t) * 1000 : Date.parse(t) - now;
+  return Number.isFinite(ms) ? Math.min(MAX_RETRY_AFTER_MS, Math.max(0, ms)) : undefined;
 }
 
 // ---- D1 storage (push_subscriptions) --------------------------------------------

@@ -24,6 +24,11 @@ describe("prodDeps", () => {
     const deps = prodDeps(env);
     expect(deps.auth()).toBe(deps.auth());
   });
+  it("shares one auth client across requests (JWKS cache), rebuilt when an env value changes", () => {
+    const a = prodDeps(env).auth();
+    expect(prodDeps({ ...env }).auth()).toBe(a);
+    expect(prodDeps({ ...env, OIDC_CLIENT_SECRET: "rotated" } as Env).auth()).not.toBe(a);
+  });
   it("newId() returns a non-empty base64url string", () => {
     const id = prodDeps(env).newId();
     expect(typeof id).toBe("string");

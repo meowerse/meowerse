@@ -1640,27 +1640,47 @@ describe("handleForward", () => {
     expect(await res.json()).toEqual({ error: "bad_messages" });
   });
 
-  it("skips empty/over-long bodies and caps the batch at 20", async () => {
+  it("refuses the WHOLE batch (400 + index) when any body is blank/over-long: nothing forwarded, nothing dropped behind a 200", async () => {
     const db = forwardDb({ session: validSession("u1"), members: { "t1::u1": "member" }, types: { t1: "group" } });
-    const { env, calls } = forwardEnv();
-    // 25 items: 1 blank (skipped), 1 whitespace (skipped), 1 over-long (skipped),
-    // then 22 valid — but the whole array is capped at 20 BEFORE validation, so
-    // the first 20 entries are considered and the 3 invalid ones among them drop.
-    const messages = [
-      { body: "" },
-      { body: "   " },
-      { body: "x".repeat(4001) },
-      ...Array.from({ length: 22 }, (_, i) => ({ body: `m${i}` })),
-    ];
+    for (const [bad, index] of [[{ body: "   " }, 1], [{ body: "x".repeat(4001) }, 1], [{ body: 5 }, 1], [{ body: "ok", id: "bad id!" }, 1]] as const) {
+      const { env, calls } = forwardEnv();
+      const res = await handleForward(
+        cookieReq("https://x/api/chats/t1/forward", "s1", { method: "POST", body: JSON.stringify({ messages: [{ body: "fine" }, bad] }) }),
+        env, db, now, "t1", cors,
+      );
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: "bad_message", index });
+      expect(calls).toHaveLength(0);
+    }
+  });
+
+  it("refuses an empty batch and one over 20 (no silent truncation)", async () => {
+    const db = forwardDb({ session: validSession("u1"), members: { "t1::u1": "member" }, types: { t1: "group" } });
+    for (const n of [0, 21]) {
+      const { env, calls } = forwardEnv();
+      const messages = Array.from({ length: n }, (_, i) => ({ body: `m${i}` }));
+      const res = await handleForward(
+        cookieReq("https://x/api/chats/t1/forward", "s1", { method: "POST", body: JSON.stringify({ messages }) }),
+        env, db, now, "t1", cors,
+      );
+      expect(res.status).toBe(400);
+      expect(calls).toHaveLength(0);
+    }
+  });
+
+  it("passes each client id to appendMessage so a retried batch is idempotent", async () => {
+    const db = forwardDb({ session: validSession("u1"), members: { "t1::u1": "member" }, types: { t1: "group" } });
+    const ids: Array<string | undefined> = [];
+    const CONVERSATION = {
+      idFromName: (name: string) => name,
+      get: () => ({ appendMessage: async (_c: string, _s: string, _b: string, _f: boolean, id?: string) => { ids.push(id); return "m"; } }),
+    };
     const res = await handleForward(
-      cookieReq("https://x/api/chats/t1/forward", "s1", { method: "POST", body: JSON.stringify({ messages }) }),
-      env, db, now, "t1", cors,
+      cookieReq("https://x/api/chats/t1/forward", "s1", { method: "POST", body: JSON.stringify({ messages: [{ body: "a", id: "f-1" }, { body: "b" }] }) }),
+      { CONVERSATION } as unknown as Env, db, now, "t1", cors,
     );
-    expect(res.status).toBe(200);
-    // First 20 of the 25 → drop 3 invalid → 17 forwarded.
-    expect(await res.json()).toEqual({ forwarded: 17 });
-    expect(calls).toHaveLength(17);
-    expect(calls.every((c) => c.forwarded === true && c.body.length > 0)).toBe(true);
+    expect(await res.json()).toEqual({ forwarded: 2 });
+    expect(ids).toEqual(["f-1", undefined]);
   });
 
   it("stops + returns 429 when the DO trips the forward flood meter (partial progress reported)", async () => {
