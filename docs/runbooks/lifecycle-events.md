@@ -81,7 +81,7 @@ Code: `workers/meowsenger/src/lifecycle.ts`. Everything is OFF by default; none 
 
 **Rollback trap:** `LIFECYCLE_RECEIVER` also gates the erased-subject login refusal and the job cron. Setting it back to `"0"`
 stops the receivers (they answer 404), pauses open jobs (they resume when it is turned on again; every step is idempotent) and
-LIFT the refusal for deleted accounts. To stop events, roll back by disabling the recipient in Auth
+lifts the refusal for deleted accounts. To stop events, roll back by disabling the recipient in Auth
 (`UPDATE lifecycle_recipients SET status='disabled' ...`, section above) and leave this flag on.
 
 ## Inspect (no subjects in logs; use SQL)
@@ -95,13 +95,13 @@ Log lines: `bcl_reject <code>`, `set_reject <code>`, `lifecycle_logout sessions=
 
 ## Restore repair (non-destructive SQL)
 
-* Meowsenger D1 restored (**known gap, owner decision**): nothing replays logouts that were already delivered, so a restored `sessions` row is valid again until it expires (7 days). Deleted accounts are repaired: hourly reconcile re-purges resurrected rows and rebuilds `erased_subjects` from Auth (needs `LIFECYCLE_RECONCILE="1"`). A logout (not purge) that was delivered before the restore is NOT replayed; sessions come back until they expire (7 days).
+* Meowsenger D1 restored (**OPEN: owner decision required before activation**; needs a producer-side per-account "sessions revoked at" answer, or an explicit owner waiver): nothing replays logouts that were already delivered, so a restored `sessions` row is valid again until it expires (7 days). Deleted accounts are repaired: hourly reconcile re-purges resurrected rows and rebuilds `erased_subjects` from Auth (needs `LIFECYCLE_RECONCILE="1"`). A logout (not purge) that was delivered before the restore is NOT replayed; sessions come back until they expire (7 days).
 * A Conversation DO restored from PITR: re-apply every erasure to that chat:
   ```sql
   INSERT INTO lifecycle_jobs (id, kind, chat_id, phase, created_at, updated_at)
   VALUES ('job_'||lower(hex(randomblob(16))), 'reapply', '<chat id>', 'A', unixepoch()*1000, unixepoch()*1000);
   ```
-* Enqueue the orphan sweep for already-erased subs once `LIFECYCLE_ORPHAN_CLEANUP` is `dry`/`"1"`:
+* Enqueue the orphan sweep for already-erased subs once `LIFECYCLE_ORPHAN_CLEANUP` is `dry`/`"1"`: If you flip `dry` to `1` while an orphan job is open, rooms already visited stay only counted: re-run this enqueue after the open job closes (the open-orphan unique index blocks it until then).
   ```sql
   INSERT OR IGNORE INTO lifecycle_jobs (id, kind, sub, phase, cursor, created_at, updated_at)
   SELECT 'job_'||lower(hex(randomblob(16))), 'orphan', sub, 'C', '', unixepoch()*1000, unixepoch()*1000 FROM erased_subjects;
