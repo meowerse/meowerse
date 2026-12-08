@@ -26,10 +26,15 @@ const HASH_SHAPE = /^[0-9a-f]{64}$/;
 
 const SELECT_SESSION = `SELECT id, user_id, access_exp, created_at, expires_at FROM sessions WHERE id = ?`;
 
+/** Thrown when the account was erased (lifecycle purge): no session may ever be created for it (spec I6). */
+export class AccountDeletedError extends Error {
+  constructor() { super("account_deleted"); this.name = "AccountDeletedError"; }
+}
+
 /** `i.id` is the raw cookie value; only its hash is stored. OAuth tokens are never persisted. */
 export async function createSession(
   db: DbClient,
-  i: { id: string; userId: string; accessExp: number; now: number },
+  i: { id: string; userId: string; accessExp: number; now: number; guardErased?: boolean },
 ): Promise<Session> {
   const hash = await sha256hex(i.id);
   const s: Session = {
@@ -37,10 +42,21 @@ export async function createSession(
   };
   // Opportunistic prune of expired rows (idx_sessions_expires); no cron needed.
   await db.run("DELETE FROM sessions WHERE expires_at < ?", [i.now]);
+  const cols = [s.id, s.userId, s.accessExp, s.createdAt, s.expiresAt];
+  if (i.guardErased) {
+    // D1 serialises writes, so a purge landing between the login's check and this insert still wins: 0 rows.
+    const n = await db.run(
+      `INSERT INTO sessions (id, user_id, access_token, refresh_token, access_exp, created_at, expires_at)
+       SELECT ?, ?, '', NULL, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM erased_subjects WHERE sub = ?)`,
+      [...cols, s.userId],
+    );
+    if (n === 0) throw new AccountDeletedError();
+    return s;
+  }
   await db.run(
     `INSERT INTO sessions (id, user_id, access_token, refresh_token, access_exp, created_at, expires_at)
      VALUES (?, ?, '', NULL, ?, ?, ?)`,
-    [s.id, s.userId, s.accessExp, s.createdAt, s.expiresAt],
+    cols,
   );
   return s;
 }

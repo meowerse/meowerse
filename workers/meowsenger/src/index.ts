@@ -7,6 +7,7 @@ import { corsHeaders, json, NO_STORE, originPermitted, retryAfter } from "./secu
 import { type Deps, prodDeps } from "./deps";
 import { handleLogin, handleCallback } from "./oidc";
 import { handleSession, handleLogout } from "./api";
+import { handleBackchannelLogout, handleSecurityEvents, receiverOn, scheduledLifecycle } from "./lifecycle";
 import {
   callerSession,
   callerSessionRole,
@@ -106,6 +107,13 @@ export async function handle(req: Request, env: Env, deps: Deps): Promise<Respon
 
   const path = url.pathname;
   const m = req.method;
+
+  // Auth -> Meowsenger lifecycle receivers: server-to-server (signed token, never a browser), so they sit BEFORE the
+  // Origin/CSRF gate and carry their own method/Origin/size checks. Off (404) unless LIFECYCLE_RECEIVER=1.
+  if (path === "/oidc/backchannel-logout" || path === "/oidc/security-events") {
+    if (!receiverOn(env)) return json({ error: "lifecycle_disabled" }, 404, {});
+    return path === "/oidc/backchannel-logout" ? handleBackchannelLogout(req, env, deps) : handleSecurityEvents(req, env, deps);
+  }
 
   if (m === "GET" && (path === "/.well-known/security.txt" || path === "/security.txt")) {
     return new Response(SECURITY_TXT, {
@@ -284,6 +292,10 @@ async function handleInboxWs(req: Request, env: Env, deps: Deps): Promise<Respon
 }
 
 export default {
+  /** 5-minute cron (wrangler triggers): lifecycle jobs + hourly reconcile. A no-op while LIFECYCLE_RECEIVER is off. */
+  async scheduled(event: ScheduledController, env: Env): Promise<void> {
+    await scheduledLifecycle(env, prodDeps(env), event.scheduledTime);
+  },
   async fetch(request: Request, env: Env): Promise<Response> {
     try {
       return await handle(request, env, prodDeps(env));

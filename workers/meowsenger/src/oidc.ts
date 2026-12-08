@@ -1,5 +1,6 @@
 import type { AuthClient } from "@meowerse/auth";
-import { createSession, sessionCookie, clearCookie, TXN_COOKIE } from "./session";
+import { createSession, sessionCookie, clearCookie, TXN_COOKIE, AccountDeletedError } from "./session";
+import { receiverOn } from "./lifecycle";
 import type { Env } from "./types";
 import type { Deps } from "./deps";
 import { readCookies } from "./security";
@@ -24,6 +25,7 @@ function redirectClearingTxn(location: string, extra: string[]): Response {
 
 function bad(msg: string, req?: Request): Response {
   const isHtml = req?.headers.get("Accept")?.includes("text/html");
+  const gone = msg === "account_deleted";
   if (isHtml) {
     const html = `<!DOCTYPE html>
 <html lang="en">
@@ -53,9 +55,12 @@ function bad(msg: string, req?: Request): Response {
 </head>
 <body>
   <div class="card">
-    <h1>Login session expired</h1>
+    ${gone
+      ? `<h1>Account deleted</h1>
+    <p>This meowerse account was deleted.</p>`
+      : `<h1>Login session expired</h1>
     <p>Your authentication request timed out or cookies were reset. Please sign in again to continue.</p>
-    <a href="/auth/login" class="btn">Sign in with Meowerse</a>
+    <a href="/auth/login" class="btn">Sign in with Meowerse</a>`}
   </div>
 </body>
 </html>`;
@@ -135,15 +140,20 @@ export async function handleCallback(req: Request, env: Env, deps: Deps): Promis
     step = "db";
     const now = deps.now();
     const db = deps.getDb();
-    await upsertUser(db, { ...info, sub, verified: info.verified ?? claims.verified === true }, now);
+    // Lifecycle (I6): an erased account never gets a user row or a session again. The SQL guards close the race
+    // with a purge landing mid-login; this early read just avoids the userinfo-backed writes.
+    const guard = receiverOn(env);
+    if (guard && (await db.first("SELECT 1 AS ok FROM erased_subjects WHERE sub = ?", [sub]))) return bad("account_deleted", req);
+    await upsertUser(db, { ...info, sub, verified: info.verified ?? claims.verified === true }, now, guard);
     const id = deps.newId();
     await createSession(db, {
       id, userId: sub,
-      accessExp: now + (tok.expires_in ?? 0) * 1000, now,
+      accessExp: now + (tok.expires_in ?? 0) * 1000, now, guardErased: guard,
     });
 
     return redirectClearingTxn(`${env.WEB_ORIGIN}/app`, [sessionCookie(id)]);
   } catch (e) {
+    if (e instanceof AccountDeletedError) return bad("account_deleted", req);
     // Never a silent 500: log server-side (wrangler tail), return a generic step code.
     console.error("callback_error@" + step + ":", (e as Error)?.stack ?? String(e));
     return bad("callback_error@" + step, req);

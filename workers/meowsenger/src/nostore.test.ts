@@ -76,6 +76,9 @@ const ROUTES: Record<string, Sample[]> = {
     ["GET", "/ws", { Upgrade: "websocket" }],
     ["GET", "/ws?chat=c1", { Upgrade: "websocket" }],
   ],
+  // Lifecycle receivers: 404 while LIFECYCLE_RECEIVER is off (the default); their enabled responses are no-store (lifecycle.test.ts).
+  "/oidc/backchannel-logout": [["POST", "/oidc/backchannel-logout"]],
+  "/oidc/security-events": [["POST", "/oidc/security-events"]],
   "/inbox/ws": [["GET", "/inbox/ws"], ["GET", "/inbox/ws", { Upgrade: "websocket" }]],
 };
 

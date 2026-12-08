@@ -41,7 +41,7 @@ export function isReleasedUsername(username: string): boolean {
  * username back over the placeholder. A UNIQUE race between two batches is retried
  * once.
  */
-export async function upsertUser(db: DbClient, info: UserInfo, now: number): Promise<void> {
+export async function upsertUser(db: DbClient, info: UserInfo, now: number, guardErased = false): Promise<void> {
   // An account without a username (Telegram-only) is stored under the unaddressable
   // placeholder form, never under its bare id: an id-shaped username could otherwise
   // be registered in auth and claim this row's handle through the release below.
@@ -56,15 +56,16 @@ export async function upsertUser(db: DbClient, info: UserInfo, now: number): Pro
     // Only a real auth username can be claimed from another row.
     ...(claimsName ? [release] : []),
     {
+      // guardErased: never (re)create the row of an erased account (lifecycle purge). `WHERE` is required before ON CONFLICT.
       sql: `INSERT INTO users (id, username, display_name, avatar_url, verified, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?)
+     ${guardErased ? "SELECT ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM erased_subjects WHERE sub = ?)" : "VALUES (?, ?, ?, ?, ?, ?)"}
      ON CONFLICT(id) DO UPDATE SET
        username = excluded.username,
        display_name = excluded.display_name,
        avatar_url = excluded.avatar_url,
        verified = excluded.verified,
        updated_at = excluded.updated_at`,
-      params: [info.sub, username, info.name ?? null, info.picture ?? null, info.verified ? 1 : 0, now],
+      params: [info.sub, username, info.name ?? null, info.picture ?? null, info.verified ? 1 : 0, now, ...(guardErased ? [info.sub] : [])],
     },
   ];
   const batch = db.batch?.bind(db);

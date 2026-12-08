@@ -1438,7 +1438,7 @@ export class Conversation extends DurableObject<Env> {
    * client drops the chat and STOPS reconnecting (the /ws gate would reject it now
    * anyway). Closing runs the normal presence cleanup via webSocketClose.
    */
-  async dropUser(userId: string, revoked: boolean): Promise<void> {
+  async dropUser(userId: string, revoked: boolean, reason?: "session"): Promise<void> {
     // The cached member list (inbox fan-out) may still contain a just-removed user;
     // drop it so the next message re-reads chat_members and the removed user's inbox
     // gets no further previews. Also forget their push window.
@@ -1462,9 +1462,80 @@ export class Conversation extends DurableObject<Env> {
     for (const ws of this.ctx.getWebSockets()) {
       const a = ws.deserializeAttachment() as Attach | null;
       if (a?.userId !== userId) continue;
-      if (revoked) this.safeSend(ws, JSON.stringify({ type: "revoked" }));
+      if (revoked) this.safeSend(ws, JSON.stringify({ type: "revoked", ...(reason ? { reason } : {}) }));
       try { ws.close(4001, revoked ? "revoked" : "role_changed"); } catch { /* already closing */ }
     }
+  }
+
+  /**
+   * Lifecycle RPC (WP3 8.4): close this user's sockets whose LOGIN no longer exists (logout / revoke-all
+   * landed in D1 first). Sockets of a newer session stay. Works on hibernated sockets too: the sid lives in
+   * the socket attachment, so a restarted DO revokes exactly like a warm one. A D1 failure THROWS so the
+   * job retries; it never closes on "unknown" and never leaves a socket open on a definite "gone".
+   */
+  async revalidateUser(userId: string): Promise<number> {
+    this.membershipGen++;
+    this.memberVerdict.clear();
+    this.memberInflight.clear();
+    const alive = new Map<string, boolean>();
+    let closed = 0;
+    for (const ws of this.ctx.getWebSockets()) {
+      const a = ws.deserializeAttachment() as Attach | null;
+      if (a?.userId !== userId) continue;
+      let ok = false; // a legacy socket has no sid to check: close it
+      if (a.sid) {
+        let v = alive.get(a.sid);
+        if (v === undefined) {
+          v = (await this.d1().first("SELECT 1 AS ok FROM sessions WHERE id = ? AND user_id = ? AND expires_at >= ?", [a.sid, userId, Date.now()])) !== undefined;
+          alive.set(a.sid, v);
+        }
+        ok = v;
+      }
+      if (ok) continue;
+      this.safeSend(ws, JSON.stringify({ type: "revoked", reason: "session" }));
+      try { ws.close(4001, "revoked"); } catch { /* already closing */ }
+      closed++;
+    }
+    return closed;
+  }
+
+  /**
+   * Lifecycle RPC (WP3 8.3): erase account(s) from this room. `wipe` = nobody else is left: delete all
+   * storage. Otherwise each user's messages get ONE fresh `del_` sender id (minted per call, never stored
+   * against the account), reactions and send-dedupe rows go; bodies, times and reply structure are untouched.
+   * `dryRun` only counts (the orphan-cleanup flag's dry mode). Idempotent: a second call finds nothing.
+   */
+  async eraseUser(userIds: string | string[], o: { wipe: boolean; dryRun?: boolean }): Promise<{ messages: number; reactions: number; dedupe: number }> {
+    const ids = [...new Set(Array.isArray(userIds) ? userIds : [userIds])];
+    const sql = this.ctx.storage.sql;
+    const out = { messages: 0, reactions: 0, dedupe: 0 };
+    if (o.dryRun) {
+      for (const id of ids) {
+        out.messages += Number(sql.exec("SELECT COUNT(*) AS n FROM messages WHERE sender_id = ?", id).one().n);
+        out.reactions += Number(sql.exec("SELECT COUNT(*) AS n FROM reactions WHERE user_id = ?", id).one().n);
+        out.dedupe += Number(sql.exec("SELECT COUNT(*) AS n FROM send_dedupe WHERE sender_id = ?", id).one().n);
+      }
+      return out;
+    }
+    for (const id of ids) await this.dropUser(id, true, "session");
+    if (o.wipe) {
+      await this.ctx.storage.deleteAll();
+      await this.ctx.storage.deleteAlarm();
+      return out;
+    }
+    // Additive, created on first use (not at construction) so the flag-off path never pays for them.
+    sql.exec("CREATE INDEX IF NOT EXISTS idx_messages_sender ON messages(sender_id); CREATE INDEX IF NOT EXISTS idx_reactions_user ON reactions(user_id)");
+    const wrote = (c: SqlStorageCursor<Record<string, SqlStorageValue>>): number => { c.toArray(); return c.rowsWritten; }; // rowsWritten is final only once drained
+    this.ctx.storage.transactionSync(() => {
+      for (const id of ids) {
+        const tomb = "del_" + btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(9)))).replace(/\+/g, "-").replace(/\//g, "_");
+        out.messages += wrote(sql.exec("UPDATE messages SET sender_id = ? WHERE sender_id = ?", tomb, id));
+        out.reactions += wrote(sql.exec("DELETE FROM reactions WHERE user_id = ?", id));
+        out.dedupe += wrote(sql.exec("DELETE FROM send_dedupe WHERE sender_id = ?", id));
+      }
+    });
+    if (out.messages + out.reactions > 0) this.broadcast({ type: "refetch" });
+    return out;
   }
 
   /** Hibernation handler: a socket closed cleanly — clean up, then mirror the close back. */
