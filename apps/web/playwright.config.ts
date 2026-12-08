@@ -24,7 +24,7 @@ export default defineConfig({
   webServer: {
     command: `bun scripts/serve-dist.ts ${PORT}`,
     url: `http://127.0.0.1:${PORT}/`,
-    reuseExistingServer: !process.env.CI,
+    reuseExistingServer: !process.env.CI && !process.env.E2E_NO_REUSE, // E2E_NO_REUSE: set by scripts/gate.ts
   },
   projects: [
     { name: "desktop", use: { browserName: "chromium", viewport: { width: 1440, height: 900 } } },

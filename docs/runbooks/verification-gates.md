@@ -40,7 +40,8 @@ GitHub Actions minutes are exhausted for private repos, so `bun scripts/gate.ts`
 - `--cold` sets `TURBO_FORCE=true` (ignore the turbo cache); `--only a,b` runs named stages (never recorded as a full run, never deduped); `--force` reruns a tree that is already green; `--list` prints the stages.
 - Each run appends one JSON line to `<git-common-dir>/meowerse-gate-ledger.jsonl` (shared by all worktrees): sha, tree hash, bun version, dirty flag, load, per-stage seconds and exit code, `attempt` (n-th run of this tree), result. The last line printed says "first-attempt PASS" or "PASS on attempt n".
 - A clean tree whose tree hash and bun version already have a green full entry is refused (exit 0, `DUPLICATE`). A dirty tree is never deduped.
-- Each e2e stage gets a free `E2E_PORT`: `apps/web` uses `reuseExistingServer` outside CI, so a fixed port would test another worktree's `dist/`.
+- The dirty check and tree hash are re-read after the stages; a tree that changed mid-run is recorded dirty with a warning. They see tracked and untracked-not-ignored files only: gitignored files (`.env`, a stale `dist/`) are invisible, so a clean-tree dedupe does not prove those were equal.
+- Each e2e stage gets a free `E2E_PORT` and `E2E_NO_REUSE=1` (disables `reuseExistingServer` in `apps/web`, without `CI=1`, which would also set `retries: 1` and hide a flaky first attempt; auth-web never reuses): `apps/web` uses `reuseExistingServer` outside CI, so a fixed port would test another worktree's `dist/`.
 - Turbo cache: `globalDependencies` lists `tsconfig.base.json` and `bunfig.toml` (a change to either used to leave every cached lint/typecheck/test hash unchanged). `wrangler --dry-run` outdirs are now under gitignored `workers/*/tmp` instead of shared `/tmp`.
 
 ### Measured (12 cores, load 3 to 17 from a concurrent agent and own parallel runs, single sample, so +-30%)

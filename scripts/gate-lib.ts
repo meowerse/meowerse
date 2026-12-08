@@ -25,3 +25,19 @@ export function findGreen(ledger: Entry[], tree: string, bun: string, dirty: boo
 export function attemptNo(ledger: Entry[], tree: string): number {
   return ledger.filter((e) => e.tree === tree && !e.dirty).length + 1;
 }
+
+export type Snap = { sha: string; tree: string; dirty: boolean };
+/** Pure: a run is only recordable as clean if the tree was clean and unchanged before and after the stages. */
+export function settle(pre: Snap, post: Snap): { dirty: boolean; changed: boolean } {
+  const changed = pre.sha !== post.sha || pre.tree !== post.tree || pre.dirty !== post.dirty;
+  return { dirty: pre.dirty || post.dirty || changed, changed };
+}
+/** Pure: parse ledger text, skipping blank or unparsable lines (a torn append must not wedge the gate). */
+export function parseLedger(text: string): Entry[] {
+  const out: Entry[] = [];
+  for (const l of text.split("\n")) {
+    if (!l.trim()) continue;
+    try { out.push(JSON.parse(l)); } catch { /* skip */ }
+  }
+  return out;
+}

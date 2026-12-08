@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { attemptNo, findGreen, STAGES, type Entry } from "./gate-lib";
+import { attemptNo, findGreen, parseLedger, settle, STAGES, type Entry } from "./gate-lib";
 
 const e = (o: Partial<Entry>): Entry => ({ tree: "T", bun: "1", dirty: false, full: true, result: "pass", ...o });
 
@@ -35,4 +35,17 @@ test("gate stages cover every ci.yml command", () => {
   for (const c of ["bun run typecheck", "bun run typecheck:selftest"]) wanted.add(c);
   for (const c of wanted) expect(gate.has(c)).toBe(true);
   expect(wanted.size).toBeGreaterThanOrEqual(9);
+});
+
+test("a tree that changes during the run is recorded dirty", () => {
+  const a = { sha: "s", tree: "T", dirty: false };
+  expect(settle(a, a)).toEqual({ dirty: false, changed: false });
+  expect(settle(a, { ...a, dirty: true })).toEqual({ dirty: true, changed: true });
+  expect(settle(a, { ...a, tree: "U" }).dirty).toBe(true);
+  expect(settle(a, { ...a, sha: "t" }).changed).toBe(true);
+  expect(settle({ ...a, dirty: true }, { ...a, dirty: true })).toEqual({ dirty: true, changed: false });
+});
+
+test("parseLedger skips torn and blank lines", () => {
+  expect(parseLedger('{"tree":"T"}\n\n{"tree":\n{"tree":"U"}\n').map((x) => x.tree)).toEqual(["T", "U"]);
 });
