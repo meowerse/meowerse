@@ -117,6 +117,9 @@ const SYNC_KEY = "mw_push_synced";
 // entries, newline-separated, at most MAX_PENDING (oldest dropped). The local subscription
 // is already gone by then; this lets the same account retry each one.
 const PENDING_KEY = "mw_push_pending_unsub";
+// When the confirmed marker was last re-asserted to the server (see syncPushSubscription).
+const REASSERT_KEY = "mw_push_reasserted";
+const REASSERT_MS = 6 * 60 * 60 * 1000;
 const MAX_PENDING = 5;
 function readKey(k: string): string | null {
   try { return globalThis.localStorage?.getItem(k) ?? null; } catch { return null; }
@@ -212,6 +215,7 @@ export async function enablePush(base: string, userId?: string): Promise<string>
     throw new PushError(err);
   }
   writeSynced(`${owner}|${sub.endpoint}`);
+  writeKey(REASSERT_KEY, String(Date.now()));
   // An explicit re-enable supersedes any unconfirmed removal of this very endpoint.
   writePending(readPending().filter((e) => endpointOf(e) !== sub.endpoint));
   await setSwOptIn(owner);
@@ -250,9 +254,11 @@ async function serverUnsubscribe(base: string, endpoint: string): Promise<boolea
 }
 
 /**
- * Self-heal on app load. NEVER creates a server registration: it only asks the server
- * to repair (mode "repair": refresh the keys of an existing row owned by this account)
- * and returns true when that succeeded. Consent integrity: browser permission is not
+ * Self-heal on app load. An UNKNOWN/foreign marker never creates a server registration: it only
+ * asks the server to repair (mode "repair": refresh the keys of an existing row owned by this
+ * account) and returns true when that succeeded. The ONE exception is this account's own
+ * confirmed marker for this very endpoint (a prior explicit opt-in): it is re-asserted
+ * (mode "enable", at most every REASSERT_MS) so a row the server pruned is restored. Consent integrity: browser permission is not
  * Meowsenger opt-in, and a missing/foreign marker means ownership is unknown.
  *  - marker for ANOTHER account → drop the local subscription (+ marker + SW opt-in).
  *  - no marker / own marker → repair; 404 not_subscribed, 409 endpoint_owned or any
@@ -292,9 +298,17 @@ export async function syncPushSubscription(base: string, userId: string): Promis
       return false;
     }
     if (current === marker) {
-      // Already confirmed: only re-assert the worker's opt-in id (cheap, idempotent).
+      // The marker proves the server stored the row at ENABLE time, not that it still exists (a
+      // 403/404/410 from the push service prunes it). This account opted in on this very endpoint, so
+      // re-assert it at most once per REASSERT_MS (idempotent upsert: heals a lost row).
       await setSwOptIn(userId);
-      return false;
+      const last = Number(readKey(REASSERT_KEY) ?? 0);
+      if (Date.now() - last < REASSERT_MS) return false;
+      const err = await postSubscription(base, sub, "enable");
+      if (err === "endpoint_owned" || (err && permanentError(err))) { await drop(); return false; }
+      if (err) return false; // transient: try again next load
+      writeKey(REASSERT_KEY, String(Date.now()));
+      return true;
     }
     if (current !== null && markerUser(current) !== userId) {
       await drop(); // another account's (or an unknown owner's) subscription on this browser
@@ -308,6 +322,7 @@ export async function syncPushSubscription(base: string, userId: string): Promis
       return false;
     }
     writeSynced(marker);
+    writeKey(REASSERT_KEY, String(Date.now()));
     await setSwOptIn(userId);
     return true;
   } catch {

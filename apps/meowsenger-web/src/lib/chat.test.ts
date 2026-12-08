@@ -670,25 +670,47 @@ describe("setPrivacy", () => {
 // ---- Slice 8: forward messages ------------------------------------------------
 
 describe("forwardMessages", () => {
-  it("POSTs {messages:[{body}]} (encoded target id) and returns the count", async () => {
+  it("POSTs {messages:[{body,id}]} (encoded target id) and returns the count", async () => {
     const mock = stubFetch({ forwarded: 2 });
     expect(await forwardMessages(BASE, "t 1", ["one", "two"])).toEqual({ forwarded: 2 });
-    expect(mock).toHaveBeenCalledWith(`${BASE}/api/chats/t%201/forward`, {
-      method: "POST",
-      credentials: "include",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ messages: [{ body: "one" }, { body: "two" }] }),
-    });
+    const [url, init] = mock.mock.calls[0] as unknown as [string, { method: string; body: string }];
+    expect(url).toBe(`${BASE}/api/chats/t%201/forward`);
+    expect(init.method).toBe("POST");
+    const sent = JSON.parse(init.body) as { messages: Array<{ body: string; id: string }> };
+    expect(sent.messages.map((m) => m.body)).toEqual(["one", "two"]);
+    expect(sent.messages.every((m) => /^f-[A-Za-z0-9-]+$/.test(m.id))).toBe(true);
+    expect(new Set(sent.messages.map((m) => m.id)).size).toBe(2);
   });
-  it("sends an empty messages array when given no bodies", async () => {
+  it("retries ONCE after a network error with the SAME ids (idempotent on the server), then gives up", async () => {
+    let n = 0;
+    const bodies: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_u: string, init: { body: string }) => { bodies.push(init.body); if (++n === 1) throw new Error("reset"); return new Response(JSON.stringify({ forwarded: 1 })); }));
+    expect(await forwardMessages(BASE, "t1", ["x"])).toEqual({ forwarded: 1 });
+    expect(bodies).toHaveLength(2);
+    expect(bodies[1]).toBe(bodies[0]);
+    vi.stubGlobal("fetch", vi.fn(async () => { throw new Error("offline"); }));
+    expect(await forwardMessages(BASE, "t1", ["x"])).toEqual({ error: "network" });
+  });
+  it("sends nothing for no bodies", async () => {
     const mock = stubFetch({ forwarded: 0 });
     expect(await forwardMessages(BASE, "t1", [])).toEqual({ forwarded: 0 });
-    expect(mock).toHaveBeenCalledWith(`${BASE}/api/chats/t1/forward`, {
-      method: "POST",
-      credentials: "include",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ messages: [] }),
-    });
+    expect(mock).not.toHaveBeenCalled();
+  });
+  it("chunks a long selection into requests of at most 20 (none silently dropped), summing the counts", async () => {
+    const sizes: number[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_u: string, init: { body: string }) => {
+      const n = (JSON.parse(init.body) as { messages: unknown[] }).messages.length;
+      sizes.push(n);
+      return new Response(JSON.stringify({ forwarded: n }));
+    }));
+    expect(await forwardMessages(BASE, "t1", Array.from({ length: 45 }, (_, i) => `m${i}`))).toEqual({ forwarded: 45 });
+    expect(sizes).toEqual([20, 20, 5]);
+  });
+  it("stops at the first refused chunk and reports what was forwarded so far with the error", async () => {
+    let n = 0;
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(++n === 1 ? { forwarded: 20 } : { error: "rate_limited", forwarded: 3 }), { status: n === 1 ? 200 : 429 })));
+    expect(await forwardMessages(BASE, "t1", Array.from({ length: 45 }, (_, i) => `m${i}`))).toEqual({ forwarded: 23, error: "rate_limited" });
+    expect(n).toBe(2);
   });
   it("surfaces a 403 error code (forbidden / read_only)", async () => {
     stubFetch({ error: "read_only" });

@@ -22,6 +22,14 @@ describe("request", () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(json({ error: "boom" }, 503));
     await expect(request("https://x")).resolves.toEqual({ ok: false, error: { kind: "http", status: 503, body: { error: "boom" } } });
   });
+  it("429 carries the server's Retry-After (seconds) as retryAfterMs", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("{}", { status: 429, headers: { "Retry-After": "60" } }));
+    await expect(request("https://x")).resolves.toEqual({ ok: false, error: { kind: "http", status: 429, body: {}, retryAfterMs: 60_000 } });
+  });
+  it("a huge Retry-After is capped at 60 s", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("{}", { status: 429, headers: { "Retry-After": "99999999999999" } }));
+    await expect(request("https://x")).resolves.toMatchObject({ error: { retryAfterMs: 60_000 } });
+  });
   it("a rejected fetch is network", async () => {
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new TypeError("Failed to fetch"));
     await expect(request("https://x")).resolves.toEqual({ ok: false, error: { kind: "network" } });

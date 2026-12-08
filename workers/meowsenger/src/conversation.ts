@@ -89,6 +89,8 @@ const PURGE_AFTER_MS = 24 * 3600_000;
  *  The same window+cap meters the forward RPC (`appendMessage`), keyed by user. */
 const RATE_WINDOW_MS = 10_000;
 const RATE_MAX = 30;
+/** Re-ack lookups allowed per user per RATE_WINDOW_MS (a reconnect re-sends the whole unacked queue). */
+const REACK_MAX = 120;
 /** How long a per-user D1 membership verdict is trusted before a socket frame re-checks. */
 const MEMBER_TTL_MS = 5_000;
 /** While D1 is erroring, the last GOOD membership verdict keeps being honoured this long
@@ -181,7 +183,7 @@ interface Overflow {
  *  `owed` = per retried user, the endpoint fingerprints that still need the push,
  *  `mirrorPending` = the push was deferred because the D1 mirror write failed,
  *  `done` = (first invocation only) users whose EVERY device got a 2xx: any older queued retry for them is obsolete. */
-interface PushResult { cut: string[]; retry: Record<string, number>; dropped: number; owed: Record<string, string[]>; mirrorPending: boolean; done?: string[] }
+interface PushResult { cut: string[]; retry: Record<string, number>; dropped: number; owed: Record<string, string[]>; mirrorPending: boolean; done?: string[]; /** userId -> push-service Retry-After (ms) for a retried recipient; absent = PUSH_RETRY_MS. */ delay?: Record<string, number> }
 /** First 16 hex chars of SHA-256(endpoint URL): identifies a device inside the DO queue
  *  without storing the endpoint itself. */
 async function endpointFingerprint(endpoint: string): Promise<string> {
@@ -239,6 +241,8 @@ export class Conversation extends DurableObject<Env> {
   // to remember); all sends to THIS chat funnel through this one DO. Only `send`/forward
   // are metered; typing/edit/delete are cheap and read frames are coalesced (queueRead).
   private appendTimes = new Map<string, number[]>();
+  /** Per-user re-ack lookup timestamps (in-memory, like appendTimes). */
+  private reackTimes = new Map<string, number[]>();
   /** Per-user edit/delete/react timestamps (in-memory, like appendTimes). */
   private mutateTimes = new Map<string, number[]>();
   // Last time (ms) we wrote each user's last_seen_at, to debounce that D1 write to
@@ -329,17 +333,6 @@ export class Conversation extends DurableObject<Env> {
       if (a?.userId) s.add(a.userId);
     }
     return [...s];
-  }
-
-  /** Users with at least one NON-away socket in this room (the chat is on screen
-   *  somewhere for them). Same hibernation-safe derivation as onlineUsers. */
-  private activeUsers(): string[] {
-    const active = new Set<string>();
-    for (const ws of this.ctx.getWebSockets()) {
-      const a = ws.deserializeAttachment() as Attach | null;
-      if (a?.userId && !a.away) active.add(a.userId);
-    }
-    return [...active];
   }
 
   /** Users who are online (≥1 socket) but whose EVERY socket is `away` (all their
@@ -557,7 +550,13 @@ export class Conversation extends DurableObject<Env> {
     // Read receipt: clear this member's unread + advance last_read_at in D1 (off
     // the critical path — a failed write is non-fatal), then tell peers "seen".
     if (msg.type === "read") {
-      const upTo = Number(msg.upTo) || 0;
+      // The cursor is a SERVER timestamp: a client value (device clock, an optimistic bubble's
+      // Date.now()) is clamped to server "now", so a fast clock can never park last_read_at in the
+      // future (which would hide later unread + stall the seen tick). "now", not the newest row:
+      // chats.last_activity never moves back when a tombstone is hard-purged, so a newest-row clamp
+      // could leave a chat unread forever; every later message is created at >= now.
+      const upTo = Math.min(Number(msg.upTo) || 0, Date.now());
+      if (upTo <= 0) return;
       this.queueRead(att.chatId, att.userId, upTo);
       this.broadcast({ type: "read_receipt", userId: att.userId, upTo }, ws);
       return;
@@ -566,7 +565,8 @@ export class Conversation extends DurableObject<Env> {
     // user's DERIVED status (away iff ALL their sockets are away). Peers-only.
     if (msg.type === "away") {
       ws.serializeAttachment({ ...att, away: !!msg.away });
-      if (!msg.away) this.lastPush.delete(att.userId); // back on screen → reset their push window
+      // ANY visibility change resets their push window: a push a visible window swallowed (its SW withholds the toast) must not debounce the first push after they go away.
+      this.lastPush.delete(att.userId);
       this.broadcast({ type: "presence", userId: att.userId, online: true, away: this.awayUsers().includes(att.userId) }, ws);
       return;
     }
@@ -609,6 +609,7 @@ export class Conversation extends DurableObject<Env> {
     // retransmit of work already done, so a reconnect burst can't rate-limit itself).
     // Checked BEFORE the role gate: a member demoted after their send landed still gets
     // the ack for it (a re-ack writes nothing), not a false "not sent".
+    if (validTemp && this.isReackLimited(att.userId)) return; // replay flood: drop (the sender stays un-acked and re-sends on its next reconnect)
     if (validTemp && this.reackDuplicate(ws, att.userId, att.chatId, validTemp)) return;
     if (att.type === "channel" && att.role !== "owner" && att.role !== "admin") {
       ws.send(JSON.stringify({ type: "error", code: "read_only", ...corr }));
@@ -636,6 +637,17 @@ export class Conversation extends DurableObject<Env> {
     if (typeof msg.replyToId === "string" && msg.replyToId) replyToId = msg.replyToId;
 
     this.insertAndBroadcast(att.userId, att.chatId, body, { replyToId, tempId: validTemp, ackTo: ws });
+  }
+
+  /** Cheap per-user cap on re-ack LOOKUPS (a D1-free but SQL + WS write each): REACK_MAX per
+   *  RATE_WINDOW_MS, far above any real reconnect resend of the unacked queue. */
+  private isReackLimited(userId: string): boolean {
+    const now = Date.now();
+    const times = (this.reackTimes.get(userId) ?? []).filter((t) => now - t < RATE_WINDOW_MS);
+    const limited = times.length >= REACK_MAX;
+    if (!limited) times.push(now);
+    this.reackTimes.set(userId, times);
+    return limited;
   }
 
   /**
@@ -723,7 +735,7 @@ export class Conversation extends DurableObject<Env> {
     // a lost ack is re-acked instead of re-inserted; prune expired rows in the same
     // write, bounded by LIMIT. The lookup in the send branch ran first, so this INSERT
     // OR IGNORE only ever races with itself (DO events are serialized -- it can't).
-    if (opts.tempId && opts.ackTo) {
+    if (opts.tempId) {
       this.ctx.storage.sql.exec(
         "INSERT OR IGNORE INTO send_dedupe (sender_id, temp_id, message_id, created_at) VALUES (?, ?, ?, ?)",
         senderId,
@@ -797,7 +809,7 @@ export class Conversation extends DurableObject<Env> {
       (async () => {
         const push = await this.pushOffline(chatId, senderId, budget, mirror, pushRes).catch((): PushResult => pushRes);
         const inboxLeft = await sidebar;
-        await this.queueOverflow(chatId, senderId, push.cut, inboxLeft, push.retry, push.owed, push.mirrorPending, push.done ?? []).catch((e) => {
+        await this.queueOverflow(chatId, senderId, push.cut, inboxLeft, push.retry, push.owed, push.mirrorPending, push.done ?? [], push.delay).catch((e) => {
           console.log(`push_decision overflow_error ${e instanceof Error ? e.name : "unknown"} queue_write_failed push=${push.cut.length + Object.keys(push.retry).length} inbox=${inboxLeft.length}`);
         });
       })(),
@@ -868,9 +880,8 @@ export class Conversation extends DurableObject<Env> {
 
   /**
    * Send a payloadless Web Push to every subscription of a chat member who is not the
-   * sender and has no ACTIVE (non-away) socket in this room — offline, busy in another
-   * chat, or with the tab backgrounded (their service worker decides whether to show
-   * it). No-op when VAPID isn't configured. Returns the recipients the per-invocation
+   * sender — including members with a live socket in this room: their OTHER devices need
+   * it, and each device's service worker decides whether to show it. No-op when VAPID isn't configured. Returns the recipients the per-invocation
    * budget cut off and those to retry after a transient failure (queued for the alarm
    * by the caller).
    * Debounced PER RECIPIENT (see `lastPush`); the window is reserved synchronously,
@@ -881,23 +892,21 @@ export class Conversation extends DurableObject<Env> {
    */
   private async pushOffline(chatId: string, senderId: string, budget: SubBudget, gate: Promise<boolean>, sink: PushResult): Promise<PushResult> {
     if (!this.env.VAPID_PRIVATE_JWK) return sink; // push not configured
-    // Only users actively LOOKING at this chat (>=1 non-away socket) are skipped: a
-    // backgrounded tab still gets a push (its service worker suppresses the toast while
-    // a Meowsenger window is visible).
-    const active = this.activeUsers();
-    for (const u of active) this.lastPush.delete(u); // they've seen the chat
+    // Suppression is per DEVICE, and only the device's own service worker can judge it (it
+    // withholds the toast while a visible /app window exists). A socket on one device says
+    // nothing about the user's OTHER devices, so an active user is NOT excluded here: only
+    // the sender is. (Cost: an active member's devices spend push budget; the per-user debounce
+    // still applies.)
     budget.ext++; // the target read
-    const skipped = new Set<string>();
     let all: Array<{ endpoint: string; userId: string }>;
     try {
-      all = await pushTargetsForChat(this.d1(), chatId, [senderId, ...active], skipped);
+      all = await pushTargetsForChat(this.d1(), chatId, [senderId]);
     } catch (e) {
       // Recipients are queued without a mirror check; if the mirror failed too the follow-up must re-mirror first.
       if (!(await gate)) sink.mirrorPending = true;
-      return this.targetReadFailed(chatId, senderId, active, budget, e, sink);
+      return this.targetReadFailed(chatId, senderId, budget, e, sink);
     }
-    skipped.delete(senderId);
-    return this.fanPush(all, budget, { suppressedActive: skipped.size, followup: false, prior: {}, owed: {}, gate, sink });
+    return this.fanPush(all, budget, { suppressedActive: 0, followup: false, prior: {}, owed: {}, gate, sink });
   }
 
   /** The first invocation could not read the push targets (D1 error): queue EVERY member
@@ -905,7 +914,7 @@ export class Conversation extends DurableObject<Env> {
    *  nobody is lost; the follow-up re-filters by subscription, membership and activity,
    *  so over-including is harmless. Ids come from the fresh member cache or one read; if
    *  that fails too there is nothing to queue (logged, counts only). */
-  private async targetReadFailed(chatId: string, senderId: string, active: string[], budget: SubBudget, e: unknown, sink: PushResult): Promise<PushResult> {
+  private async targetReadFailed(chatId: string, senderId: string, budget: SubBudget, e: unknown, sink: PushResult): Promise<PushResult> {
     let ids: string[] | null = null;
     const cached = this.inboxMembers.get(chatId);
     if (cached && Date.now() - cached.at < 5000) ids = cached.ids;
@@ -913,8 +922,7 @@ export class Conversation extends DurableObject<Env> {
       budget.ext++;
       try { ids = await chatMemberIds(this.d1(), chatId); } catch { ids = null; }
     }
-    const skip = new Set([senderId, ...active]);
-    const members = ids ? ids.filter((u) => !skip.has(u)) : [];
+    const members = ids ? ids.filter((u) => u !== senderId) : [];
     if (!ids) console.log(`push_decision overflow_error ${e instanceof Error ? e.name : "unknown"} members_unreadable=1 lost=unknown`);
     else console.log(`push_decision target_read_failed queued=${members.length}`);
     for (const u of members) sink.retry[u] = 1;
@@ -973,6 +981,7 @@ export class Conversation extends DurableObject<Env> {
     let accepted = 0, transientFailed = 0, permanentFailed = 0, dropped = 0, partial = 0;
     const retry: Record<string, number> = {};
     const owedOut: Record<string, string[]> = {};
+    const delayOut: Record<string, number> = {}; // push-service Retry-After per user (ms)
     let mirrorPending = false;
     const suppressed = o.suppressedActive === null ? "n/a" : String(o.suppressedActive);
     const outcomeLine = () => logOutcome({ eligible: byUser.size, attempted: attemptedUsers.size, accepted, transient: transientFailed, permanent: permanentFailed, dropped, suppressed, debounced, deferred: cut.length, partial });
@@ -1019,7 +1028,9 @@ export class Conversation extends DurableObject<Env> {
       };
       const settled = await Promise.allSettled(
         targets.map(async ({ endpoint: ep, userId }) => {
-          const status = await sendPush(ep, this.env, now, fetch, key);
+          const info: { retryAfterMs?: number } = {};
+          const status = await sendPush(ep, this.env, now, fetch, key, info);
+          if (info.retryAfterMs !== undefined) delayOut[userId] = Math.max(delayOut[userId] ?? 0, info.retryAfterMs);
           // Delivery observability: ONLY the push service's HTTP status and its host
           // family — never the endpoint URL, keys, user or chat ids.
           const prune = status === 404 || status === 410 || status === 403;
@@ -1066,14 +1077,12 @@ export class Conversation extends DurableObject<Env> {
     // (never immediately, so an outage can't turn every message into a retry storm).
     for (const u of reserved) {
       if (outcome.get(u) === "transient" && this.lastPush.get(u) === now) {
-        this.lastPush.set(u, now - PUSH_DEBOUNCE_MS + PUSH_RETRY_MS);
+        this.lastPush.set(u, now - PUSH_DEBOUNCE_MS + Math.max(PUSH_RETRY_MS, delayOut[u] ?? 0));
       }
     }
     // Per-recipient outcome counts (no identities). `eligible` = recipients with a
     // subscription that were not excluded as active/sender; `suppressed_active` =
     // subscribed recipients excluded as active; `deferred` = queued for the alarm.
-    // Active exclusion is per USER: any non-away socket in this room suppresses push on
-    // all of that user's devices.
     for (const u of attemptedUsers) {
       const oc = outcome.get(u);
       const tf = transientFps.get(u) ?? [];
@@ -1095,7 +1104,7 @@ export class Conversation extends DurableObject<Env> {
         if (outcome.get(u) === "ok" && !anyBad.has(u) && !(u in retry) && !owedUsers.has(u)) done.push(u);
       }
     }
-    return { cut, retry, dropped, owed: owedOut, mirrorPending, done };
+    return { cut, retry, dropped, owed: owedOut, mirrorPending, done, delay: delayOut };
   }
 
   // ---- follow-up fan-out (DO alarm) ---------------------------------------------
@@ -1135,7 +1144,7 @@ export class Conversation extends DurableObject<Env> {
    *  work already queued by earlier messages, and arm the alarm: immediately for new
    *  work, at now + PUSH_RETRY_MS when only retries are waiting. The current sender is
    *  never a queued push target (they are looking at the chat). */
-  private async queueOverflow(chatId: string, senderId: string, push: string[], inbox: string[], retry: Record<string, number>, owed: Record<string, string[]> = {}, mirrorPending = false, done: string[] = []): Promise<void> {
+  private async queueOverflow(chatId: string, senderId: string, push: string[], inbox: string[], retry: Record<string, number>, owed: Record<string, string[]> = {}, mirrorPending = false, done: string[] = [], delay: Record<string, number> = {}): Promise<void> {
     const retryIds = Object.keys(retry).filter((u) => u !== senderId);
     if (push.length === 0 && inbox.length === 0 && retryIds.length === 0 && done.length === 0) return;
     const now = Date.now();
@@ -1156,7 +1165,7 @@ export class Conversation extends DurableObject<Env> {
     }
     // This message's own recipients that were cut start a fresh attempt allowance, due now.
     for (const u of push) { delete attempts[u]; delete notBefore[u]; }
-    for (const u of retryIds) { attempts[u] = retry[u]!; notBefore[u] = now + PUSH_RETRY_MS; }
+    for (const u of retryIds) { attempts[u] = retry[u]!; notBefore[u] = now + Math.max(PUSH_RETRY_MS, delay[u] ?? 0); }
     // This message goes to ALL of a user's devices, so an older `owed` narrowing is cleared for
     // every user it (re)queues; only this message's own partial-delivery narrowing applies.
     const nextOwed: Record<string, string[]> = {};
@@ -1307,12 +1316,9 @@ export class Conversation extends DurableObject<Env> {
           mirrorPending = false;
         }
         const pending = new Set(due);
-        const active = this.activeUsers();
-        for (const u of active) this.lastPush.delete(u);
         budget.ext++;
-        const skipped = new Set<string>();
-        const all = await pushTargetsForChat(this.d1(), work.chatId, active, skipped); // join on chat_members: removed users drop out
-        const r = await this.fanPush(all.filter((t) => pending.has(t.userId)), budget, { suppressedActive: [...skipped].filter((u) => pending.has(u)).length, followup: true, prior: work.attempts, owed: work.owed });
+        const all = await pushTargetsForChat(this.d1(), work.chatId, []); // join on chat_members: removed users drop out; suppression is per device (SW)
+        const r = await this.fanPush(all.filter((t) => pending.has(t.userId)), budget, { suppressedActive: 0, followup: true, prior: work.attempts, owed: work.owed });
         outcomeLogged = true;
         const retryIds = Object.keys(r.retry);
         pushLeft = [...work.push.filter((u) => !dueSet.has(u)), ...r.cut, ...retryIds];
@@ -1322,7 +1328,7 @@ export class Conversation extends DurableObject<Env> {
         for (const u of due) { delete attempts[u]; delete notBefore[u]; delete owed[u]; }
         for (const u of r.cut) { if (work.attempts[u] !== undefined) attempts[u] = work.attempts[u]!; if (work.owed[u]) owed[u] = work.owed[u]!; }
         for (const u of retryIds) if (r.owed[u]) owed[u] = r.owed[u]!;
-        for (const u of retryIds) { attempts[u] = r.retry[u]!; notBefore[u] = Date.now() + PUSH_RETRY_MS; }
+        for (const u of retryIds) { attempts[u] = r.retry[u]!; notBefore[u] = Date.now() + Math.max(PUSH_RETRY_MS, r.delay?.[u] ?? 0); }
         pushResolved = due.length - r.cut.length - retryIds.length;
         retried = retryIds.length; // an attempt was made (and counted) for each of these
       } else if (vapid && work.push.length > 0) {
@@ -1373,9 +1379,24 @@ export class Conversation extends DurableObject<Env> {
    * bypass the WS flood limiter — a rate-limited call throws so the handler stops.
    * Returns the id.
    */
-  async appendMessage(chatId: string, senderId: string, body: string, forwarded: boolean): Promise<string> {
+  async appendMessage(chatId: string, senderId: string, body: string, forwarded: boolean, clientId?: string): Promise<string> {
+    // Idempotent forward: a client-supplied id already persisted for this sender returns the
+    // ORIGINAL message id (no insert, no broadcast, not metered). The key is namespaced
+    // ("fwd:") so it can never collide with a WS send tempId.
+    const key = clientId && TEMP_ID_RE.test(clientId) ? `fwd:${clientId}` : undefined;
+    if (key) {
+      const hit = this.ctx.storage.sql
+        .exec("SELECT message_id FROM send_dedupe WHERE sender_id = ? AND temp_id = ? AND created_at >= ?", senderId, key, Date.now() - DEDUPE_TTL_MS)
+        .toArray()[0];
+      if (hit) {
+        const live = this.ctx.storage.sql.exec("SELECT 1 AS n FROM messages WHERE id = ?", String(hit.message_id)).toArray()[0];
+        if (live) return String(hit.message_id);
+        // The original was purged: drop the stale key so the fresh insert below records its own.
+        this.ctx.storage.sql.exec("DELETE FROM send_dedupe WHERE sender_id = ? AND temp_id = ?", senderId, key);
+      }
+    }
     if (this.isAppendRateLimited(senderId)) throw new Error("rate_limited");
-    return this.insertAndBroadcast(senderId, chatId, body, { forwarded });
+    return this.insertAndBroadcast(senderId, chatId, body, { forwarded, tempId: key });
   }
 
   /** Meter an edit/delete/react from `userId` (MUTATE_MAX per RATE_WINDOW_MS, all users share nothing). */

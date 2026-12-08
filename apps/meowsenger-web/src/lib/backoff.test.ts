@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { BACKOFF_CAP_MS, retryDelay } from "./backoff";
+import { BACKOFF_CAP_MS, retryDelay, retryAfterOf } from "./backoff";
 
 /** Seeded PRNG (mulberry32) so the jitter bounds are checked deterministically. */
 function seeded(seed: number): () => number {
@@ -36,5 +36,20 @@ describe("retryDelay (equal-jitter backoff)", () => {
     const rand = seeded(7);
     const seen = new Set(Array.from({ length: 20 }, () => retryDelay(3, rand)));
     expect(seen.size).toBeGreaterThan(10);
+  });
+});
+
+describe("Retry-After", () => {
+  it("is a floor for the delay, never lowered by jitter", () => {
+    expect(retryDelay(0, () => 0, 60_000)).toBe(60_000);
+    expect(retryDelay(0, () => 0)).toBe(500);
+  });
+  it("a floor above 60 s is capped there", () => {
+    expect(retryDelay(0, () => 0, 3_600_000)).toBe(60_000);
+  });
+  it("retryAfterOf reads only an http failure's value", () => {
+    expect(retryAfterOf({ ok: false, error: { kind: "http", retryAfterMs: 10_000 } })).toBe(10_000);
+    expect(retryAfterOf({ ok: false, error: { kind: "network" } })).toBeUndefined();
+    expect(retryAfterOf({ ok: true })).toBeUndefined();
   });
 });

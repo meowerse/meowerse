@@ -1,6 +1,6 @@
 import { at } from "../test/at";
 import { describe, it, expect, beforeAll } from "vitest";
-import { sendPush, savePushSubscription, deletePushSubscription, deleteDeadPushSubscription, pushTargetsForChat, isAllowedPushEndpoint, pushHostFamily, MAX_PUSH_SUBS_PER_USER } from "./push";
+import { sendPush, savePushSubscription, deletePushSubscription, deleteDeadPushSubscription, pushTargetsForChat, isAllowedPushEndpoint, pushHostFamily, parseRetryAfter, MAX_RETRY_AFTER_MS, MAX_PUSH_SUBS_PER_USER } from "./push";
 import type { DbClient, Env, Row } from "./types";
 
 let env: Env;
@@ -114,6 +114,26 @@ describe("isAllowedPushEndpoint", () => {
     expect(isAllowedPushEndpoint("https://accounts.google.com/x")).toBe(false); // not every google.com host
     expect(isAllowedPushEndpoint("not a url")).toBe(false);
     expect(isAllowedPushEndpoint("")).toBe(false);
+  });
+});
+
+describe("Retry-After", () => {
+  it("parses delta-seconds and HTTP-dates, clamps, ignores junk", () => {
+    expect(parseRetryAfter("120", 0)).toBe(120_000);
+    expect(parseRetryAfter(new Date(90_000).toUTCString(), 30_000)).toBe(60_000);
+    expect(parseRetryAfter("999999", 0)).toBe(MAX_RETRY_AFTER_MS);
+    expect(parseRetryAfter(new Date(0).toUTCString(), 60_000)).toBe(0); // a date in the past
+    expect(parseRetryAfter("soon", 0)).toBeUndefined();
+    expect(parseRetryAfter(null, 0)).toBeUndefined();
+  });
+  it("sendPush reports a 429/503 Retry-After through `info`, and only for those statuses", async () => {
+    const mk = (status: number) => (async () => new Response(null, { status, headers: { "Retry-After": "30" } })) as unknown as typeof fetch;
+    const i429: { retryAfterMs?: number } = {};
+    expect(await sendPush("https://fcm.googleapis.com/fcm/send/abc", env, 0, mk(429), undefined, i429)).toBe(429);
+    expect(i429.retryAfterMs).toBe(30_000);
+    const i201: { retryAfterMs?: number } = {};
+    await sendPush("https://fcm.googleapis.com/fcm/send/abc", env, 0, mk(201), undefined, i201);
+    expect(i201.retryAfterMs).toBeUndefined();
   });
 });
 
