@@ -325,7 +325,7 @@ test("24 h alert fires once per group; escalation repeats daily while dead; fail
   };
   const a = await seedRow(s, { sub: "acct_secretsub01" });
   const b = await seedRow(s, { sub: "acct_secretsub02" });
-  await s.raw.execute({ sql: "UPDATE lifecycle_outbox SET last_error = 'http_503'" });
+  await s.raw.execute("UPDATE lifecycle_outbox SET last_error = 'http_503'");
   s.advance(3600);
   await checkAlerts(s.deps, s.env as never);
   expect(tg).toHaveLength(0); // not yet 24 h
