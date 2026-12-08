@@ -73,3 +73,39 @@ resource "cloudflare_ruleset" "api_rate_limit" {
     }
   }]
 }
+
+# --- alxnko.dev zone -------------------------------------------------------------
+# The rule above is attached to the alxnko.eu.org zone, which only 308-redirects (those
+# redirects run first and never reach a Worker). The Workers are served from alxnko.dev,
+# so this is the zone where the flood rule has to live. Same budget, same path scoping,
+# .dev hostnames only. NOTE: this is the first time the rule actually sees live traffic.
+
+locals {
+  waf_ratelimit_expression_dev = join(" or ", [
+    "(http.host eq \"api.meow.alxnko.dev\")",
+    "(http.host eq \"authbot.alxnko.dev\")",
+    "((http.host eq \"auth.alxnko.dev\") and (starts_with(http.request.uri.path, \"/authorize\") or starts_with(http.request.uri.path, \"/login\") or starts_with(http.request.uri.path, \"/signup\") or starts_with(http.request.uri.path, \"/consent\") or starts_with(http.request.uri.path, \"/tg/\") or starts_with(http.request.uri.path, \"/api/\") or http.request.uri.path in {\"/logout\" \"/session/end\"}))",
+    "((http.host eq \"meowsenger.alxnko.dev\") and (starts_with(http.request.uri.path, \"/api/\") or starts_with(http.request.uri.path, \"/auth/\") or http.request.uri.path in {\"/ws\" \"/health\"}))",
+  ])
+}
+
+resource "cloudflare_ruleset" "api_rate_limit_dev" {
+  count   = var.enable_waf && var.cloudflare_zone_id_dev != "" ? 1 : 0
+  zone_id = var.cloudflare_zone_id_dev
+  name    = "meowerse API flood protection (alxnko.dev)"
+  kind    = "zone"
+  phase   = "http_ratelimit"
+
+  rules = [{
+    ref         = "api_per_ip_flood"
+    description = "Per-IP flood block on worker paths (protects the free-tier request quota; assets + server-to-server OIDC excluded)"
+    expression  = local.waf_ratelimit_expression_dev
+    action      = "block"
+    ratelimit = {
+      characteristics     = ["ip.src", "cf.colo.id"]
+      period              = 10
+      requests_per_period = var.waf_requests_per_10s
+      mitigation_timeout  = 10
+    }
+  }]
+}

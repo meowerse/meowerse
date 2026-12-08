@@ -22,6 +22,7 @@ State lives in Terraform Cloud (HCP), workspace execution mode = Local.
 set -a; source ../../.env; set +a            # CF token, TFC token, org, workspace
 export TF_VAR_cloudflare_account_id="$CLOUDFLARE_ACCOUNT_ID"
 export TF_VAR_cloudflare_zone_id="$CLOUDFLARE_ZONE_ID"
+export TF_VAR_cloudflare_zone_id_dev="$CLOUDFLARE_ZONE_ID_DEV"   # alxnko.dev zone (optional; empty = skip its cache/ratelimit rulesets)
 terraform init      # state in TFC (org/workspace from env)
 terraform plan
 terraform apply

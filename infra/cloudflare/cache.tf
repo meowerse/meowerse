@@ -43,3 +43,67 @@ resource "cloudflare_ruleset" "edge_cache" {
     }
   }]
 }
+
+# --- alxnko.dev zone -------------------------------------------------------------
+# The rules above live in the alxnko.eu.org zone, where the *.alxnko.dev hosts never
+# arrive (eu.org redirects to .dev at the edge). Real traffic is served from the
+# alxnko.dev zone, so it gets its own entrypoint ruleset (one per zone+phase). The
+# worker-GET rule is restricted to .dev hostnames; the Pages rules add what a Pages
+# `_headers` file cannot do: Cloudflare ignores Cache-Control on .glb and on HTML unless
+# a Cache Rule marks them eligible (curl: cf-cache-status DYNAMIC).
+#
+# HTML: fixed 60s edge TTL (NOT respect_origin = s-maxage 3600): a deploy removes the old
+# content-hashed /_astro and /scene files, so stale HTML pointing at them would 404 its
+# scripts for the whole TTL. Browsers still revalidate (max-age=0).
+# Hashed assets: respect_origin (1y immutable). /scene/manifest.json (.json) is not matched.
+
+locals {
+  dev_pages_hosts = "http.host in {\"alxnko.dev\" \"meow.alxnko.dev\"}"
+}
+
+resource "cloudflare_ruleset" "edge_cache_dev" {
+  count   = var.enable_cache_rules && var.cloudflare_zone_id_dev != "" ? 1 : 0
+  zone_id = var.cloudflare_zone_id_dev
+  name    = "meowerse edge cache (alxnko.dev)"
+  kind    = "zone"
+  phase   = "http_request_cache_settings"
+
+  rules = [
+    {
+      ref         = "cache_public_gets"
+      description = "Edge-cache public static/near-static worker GETs (jwks, discovery, push key, meows) so they don't invoke the worker"
+      expression  = "(http.request.method eq \"GET\") and (((http.host eq \"auth.alxnko.dev\") and http.request.uri.path in {\"/jwks\" \"/.well-known/openid-configuration\" \"/.well-known/jwks.json\"}) or ((http.host eq \"meowsenger.alxnko.dev\") and http.request.uri.path eq \"/api/push/key\") or ((http.host eq \"api.meow.alxnko.dev\") and http.request.uri.path eq \"/api/meows\"))"
+      action      = "set_cache_settings"
+      action_parameters = {
+        cache       = true
+        edge_ttl    = { mode = "respect_origin" }
+        browser_ttl = { mode = "respect_origin" }
+      }
+    },
+    {
+      ref         = "cache_pages_hashed_assets"
+      description = "Pages: content-hashed build output and scene assets (glb/webp/avif), immutable per origin headers"
+      expression  = "(http.request.method eq \"GET\") and (${local.dev_pages_hosts}) and ((starts_with(http.request.uri.path, \"/_astro/\")) or (starts_with(http.request.uri.path, \"/scene/\") and http.request.uri.path.extension in {\"glb\" \"webp\" \"avif\"}))"
+      action      = "set_cache_settings"
+      action_parameters = {
+        cache       = true
+        edge_ttl    = { mode = "respect_origin" }
+        browser_ttl = { mode = "respect_origin" }
+      }
+    },
+    {
+      ref         = "cache_pages_html"
+      description = "Pages: HTML cached 60s at the edge (short so a deploy is never stale for long); browsers revalidate"
+      expression  = "(http.request.method eq \"GET\") and (${local.dev_pages_hosts}) and (http.request.uri.path.extension in {\"\" \"html\"})"
+      action      = "set_cache_settings"
+      action_parameters = {
+        cache = true
+        edge_ttl = {
+          mode    = "override_origin"
+          default = 60
+        }
+        browser_ttl = { mode = "respect_origin" }
+      }
+    },
+  ]
+}
