@@ -561,7 +561,7 @@ export function memStore(): { db: DbClient; tables: Record<TableName, Row[]> } {
         return { rows: [], rowsAffected: r ? 1 : 0 };
       }
       if (/FROM access_tokens WHERE jti/.test(sql))
-        return { rows: t.access_tokens.filter((r) => r.jti === a[0]).map((r) => ({ expires_at: r.expires_at, revoked_at: r.revoked_at })) };
+        return { rows: t.access_tokens.filter((r) => r.jti === a[0] && (a[1] === undefined || r.client_id === a[1])) };
 
       // --- refresh tokens ---
       if (/INSERT INTO refresh_tokens/.test(sql)) {
@@ -579,6 +579,8 @@ export function memStore(): { db: DbClient; tables: Record<TableName, Row[]> } {
         });
         return { rows: [], rowsAffected: 1 };
       }
+      if (/SELECT family_id FROM refresh_tokens WHERE token_hash = \? AND client_id = \?/.test(sql))
+        return { rows: t.refresh_tokens.filter((r) => r.token_hash === a[0] && r.client_id === a[1]).map((r) => ({ family_id: r.family_id })) };
       if (/SELECT \* FROM refresh_tokens WHERE token_hash/.test(sql))
         return { rows: t.refresh_tokens.filter((r) => r.token_hash === a[0]) };
       if (/UPDATE refresh_tokens SET used_at .* WHERE token_hash/.test(sql)) {

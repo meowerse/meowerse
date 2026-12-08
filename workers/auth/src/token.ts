@@ -217,12 +217,21 @@ export async function revokeAccessToken(db: DbClient, jti: string, clientId: str
 }
 
 /** RFC 7662 introspection by jti, scoped to the authenticated client (no cross-client oracle). */
-export async function introspect(db: DbClient, jti: string, now: number, clientId: string): Promise<{ active: boolean }> {
+export async function introspect(db: DbClient, jti: string, now: number, clientId: string): Promise<Record<string, unknown>> {
   const res = await db.execute({
-    sql: "SELECT expires_at, revoked_at FROM access_tokens WHERE jti = ? AND client_id = ?",
+    sql: "SELECT jti, account_id, scope, issued_at, expires_at, revoked_at FROM access_tokens WHERE jti = ? AND client_id = ?",
     args: [jti, clientId],
   });
   const row = res.rows[0];
   if (!row || row.revoked_at != null || Number(row.expires_at) < now) return { active: false };
-  return { active: true };
+  return {
+    active: true,
+    scope: String(row.scope ?? ""),
+    client_id: clientId,
+    sub: String(row.account_id),
+    exp: Number(row.expires_at),
+    iat: Number(row.issued_at),
+    token_type: "Bearer",
+    jti: String(row.jti),
+  };
 }
