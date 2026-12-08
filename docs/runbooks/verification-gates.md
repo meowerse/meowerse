@@ -32,3 +32,30 @@ Self-test: `scripts/typecheck-selftest.test.ts` writes deliberately bad fixtures
 | `infra/turso/bootstrap.sh` `\|\| true` | idempotent "already exists" creates | legit: not a gate | none |
 | `.github/workflows/*.yml` | `continue-on-error`, `\|\| true` | none present | none |
 | `.skip`/`.only`/`.todo`/`skipIf`/`runIf` in vitest/bun tests | none present | n/a | none |
+
+## Local full gate (`bun run gate`)
+
+GitHub Actions minutes are exhausted for private repos, so `bun scripts/gate.ts` runs the exact `ci.yml` commands (jobs `test` + `web`) locally, fail-fast, after a sub-second preflight (conflict markers, `scripts/ci-lint.ts`, shellcheck on `scripts/*.sh`). `scripts/gate.test.ts` fails if `ci.yml` gains a command the gate lacks.
+
+- `--cold` sets `TURBO_FORCE=true` (ignore the turbo cache); `--only a,b` runs named stages (never recorded as a full run, never deduped); `--force` reruns a tree that is already green; `--list` prints the stages.
+- Each run appends one JSON line to `<git-common-dir>/meowerse-gate-ledger.jsonl` (shared by all worktrees): sha, tree hash, bun version, dirty flag, load, per-stage seconds and exit code, `attempt` (n-th run of this tree), result. The last line printed says "first-attempt PASS" or "PASS on attempt n".
+- A clean tree whose tree hash and bun version already have a green full entry is refused (exit 0, `DUPLICATE`). A dirty tree is never deduped.
+- Each e2e stage gets a free `E2E_PORT`: `apps/web` uses `reuseExistingServer` outside CI, so a fixed port would test another worktree's `dist/`.
+- Turbo cache: `globalDependencies` lists `tsconfig.base.json` and `bunfig.toml` (a change to either used to leave every cached lint/typecheck/test hash unchanged). `wrangler --dry-run` outdirs are now under gitignored `workers/*/tmp` instead of shared `/tmp`.
+
+### Measured (12 cores, load 3 to 17 from a concurrent agent and own parallel runs, single sample, so +-30%)
+
+| Stage | Cold s | Warm (turbo hit) s | Cacheable | Redundant |
+|---|---|---|---|---|
+| install (`--frozen-lockfile`, bun cache warm) | 1.7 | 0.0 | no (is the lockfile check) | no |
+| lint (12 tasks, wrangler dry-run, astro check) | 6.7 to 7.8 | 0.07 | yes | `auth`/`meowsenger` lint rebuilds auth-web/meowsenger-web that `build` rebuilds later |
+| typecheck | 2.2 to 2.9 | 0.04 | yes | no |
+| typecheck self-test | 6.2 | n/a (bun test) | no | no |
+| test (14 tasks, coverage) | 34 to 37 | 0.05 | yes | no; slowest: meowsenger-worker 31, meowsenger-web 22, ui 15, web 15, auth-worker 14 |
+| build (turbo) | 2.2 | 0.05 | yes | web/meowsenger-web built again by the web-job `--filter` builds (0.8 to 1.7) |
+| build-web, build-meowsenger-web, budget | 1.6, 0.8, 0.2 | n/a | not via turbo | no |
+| e2e web (Playwright, 123 tests) | 68 | n/a | no (browser) | no |
+| e2e auth-web (14 tests) | 12 | n/a | no | no |
+| full gate | 130 | about 90 (test/lint/typecheck cached, e2e not) | | |
+
+Dropped, because the data does not justify them: affected-package filtering (turbo already skips unchanged cached tasks; e2e at 80 s of 130 s is not package-filterable and a wrong filter weakens the gate), dynamic Playwright worker count (no measured gain under variable load), a second preflight lint pass (install already enforces the lockfile).
