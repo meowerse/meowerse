@@ -21,7 +21,9 @@ the `ASSETS` binding). Design spec:
 | POST | `/token` | `authorization_code` + PKCE exchange |
 | GET/POST | `/userinfo` | scoped claims (access_token only) |
 | GET | `/logout` | server-side session revoke |
-| POST | `/token/revoke` · `/token/introspect` | RFC 7009 / 7662 |
+| POST | `/token/revoke` · `/token/introspect` | RFC 7009 / 7662 (503 + Retry-After when the store is unavailable) |
+| POST | `/api/account/sessions/revoke-all` | sign out everywhere else (session + csrf; rate limited 5/h) |
+| POST | `/lifecycle/subject-status` | reconciliation for verified lifecycle recipients (Basic auth) |
 
 ## Secrets (set once, never committed)
 
