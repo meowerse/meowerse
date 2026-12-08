@@ -52,6 +52,27 @@ location.href = auth.buildLogoutUrl({
 });
 ```
 
+## Verifying the id_token
+
+`verifyIdToken(idToken, { nonce })` — `nonce` (the one from `buildAuthorizationUrl`)
+is **required**; omitting it throws `IdTokenError("nonce-required")`. It pins
+`alg` to ES256, checks the signature before reading claims, and requires:
+`kid` header, matching `iss`, `aud` (string or array containing your client id;
+multi-audience tokens need `azp` = your client id), numeric `exp` (60s skew),
+`nbf`/`iat` not in the future (60s skew), `nonce` equal, and rejects access
+tokens (`typ: at+jwt` / `token_use: access`).
+
+Failures throw `IdTokenError` whose `code` (type `IdTokenErrorCode`, equal to
+`message`) is one of: `malformed`, `malformed-header`, `malformed-payload`,
+`alg-not-allowed`, `kid-missing`, `unknown-kid`, `jwks-unavailable`,
+`bad-signature`, `exp-missing`, `expired`, `not-yet-valid`, `iat-in-future`,
+`wrong-token-type`, `iss-mismatch`, `aud-mismatch`, `azp-mismatch`,
+`nonce-required`, `nonce-mismatch`.
+
+The JWKS is cached for `jwksTtlSeconds` (default 3600). An unknown `kid` triggers
+one shared refetch (at most one forced refetch per 30s); a failing JWKS endpoint
+fails closed with `jwks-unavailable` and never replaces a good cache.
+
 ## Scopes
 
 | scope | grants |

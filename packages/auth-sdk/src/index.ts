@@ -14,6 +14,10 @@ export interface AuthClientConfig {
   clientSecret?: string;
   redirectUri: string;
   fetch?: typeof fetch;
+  /** How long a fetched JWKS is trusted before refetching (default 3600). */
+  jwksTtlSeconds?: number;
+  /** Clock in ms for JWKS cache timing (default Date.now); injectable for tests. */
+  nowMs?: () => number;
 }
 
 export interface TokenResponse {
@@ -40,20 +44,89 @@ function randomUrlId(bytes = 32): string {
   return b64urlEncode(crypto.getRandomValues(new Uint8Array(bytes)));
 }
 
-export class IdTokenError extends Error {}
+/** Every reason {@link IdTokenError} can carry; `message` equals `code`. */
+export type IdTokenErrorCode =
+  | "malformed"
+  | "malformed-header"
+  | "malformed-payload"
+  | "alg-not-allowed"
+  | "kid-missing"
+  | "unknown-kid"
+  | "jwks-unavailable"
+  | "bad-signature"
+  | "exp-missing"
+  | "expired"
+  | "not-yet-valid"
+  | "iat-in-future"
+  | "wrong-token-type"
+  | "iss-mismatch"
+  | "aud-mismatch"
+  | "azp-mismatch"
+  | "nonce-required"
+  | "nonce-mismatch";
+
+export class IdTokenError extends Error {
+  constructor(readonly code: IdTokenErrorCode) {
+    super(code);
+  }
+}
+
+const SKEW_SECONDS = 60;
+const FORCED_REFETCH_MIN_MS = 30_000;
 
 export interface AuthClient {
   buildAuthorizationUrl(opts?: { scope?: string; prompt?: string }): Promise<AuthTransaction>;
   exchangeCode(opts: { code: string; codeVerifier: string }): Promise<TokenResponse>;
   refresh(refreshToken: string): Promise<TokenResponse>;
-  verifyIdToken(idToken: string, opts?: { nonce?: string; now?: number }): Promise<Record<string, unknown>>;
+  verifyIdToken(idToken: string, opts: { nonce: string; now?: number }): Promise<Record<string, unknown>>;
   buildLogoutUrl(opts?: { idTokenHint?: string; postLogoutRedirectUri?: string }): string;
 }
 
 export function createAuthClient(config: AuthClientConfig): AuthClient {
   const doFetch = config.fetch ?? fetch;
   const issuer = config.issuer.replace(/\/$/, "");
-  let jwksCache: { keys: JsonWebKey[] } | null = null;
+  const nowMs = config.nowMs ?? Date.now;
+  const ttlMs = (config.jwksTtlSeconds ?? 3600) * 1000;
+  let jwksCache: { keys: JsonWebKey[]; fetchedAt: number } | null = null;
+  let inflight: Promise<JsonWebKey[]> | null = null;
+  let lastForcedAt: number | null = null;
+
+  // Single-flight JWKS load. Fails closed and never stores bad data, so a good
+  // previous cache survives an OP outage / garbage response.
+  function loadJwks(): Promise<JsonWebKey[]> {
+    inflight ??= (async () => {
+      await null; // ensure `finally` runs after `inflight` is assigned even if fetch throws synchronously
+      try {
+        const res = await doFetch(`${issuer}/jwks`);
+        if (!res.ok) throw new Error("status");
+        const body = (await res.json()) as { keys?: unknown };
+        if (!body || !Array.isArray(body.keys)) throw new Error("shape");
+        jwksCache = { keys: body.keys as JsonWebKey[], fetchedAt: nowMs() };
+        return jwksCache.keys;
+      } catch {
+        throw new IdTokenError("jwks-unavailable");
+      } finally {
+        inflight = null;
+      }
+    })();
+    return inflight;
+  }
+
+  async function getKey(kid: string): Promise<JsonWebKey> {
+    const find = (keys: JsonWebKey[]) => keys.find((k) => (k as { kid?: string }).kid === kid);
+    const fresh = jwksCache && nowMs() - jwksCache.fetchedAt < ttlMs;
+    const hit = find(fresh ? jwksCache!.keys : await loadJwks());
+    if (hit) return hit;
+    // Unknown kid: at most one forced refetch (joining any in-flight one), and
+    // at most one new forced fetch per 30s so garbage kids cannot hammer the OP.
+    if (!inflight) {
+      if (lastForcedAt !== null && nowMs() - lastForcedAt < FORCED_REFETCH_MIN_MS) throw new IdTokenError("unknown-kid");
+      lastForcedAt = nowMs();
+    }
+    const again = find(await loadJwks());
+    if (!again) throw new IdTokenError("unknown-kid");
+    return again;
+  }
 
   async function postToken(body: Record<string, string>): Promise<TokenResponse> {
     const res = await doFetch(`${issuer}/token`, {
@@ -104,9 +177,9 @@ export function createAuthClient(config: AuthClientConfig): AuthClient {
       });
     },
 
-    async verifyIdToken(idToken, opts = {}) {
-      if (!jwksCache) jwksCache = (await (await doFetch(`${issuer}/jwks`)).json()) as { keys: JsonWebKey[] };
-      return verifyEs256(idToken, jwksCache, { iss: issuer, aud: config.clientId, nonce: opts.nonce, now: opts.now });
+    async verifyIdToken(idToken, opts) {
+      if (typeof opts?.nonce !== "string" || opts.nonce === "") throw new IdTokenError("nonce-required");
+      return verifyEs256(idToken, getKey, { iss: issuer, aud: config.clientId, nonce: opts.nonce, now: opts.now ?? Math.floor(nowMs() / 1000) });
     },
 
     buildLogoutUrl(opts = {}) {
@@ -120,8 +193,8 @@ export function createAuthClient(config: AuthClientConfig): AuthClient {
 
 async function verifyEs256(
   token: string,
-  jwks: { keys: JsonWebKey[] },
-  opts: { iss: string; aud: string; nonce?: string; now?: number },
+  getKey: (kid: string) => Promise<JsonWebKey>,
+  opts: { iss: string; aud: string; nonce: string; now: number },
 ): Promise<Record<string, unknown>> {
   const parts = token.split(".");
   if (parts.length !== 3) throw new IdTokenError("malformed");
@@ -132,18 +205,40 @@ async function verifyEs256(
   } catch {
     throw new IdTokenError("malformed-header");
   }
+  if (!header || typeof header !== "object") throw new IdTokenError("malformed-header");
   if (header.alg !== "ES256") throw new IdTokenError("alg-not-allowed");
-  const jwk = jwks.keys.find((k) => (k as { kid?: string }).kid === header.kid);
-  if (!jwk) throw new IdTokenError("unknown-kid");
-  const key = await crypto.subtle.importKey("jwk", jwk, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
-  const ok = await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, b64urlDecode(s) as BufferSource, enc.encode(`${h}.${p}`));
+  if (typeof header.kid !== "string") throw new IdTokenError("kid-missing");
+  const jwk = await getKey(header.kid);
+  let ok: boolean;
+  try {
+    const key = await crypto.subtle.importKey("jwk", jwk, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
+    ok = await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, b64urlDecode(s) as BufferSource, enc.encode(`${h}.${p}`));
+  } catch {
+    throw new IdTokenError("bad-signature");
+  }
   if (!ok) throw new IdTokenError("bad-signature");
-  const payload = JSON.parse(dec.decode(b64urlDecode(p))) as Record<string, unknown>;
-  const now = opts.now ?? Math.floor(Date.now() / 1000);
-  if (typeof payload.exp === "number" && now > payload.exp + 60) throw new IdTokenError("expired");
+  let payload: Record<string, unknown>;
+  try {
+    payload = JSON.parse(dec.decode(b64urlDecode(p)));
+  } catch {
+    throw new IdTokenError("malformed-payload");
+  }
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new IdTokenError("malformed-payload");
+  const num = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+  const now = opts.now;
+  if (!num(payload.exp)) throw new IdTokenError("exp-missing");
+  if (now > payload.exp + SKEW_SECONDS) throw new IdTokenError("expired");
+  if (payload.nbf !== undefined && (!num(payload.nbf) || now + SKEW_SECONDS < payload.nbf)) throw new IdTokenError("not-yet-valid");
+  if (payload.iat !== undefined && (!num(payload.iat) || payload.iat > now + SKEW_SECONDS)) throw new IdTokenError("iat-in-future");
+  // The server's access tokens are typ at+jwt / token_use access; never accept one as an id_token.
+  if (header.typ === "at+jwt" || payload.token_use === "access") throw new IdTokenError("wrong-token-type");
   if (payload.iss !== opts.iss) throw new IdTokenError("iss-mismatch");
-  if (payload.aud !== opts.aud) throw new IdTokenError("aud-mismatch");
-  if (opts.nonce !== undefined && payload.nonce !== opts.nonce) throw new IdTokenError("nonce-mismatch");
+  const aud = payload.aud;
+  if (!(aud === opts.aud || (Array.isArray(aud) && aud.includes(opts.aud)))) throw new IdTokenError("aud-mismatch");
+  if ((Array.isArray(aud) && aud.length > 1 && payload.azp !== opts.aud) || (payload.azp !== undefined && payload.azp !== opts.aud)) {
+    throw new IdTokenError("azp-mismatch");
+  }
+  if (payload.nonce !== opts.nonce) throw new IdTokenError("nonce-mismatch");
   return payload;
 }
 
