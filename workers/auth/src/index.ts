@@ -46,7 +46,7 @@ import {
   clearTicketIdentity,
   CODE_MAX_ATTEMPTS,
 } from "./telegram";
-import { constantTimeEqual, b64urlDecode } from "@meowerse/auth-shared";
+import { constantTimeEqual, b64urlDecode, assertAccessToken, assertIdToken } from "@meowerse/auth-shared";
 import {
   createClient,
   listClients,
@@ -1002,11 +1002,14 @@ async function resolvePostLogout(deps: Deps, env: Env, hint: string | null, uri:
   // The hint must be an id_token WE issued: signature + issuer verified (expiry deliberately NOT enforced, per
   // RP-initiated logout the OP accepts expired hints), so the client that picks the allowlist is authentic.
   let payload: Record<string, unknown>;
+  let header: Record<string, unknown>;
   try {
-    payload = (await verifyJwt(hint, (await getSigning(env)).jwks, { iss: issuer(env), skew: Number.POSITIVE_INFINITY })).payload;
+    ({ header, payload } = await verifyJwt(hint, (await getSigning(env)).jwks, { iss: issuer(env), skew: Number.POSITIVE_INFINITY }));
   } catch {
     return null;
   }
+  // An access token (or any non-id_token) must not pick the allowlist.
+  if (!assertIdToken(header, payload)) return null;
   const aud = Array.isArray(payload.aud) ? payload.aud[0] : payload.aud;
   const clientId = typeof aud === "string" ? aud : null;
   if (!clientId) return null;
@@ -1045,23 +1048,54 @@ async function authedConfidentialClient(req: Request, deps: Deps, p: Record<stri
   return ca.ok && ca.clientType === "confidential" ? clientId : null;
 }
 
-async function handleRevoke(req: Request, _env: Env, deps: Deps, cors: Record<string, string>): Promise<Response> {
-  const p = await readParams(req);
-  const clientId = await authedConfidentialClient(req, deps, p);
-  if (!clientId) return json({ error: "invalid_client" }, 401, { ...cors, "WWW-Authenticate": "Basic" });
-  if (p.token) {
-    const revoked = await revokeAccessToken(deps.getDb(), p.token, clientId);
-    if (revoked) await recordAudit(deps, req, { event: "token.revoke", clientId });
+/**
+ * Map a presented access token to the jti we store. A JWT must verify against OUR keys/issuer, be an access
+ * token, and be bound to THIS client (client_id claim); anything else -> null (no revoke, inactive). A string
+ * that is not JWT-shaped is the legacy raw-jti form, used as-is (the DB lookup is client-scoped anyway).
+ */
+async function accessJti(env: Env, deps: Deps, token: string, clientId: string): Promise<string | null> {
+  if (token.split(".").length !== 3) return token;
+  try {
+    const resourceAud = env.RESOURCE_AUD ?? "https://api.meow.alxnko.dev";
+    const { header, payload } = await verifyJwt(token, (await getSigning(env)).jwks, { iss: issuer(env), aud: resourceAud, now: now(deps) });
+    if (!assertAccessToken(header, payload, resourceAud) || payload.client_id !== clientId) return null;
+    return typeof payload.jti === "string" && payload.jti ? payload.jti : null;
+  } catch {
+    return null;
   }
-  return json({}, 200, cors); // RFC 7009: always 200 after client auth
 }
 
-async function handleIntrospect(req: Request, _env: Env, deps: Deps, cors: Record<string, string>): Promise<Response> {
+async function handleRevoke(req: Request, env: Env, deps: Deps, cors: Record<string, string>): Promise<Response> {
   const p = await readParams(req);
   const clientId = await authedConfidentialClient(req, deps, p);
   if (!clientId) return json({ error: "invalid_client" }, 401, { ...cors, "WWW-Authenticate": "Basic" });
-  const res = p.token ? await introspect(deps.getDb(), p.token, now(deps), clientId) : { active: false };
-  return json(res, 200, cors);
+  const db = deps.getDb();
+  if (p.token) {
+    let revoked = false;
+    if (p.token_type_hint === "refresh_token" || p.token.startsWith("rt_")) {
+      // Stored as SHA-256 (refresh.ts); the family belongs to the authenticated client or nothing happens.
+      const row = (await db.execute({ sql: "SELECT family_id FROM refresh_tokens WHERE token_hash = ? AND client_id = ?", args: [await sha256Hex(p.token), clientId] })).rows[0];
+      if (row) {
+        await revokeFamilyWithRetry(db, String(row.family_id));
+        revoked = true;
+      }
+    }
+    if (!revoked) {
+      const jti = await accessJti(env, deps, p.token, clientId);
+      if (jti) revoked = await revokeAccessToken(db, jti, clientId);
+    }
+    if (revoked) await recordAudit(deps, req, { event: "token.revoke", clientId });
+  }
+  return json({}, 200, cors); // RFC 7009: always 200 after client auth, identical for known/unknown tokens
+}
+
+async function handleIntrospect(req: Request, env: Env, deps: Deps, cors: Record<string, string>): Promise<Response> {
+  const p = await readParams(req);
+  const clientId = await authedConfidentialClient(req, deps, p);
+  if (!clientId) return json({ error: "invalid_client" }, 401, { ...cors, "WWW-Authenticate": "Basic" });
+  const jti = p.token ? await accessJti(env, deps, p.token, clientId) : null;
+  const res = jti ? await introspect(deps.getDb(), jti, now(deps), clientId) : { active: false };
+  return json(res, 200, { ...cors, "Cache-Control": "no-store" });
 }
 
 function splitList(v: string | undefined): string[] {

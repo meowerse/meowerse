@@ -256,7 +256,7 @@ test("logout revokes + clears the session cookie and redirects to the UI", async
 async function idHint(env: { AUTH_SIGNING_KEYS: string }, payload: Record<string, unknown>, key?: CryptoKey): Promise<string> {
   const rec = JSON.parse(env.AUTH_SIGNING_KEYS)[0];
   const k = key ?? (await crypto.subtle.importKey("jwk", rec.privateJwk, { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]));
-  return signJwt({ kid: rec.kid, typ: "JWT" }, { iss: "https://iss", ...payload }, k);
+  return signJwt({ kid: rec.kid, typ: "JWT" }, { iss: "https://iss", token_use: "id", ...payload }, k);
 }
 
 test("logout returns to a registered post_logout_redirect_uri (+state)", async () => {
