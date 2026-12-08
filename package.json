@@ -17,6 +17,8 @@
     "lint": "turbo run lint",
     "typecheck": "turbo run typecheck",
     "typecheck:selftest": "bun test scripts/typecheck-selftest.test.ts",
+    "gate": "bun scripts/gate.ts",
+    "gate:test": "bun test scripts/gate.test.ts",
     "perf:meowsenger": "bun run --filter @meowerse/meowsenger-web perf:baseline"
   },
   "devDependencies": {
