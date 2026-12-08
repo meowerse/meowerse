@@ -47,12 +47,12 @@ test("ls ~/services: both live services resolve; check again is busy while it ru
   await expect(rows.nth(0)).toContainText(/auth — up/);
 });
 
-test("ls ~/projects: six cards, each to its page", async ({ page }) => {
+test("ls ~/projects: seven cards, each to its page", async ({ page }) => {
   await page.goto("/");
   const cards = page.locator("#projects .card-link");
-  await expect(cards).toHaveCount(6);
+  await expect(cards).toHaveCount(7);
   await expect(cards.first()).toHaveAttribute("href", "/p/auth/");
-  await expect(cards.last()).toHaveAttribute("href", "/p/alxnko-dev/");
+  await expect(cards.last()).toHaveAttribute("href", "/p/meowquiz/");
 });
 
 test("Cat3D: poster only under reduced motion; otherwise the renderer loads lazily", async ({ browser }, info) => {

@@ -1,8 +1,8 @@
 import { test, expect, PROBED } from "./fixtures";
 
-const SLUGS = ["auth", "meowsenger", "ui", "moonmeow", "sunmeow", "alxnko-dev"];
+const SLUGS = ["auth", "meowsenger", "ui", "moonmeow", "sunmeow", "alxnko-dev", "meowquiz"];
 
-test("six project pages: summary, what, how + diagram, facts, links, a resolved status", async ({ page }) => {
+test("seven project pages: summary, what, how + diagram, facts, links, a resolved status", async ({ page }) => {
   for (const slug of SLUGS) {
     await page.goto(`/p/${slug}/`);
     await expect(page.locator("h1")).toBeVisible();
