@@ -11,7 +11,7 @@ async function makeKey() {
 }
 
 async function signIdToken(kp: CryptoKeyPair, payload: Record<string, unknown>, alg = "ES256", kid = "k1") {
-  const header = b64urlEncode(enc.encode(JSON.stringify({ alg, kid })));
+  const header = b64urlEncode(enc.encode(JSON.stringify({ alg, kid, typ: "JWT" })));
   const body = b64urlEncode(enc.encode(JSON.stringify(payload)));
   const input = `${header}.${body}`;
   const sig = new Uint8Array(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, kp.privateKey, enc.encode(input)));
@@ -76,6 +76,12 @@ async function signWith(kp: CryptoKeyPair, header: Record<string, unknown>, payl
   return `${input}.${b64urlEncode(sig)}`;
 }
 
+async function signRaw(kp: CryptoKeyPair, payloadJson: string) {
+  const input = `${b64urlEncode(enc.encode(JSON.stringify({ alg: "ES256", kid: "k1", typ: "JWT" })))}.${b64urlEncode(enc.encode(payloadJson))}`;
+  const sig = new Uint8Array(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, kp.privateKey, enc.encode(input)));
+  return `${input}.${b64urlEncode(sig)}`;
+}
+
 test("verifyIdToken accepts a well-formed token and rejects bad signature/alg/shape", async () => {
   const { kp, jwks } = await makeKey();
   const c = mk(jwksFetch(jwks));
@@ -102,9 +108,10 @@ test("verifyIdToken enforces exp (required, 60s skew), nbf and iat", async () =>
   const c = mk(jwksFetch(jwks));
   const v = async (over: Record<string, unknown>, now = NOW) => c.verifyIdToken(await signIdToken(kp, base(over)), { nonce: "n1", now });
   for (const exp of [undefined, null, "9999999999", { a: 1 }]) await fails(v({ exp }), "exp-missing");
-  // NaN/Infinity serialize to null in JSON, so they arrive as null
-  await fails(v({ exp: Number.NaN }), "exp-missing");
-  await fails(v({ exp: Number.POSITIVE_INFINITY }), "exp-missing");
+  // JSON.stringify would turn Infinity into null, so craft the raw payload: 1e400 parses to Infinity
+  const inf = await signRaw(kp, JSON.stringify(base({ exp: 0 })).replace('"exp":0', '"exp":1e400'));
+  expect(JSON.parse(`{"e":1e400}`).e).toBe(Infinity);
+  await fails(c.verifyIdToken(inf, { nonce: "n1", now: NOW }), "exp-missing");
   expect((await v({ exp: NOW - 60 })).sub).toBe("u1"); // now == exp + 60
   await fails(v({ exp: NOW - 61 }), "expired");
   expect((await v({ nbf: NOW + 60 })).sub).toBe("u1");
@@ -122,6 +129,10 @@ test("verifyIdToken binds token purpose, aud/azp and kid", async () => {
   expect((await c.verifyIdToken(await signWith(kp, { ...hdr, typ: "JWT" }, base()), { nonce: "n1", now: NOW })).sub).toBe("u1");
   await fails(c.verifyIdToken(await signWith(kp, { ...hdr, typ: "at+jwt" }, base()), { nonce: "n1", now: NOW }), "wrong-token-type");
   await fails(v({ token_use: "access" }), "wrong-token-type");
+  await fails(v({ token_use: undefined }), "wrong-token-type");
+  for (const typ of ["application/at+jwt", "AT+JWT", "jwt", undefined]) {
+    await fails(c.verifyIdToken(await signWith(kp, { ...hdr, typ }, base()), { nonce: "n1", now: NOW }), "wrong-token-type");
+  }
   expect((await v({ aud: ["mw_demo"], azp: undefined })).sub).toBe("u1");
   expect((await v({ aud: ["other", "mw_demo"], azp: "mw_demo" })).sub).toBe("u1");
   await fails(v({ aud: ["other"] }), "aud-mismatch");
@@ -246,4 +257,75 @@ test("config-as-code: defineAuthClient + provision PUTs to the management API", 
   expect((captured!.init.headers as Record<string, string>).Authorization).toBe("Bearer mgmt_t");
   const body = JSON.parse(String(captured!.init.body));
   expect(body).toMatchObject({ name: "my-app", redirect_uris: "https://app/cb", scopes: "openid profile", verified_only: "true" });
+});
+
+test("JWKS: junk entries are dropped, unusable bodies never replace a good cache", async () => {
+  const { kp, jwks } = await makeKey();
+  const good = jwks.keys[0];
+  let body: unknown = { keys: [null, good, 5, "x", { kid: 1, kty: "EC" }, { kid: "nokty" }] };
+  let clock = 0;
+  const f = (async () => new Response(JSON.stringify(body))) as unknown as typeof fetch;
+  const c = mk(f, { nowMs: () => clock, jwksTtlSeconds: 10 });
+  const tok = await signIdToken(kp, base());
+  expect((await c.verifyIdToken(tok, { nonce: "n1", now: NOW })).sub).toBe("u1"); // [null, good] mixed
+  for (const bad of [{ keys: [] }, { keys: [null] }, { keys: [null, 1] }]) {
+    body = bad;
+    clock += 100_000; // TTL expired -> refetch gets the bad body
+    await fails(c.verifyIdToken(tok, { nonce: "n1", now: NOW }), "jwks-unavailable");
+  }
+  body = { keys: [null, good] };
+  expect((await c.verifyIdToken(tok, { nonce: "n1", now: NOW })).sub).toBe("u1");
+  const cold = mk((async () => new Response(JSON.stringify({ keys: [null] }))) as unknown as typeof fetch);
+  await fails(cold.verifyIdToken(tok, { nonce: "n1", now: NOW }), "jwks-unavailable");
+});
+
+test("verifyIdToken rejects a non-finite clock before comparing times", async () => {
+  const { kp, jwks } = await makeKey();
+  const tok = await signIdToken(kp, base());
+  await fails(mk(jwksFetch(jwks)).verifyIdToken(tok, { nonce: "n1", now: Number.NaN }), "bad-clock");
+  await fails(mk(jwksFetch(jwks), { nowMs: () => Number.NaN }).verifyIdToken(tok, { nonce: "n1" }), "bad-clock");
+});
+
+test("jwksTtlSeconds must be finite and > 0, else default 3600 (Infinity is not forever)", async () => {
+  const { kp, jwks } = await makeKey();
+  const tok = await signIdToken(kp, base());
+  for (const ttl of [Number.POSITIVE_INFINITY, Number.NaN, 0, -5]) {
+    let fetches = 0;
+    let clock = 0;
+    const f = (async () => (fetches++, new Response(JSON.stringify(jwks)))) as unknown as typeof fetch;
+    const c = mk(f, { nowMs: () => clock, jwksTtlSeconds: ttl });
+    await c.verifyIdToken(tok, { nonce: "n1", now: NOW });
+    clock = 3_599_000;
+    await c.verifyIdToken(tok, { nonce: "n1", now: NOW });
+    expect(fetches).toBe(1);
+    clock = 3_601_000;
+    await c.verifyIdToken(tok, { nonce: "n1", now: NOW });
+    expect(fetches).toBe(2);
+  }
+});
+
+test("JWKS: unknown kid on a cold start costs exactly one fetch; cached-then-unknown costs one forced refetch", async () => {
+  const { kp, jwks } = await makeKey();
+  let fetches = 0;
+  const f = (async () => (fetches++, new Response(JSON.stringify(jwks)))) as unknown as typeof fetch;
+  const c = mk(f, { nowMs: () => 0 });
+  await fails(c.verifyIdToken(await signIdToken(kp, base(), "ES256", "nope"), { nonce: "n1", now: NOW }), "unknown-kid");
+  expect(fetches).toBe(1);
+  await fails(c.verifyIdToken(await signIdToken(kp, base(), "ES256", "nope2"), { nonce: "n1", now: NOW }), "unknown-kid");
+  expect(fetches).toBe(2); // cached keys + unknown kid -> one forced refetch
+});
+
+test("JWKS: a failed in-flight fetch is shared by concurrent callers and not cached", async () => {
+  const { kp, jwks } = await makeKey();
+  let fetches = 0;
+  let ok = false;
+  const f = (async () => (fetches++, await Promise.resolve(), ok ? new Response(JSON.stringify(jwks)) : new Response("x", { status: 503 }))) as unknown as typeof fetch;
+  const c = mk(f);
+  const tok = await signIdToken(kp, base());
+  const rs = await Promise.allSettled([c.verifyIdToken(tok, { nonce: "n1", now: NOW }), c.verifyIdToken(tok, { nonce: "n1", now: NOW })]);
+  for (const r of rs) expect((r as PromiseRejectedResult).reason.code).toBe("jwks-unavailable");
+  expect(fetches).toBe(1);
+  ok = true;
+  expect((await c.verifyIdToken(tok, { nonce: "n1", now: NOW })).sub).toBe("u1");
+  expect(fetches).toBe(2);
 });

@@ -1,4 +1,4 @@
-import { b64urlEncode, b64urlDecode, sha256 } from "@meowerse/auth-shared";
+import { b64urlEncode, b64urlDecode, sha256, assertIdToken } from "@meowerse/auth-shared";
 
 /**
  * `@meowerse/auth` — the relying-party SDK for "Auth with Meowerse" (spec §9).
@@ -14,7 +14,7 @@ export interface AuthClientConfig {
   clientSecret?: string;
   redirectUri: string;
   fetch?: typeof fetch;
-  /** How long a fetched JWKS is trusted before refetching (default 3600). */
+  /** How long a fetched JWKS is trusted, in seconds. Must be finite and > 0, otherwise the default 3600 is used (never "forever"). */
   jwksTtlSeconds?: number;
   /** Clock in ms for JWKS cache timing (default Date.now); injectable for tests. */
   nowMs?: () => number;
@@ -53,6 +53,7 @@ export type IdTokenErrorCode =
   | "kid-missing"
   | "unknown-kid"
   | "jwks-unavailable"
+  | "bad-clock"
   | "bad-signature"
   | "exp-missing"
   | "expired"
@@ -86,7 +87,8 @@ export function createAuthClient(config: AuthClientConfig): AuthClient {
   const doFetch = config.fetch ?? fetch;
   const issuer = config.issuer.replace(/\/$/, "");
   const nowMs = config.nowMs ?? Date.now;
-  const ttlMs = (config.jwksTtlSeconds ?? 3600) * 1000;
+  const ttlSeconds = config.jwksTtlSeconds;
+  const ttlMs = (typeof ttlSeconds === "number" && Number.isFinite(ttlSeconds) && ttlSeconds > 0 ? ttlSeconds : 3600) * 1000;
   let jwksCache: { keys: JsonWebKey[]; fetchedAt: number } | null = null;
   let inflight: Promise<JsonWebKey[]> | null = null;
   let lastForcedAt: number | null = null;
@@ -101,7 +103,12 @@ export function createAuthClient(config: AuthClientConfig): AuthClient {
         if (!res.ok) throw new Error("status");
         const body = (await res.json()) as { keys?: unknown };
         if (!body || !Array.isArray(body.keys)) throw new Error("shape");
-        jwksCache = { keys: body.keys as JsonWebKey[], fetchedAt: nowMs() };
+        // Keep only usable entries so a junk element can never poison the cache or crash `.find`.
+        const keys = (body.keys as unknown[]).filter(
+          (k): k is JsonWebKey => !!k && typeof k === "object" && typeof (k as { kid?: unknown }).kid === "string" && typeof (k as { kty?: unknown }).kty === "string",
+        );
+        if (keys.length === 0) throw new Error("no usable keys");
+        jwksCache = { keys, fetchedAt: nowMs() };
         return jwksCache.keys;
       } catch {
         throw new IdTokenError("jwks-unavailable");
@@ -115,8 +122,10 @@ export function createAuthClient(config: AuthClientConfig): AuthClient {
   async function getKey(kid: string): Promise<JsonWebKey> {
     const find = (keys: JsonWebKey[]) => keys.find((k) => (k as { kid?: string }).kid === kid);
     const fresh = jwksCache && nowMs() - jwksCache.fetchedAt < ttlMs;
+    const loadedNow = !fresh;
     const hit = find(fresh ? jwksCache!.keys : await loadJwks());
     if (hit) return hit;
+    if (loadedNow) throw new IdTokenError("unknown-kid"); // keys were just fetched: a forced refetch cannot help
     // Unknown kid: at most one forced refetch (joining any in-flight one), and
     // at most one new forced fetch per 30s so garbage kids cannot hammer the OP.
     if (!inflight) {
@@ -179,7 +188,10 @@ export function createAuthClient(config: AuthClientConfig): AuthClient {
 
     async verifyIdToken(idToken, opts) {
       if (typeof opts?.nonce !== "string" || opts.nonce === "") throw new IdTokenError("nonce-required");
-      return verifyEs256(idToken, getKey, { iss: issuer, aud: config.clientId, nonce: opts.nonce, now: opts.now ?? Math.floor(nowMs() / 1000) });
+      const ms = nowMs();
+      const now = opts.now ?? Math.floor(ms / 1000);
+      if (!Number.isFinite(ms) || typeof now !== "number" || !Number.isFinite(now)) throw new IdTokenError("bad-clock");
+      return verifyEs256(idToken, getKey, { iss: issuer, aud: config.clientId, nonce: opts.nonce, now });
     },
 
     buildLogoutUrl(opts = {}) {
@@ -230,8 +242,8 @@ async function verifyEs256(
   if (now > payload.exp + SKEW_SECONDS) throw new IdTokenError("expired");
   if (payload.nbf !== undefined && (!num(payload.nbf) || now + SKEW_SECONDS < payload.nbf)) throw new IdTokenError("not-yet-valid");
   if (payload.iat !== undefined && (!num(payload.iat) || payload.iat > now + SKEW_SECONDS)) throw new IdTokenError("iat-in-future");
-  // The server's access tokens are typ at+jwt / token_use access; never accept one as an id_token.
-  if (header.typ === "at+jwt" || payload.token_use === "access") throw new IdTokenError("wrong-token-type");
+  // Allow-list shared with the server: only typ "JWT" + token_use "id" is an id_token.
+  if (!assertIdToken(header, payload)) throw new IdTokenError("wrong-token-type");
   if (payload.iss !== opts.iss) throw new IdTokenError("iss-mismatch");
   const aud = payload.aud;
   if (!(aud === opts.aud || (Array.isArray(aud) && aud.includes(opts.aud)))) throw new IdTokenError("aud-mismatch");

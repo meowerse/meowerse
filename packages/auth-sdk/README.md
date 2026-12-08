@@ -69,7 +69,13 @@ Failures throw `IdTokenError` whose `code` (type `IdTokenErrorCode`, equal to
 `wrong-token-type`, `iss-mismatch`, `aud-mismatch`, `azp-mismatch`,
 `nonce-required`, `nonce-mismatch`.
 
-The JWKS is cached for `jwksTtlSeconds` (default 3600). An unknown `kid` triggers
+`id_token`s returned by the refresh grant carry no `nonce`, so they cannot be
+verified through `verifyIdToken` (which requires one); use the id_token from the
+original code exchange.
+
+The JWKS is cached for `jwksTtlSeconds` (finite and > 0, otherwise the default
+3600 is used; Infinity does not mean forever). Only entries with a string `kid`
+and `kty` are kept; a body with no usable keys is `jwks-unavailable`. An unknown `kid` triggers
 one shared refetch (at most one forced refetch per 30s); a failing JWKS endpoint
 fails closed with `jwks-unavailable` and never replaces a good cache.
 
