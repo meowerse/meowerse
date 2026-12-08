@@ -87,12 +87,12 @@ export async function stack(opts: StackOpts = {}) {
   const waited: Promise<unknown>[] = [];
   const ctx = { waitUntil: (p: Promise<unknown>) => void waited.push(p), passThroughOnException() {} } as unknown as ExecutionContext;
 
-  const call = (path: string, init: { sess?: string; cookie?: string; body?: Record<string, string>; basic?: [string, string]; method?: string; ctx?: boolean; rawBody?: string } = {}) =>
+  const call = (path: string, init: { sess?: string; cookie?: string; body?: Record<string, string>; basic?: [string, string]; method?: string; ctx?: boolean; rawBody?: string; contentType?: string } = {}) =>
     handle(
       new Request(`${ISS}${path}`, {
         method: init.method ?? (init.body || init.rawBody ? "POST" : "GET"),
         headers: {
-          "Content-Type": "application/json", "CF-Connecting-IP": "203.0.113.9", "User-Agent": "lstack",
+          "Content-Type": init.contentType ?? "application/json", "CF-Connecting-IP": "203.0.113.9", "User-Agent": "lstack",
           ...(init.basic ? { Authorization: "Basic " + btoa(`${init.basic[0]}:${init.basic[1]}`) } : {}),
           Cookie: [init.sess ? `__Host-mw_sess=${init.sess}` : "", init.cookie ?? ""].filter(Boolean).join("; "),
         },
