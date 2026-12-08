@@ -3,6 +3,7 @@ import { env, runInDurableObject } from "cloudflare:test";
 import { describe, it, expect, beforeAll } from "vitest";
 import schemaSql from "../schema.sql?raw";
 import { handle } from "./index";
+import { sha256hex } from "./session";
 import { runJobs } from "./lifecycle";
 import { d1Client } from "./db";
 import type { Conversation } from "./conversation";
@@ -186,6 +187,32 @@ describe("journeys end to end (real D1 + real DOs, signed tokens through the rou
     expect((await handle(logoutReq(await issuer.logout(A, nowS())), lifeEnv(), deps())).status).toBe(200);
     expect(await old.closed).toBe(4001);
     expect(await stillOpen(fresh.closed)).toBe(true);
+  });
+  it("logout of ONE device (Meowsenger's own /auth/logout): that device's passive sockets close, the other device stays", async () => {
+    const D = "acct_dave0000004";
+    const rawOne = "raw_cookie_one", rawTwo = "raw_cookie_two";
+    const one = await sha256hex(rawOne), two = await sha256hex(rawTwo);
+    await seedSession(one, D); await seedSession(two, D);
+    const c1 = await socket("j4_g", D, one), c2 = await socket("j4_g", D, two), i1 = await inboxSocket(D, one), i2 = await inboxSocket(D, two);
+    const out = await handle(new Request("https://meowsenger.test/auth/logout", { method: "POST", headers: { Origin: "https://meowsenger.test", Cookie: `__Host-mw_session=${rawOne}` } }), lifeEnv(), deps());
+    expect(out.status).toBe(200);
+    expect(await c1.closed).toBe(4001); expect(await i1.closed).toBe(4001);
+    expect(await stillOpen(c2.closed)).toBe(true); expect(await stillOpen(i2.closed)).toBe(true);
+    // flag off: the same logout leaves the passive socket alone (the pre-lifecycle behaviour is unchanged)
+    const three = await sha256hex("raw_cookie_three"); await seedSession(three, D);
+    const c3 = await socket("j4_g", D, three);
+    await handle(new Request("https://meowsenger.test/auth/logout", { method: "POST", headers: { Origin: "https://meowsenger.test", Cookie: "__Host-mw_session=raw_cookie_three" } }), lifeEnv({ LIFECYCLE_RECEIVER: "0" }), deps());
+    expect(await stillOpen(c3.closed)).toBe(true);
+  });
+  it("reapply job: a DO restored from backup gets every erased sub re-tombstoned", async () => {
+    const E = "acct_erin00000005";
+    await DB.prepare("INSERT OR IGNORE INTO erased_subjects (sub, erased_at, source) VALUES (?, 1, 'event')").bind(E).run();
+    await putMessages("c_restored", [["m1", E, "from the restored backup"], ["m2", B, "bob"]]);
+    await DB.prepare("INSERT INTO lifecycle_jobs (id, kind, chat_id, phase, created_at, updated_at) VALUES ('job_'||lower(hex(randomblob(16))), 'reapply', 'c_restored', 'A', 1, 1)").run();
+    await runJobs(lifeEnv(), deps(), 20);
+    const rows = await senders("c_restored");
+    expect(rows[0]!.sender_id).toMatch(/^del_/); expect(rows[0]!.body).toBe("from the restored backup"); expect(rows[1]!.sender_id).toBe(B);
+    expect((await DB.prepare("SELECT done_at FROM lifecycle_jobs WHERE kind = 'reapply'").first<{ done_at: number | null }>())!.done_at).not.toBeNull();
   });
   it("delete account: sockets die, history shows a per-chat 'del_' sender, the solo room is wiped, login is refused, and a second job run is a no-op", async () => {
     const x = await room("j3");

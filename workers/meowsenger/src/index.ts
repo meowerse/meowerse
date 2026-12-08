@@ -144,7 +144,7 @@ export async function handle(req: Request, env: Env, deps: Deps): Promise<Respon
   if (path === "/auth/login" && (m === "GET" || m === "HEAD")) return handleLogin(deps.auth());
   if (path === "/auth/callback" && (m === "GET" || m === "HEAD")) return handleCallback(req, env, deps);
   if (path === "/api/session" && m === "GET") return handleSession(req, deps.getDb(), deps.now(), cors);
-  if (path === "/auth/logout" && m === "POST") return handleLogout(req, deps.getDb(), deps.now(), cors);
+  if (path === "/auth/logout" && m === "POST") return handleLogout(req, deps.getDb(), deps.now(), cors, { env, deps });
 
   // Slice 7: account privacy (auto-group-add opt-out) + invite resolve/accept by
   // code. These are NOT chat-scoped, so they live outside the /api/chats/:id block.

@@ -76,6 +76,30 @@ function world(flags: Partial<Env> = {}) {
 
 const drain = async (x: ReturnType<typeof world>, runs = 30) => { for (let i = 0; i < runs; i++) await runJobs(x.env, x.deps, 20); };
 
+describe("blast radius: with every lifecycle flag unset no statement touches the lifecycle tables", () => {
+  it("login callback, local logout, cron and both endpoints run without one lifecycle_* / erased_subjects statement", async () => {
+    const x = world();
+    const env = { ...x.env, LIFECYCLE_RECEIVER: undefined, LIFECYCLE_RECONCILE: undefined, LIFECYCLE_ORPHAN_CLEANUP: undefined } as Env;
+    const seen: string[] = [];
+    const spy: DbClient = {
+      all: (q, p) => { seen.push(q); return x.db.all(q, p); }, first: (q, p) => { seen.push(q); return x.db.first(q, p); },
+      run: (q, p) => { seen.push(q); return x.db.run(q, p); }, batch: (st) => { seen.push(...st.map((t) => t.sql)); return x.db.batch!(st); },
+    };
+    const auth = { async exchangeCode() { return { access_token: "AT", id_token: "ID", expires_in: 60 }; }, async verifyIdToken() { return { sub: SUB }; } } as unknown as AuthClient;
+    const d = { ...x.deps, getDb: () => spy, auth: () => auth, fetchFn: (async () => new Response(JSON.stringify({ sub: SUB, preferred_username: "alice" }))) as unknown as typeof fetch } as Deps;
+    const cb = new Request("https://meowsenger.test/auth/callback?code=c&state=st", { headers: { Cookie: "__Host-mw_txn=" + encodeURIComponent(JSON.stringify({ state: "st", nonce: "n", codeVerifier: "v" })) } });
+    expect((await handleCallback(cb, env, d)).status).toBe(302);
+    const cookie = /__Host-mw_session=([^;]+)/.exec((await handleCallback(cb, env, d)).headers.get("Set-Cookie") ?? "")![1]!;
+    const out = await handle(new Request("https://meowsenger.test/auth/logout", { method: "POST", headers: { Origin: "https://meowsenger.test", Cookie: `__Host-mw_session=${cookie}` } }), env, d);
+    expect(out.status).toBe(200);
+    await scheduledLifecycle(env, d, 12 * 300_000);
+    expect((await handle(logoutReq("x"), env, d)).status).toBe(404);
+    expect((await handle(eventReq("x"), env, d)).status).toBe(404);
+    expect(seen.length).toBeGreaterThan(3); // the spy really saw the login and logout statements
+    expect(seen.filter((q) => /erased_subjects|lifecycle_/.test(q))).toEqual([]);
+  });
+});
+
 describe("receiver endpoints", () => {
   it("are 404 while LIFECYCLE_RECEIVER is off (default)", async () => {
     const x = world({ LIFECYCLE_RECEIVER: "0" });

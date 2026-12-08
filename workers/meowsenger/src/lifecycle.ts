@@ -80,6 +80,25 @@ async function runInline(env: Env, deps: Deps, jobId: string): Promise<void> {
   try { await runJobs(env, deps, INLINE_BUDGET, jobId); } catch { console.log("lifecycle_inline_failed"); }
 }
 
+/**
+ * Meowsenger's own sign-out of ONE device (`POST /auth/logout`): the session row is already gone; queue a revoke job so
+ * that device's passive sockets close too (the other devices' sessions are re-checked and stay open). No-op while off.
+ */
+export async function revokeAfterLocalLogout(env: Env, deps: Deps, sub: string): Promise<void> {
+  if (!receiverOn(env)) return;
+  const db = deps.getDb();
+  const now = deps.now();
+  const id = randomId("job_");
+  try {
+    const [n] = await db.batch!([
+      { sql: "INSERT INTO lifecycle_jobs (id, kind, sub, toe, phase, created_at, updated_at) SELECT ?, 'revoke', ?, ?, 'A', ?, ? WHERE NOT EXISTS (SELECT 1 FROM erased_subjects WHERE sub = ?)", params: [id, sub, now, now, now, sub] },
+    ]);
+    if (n) await runInline(env, deps, id);
+  } catch {
+    console.log("lifecycle_local_logout_enqueue_failed"); // the sockets still re-check their session per frame; the logout itself already succeeded
+  }
+}
+
 /** POST /oidc/backchannel-logout (OIDC Back-Channel Logout 1.0, account-wide). */
 export async function handleBackchannelLogout(req: Request, env: Env, deps: Deps): Promise<Response> {
   const body = await readGuarded(req);

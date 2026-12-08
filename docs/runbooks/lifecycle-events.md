@@ -79,7 +79,10 @@ Code: `workers/meowsenger/src/lifecycle.ts`. Everything is OFF by default; none 
 4. Owner flips `LIFECYCLE_RECONCILE="1"` after reading the `reconcile_dry checked=<n> gone=<m>` counts, and
    `LIFECYCLE_ORPHAN_CLEANUP` last (`dry` first).
 
-Turning `LIFECYCLE_RECEIVER` back to `"0"` pauses the job cron: open jobs resume when it is turned on again (every step is idempotent).
+**Rollback trap:** `LIFECYCLE_RECEIVER` also gates the erased-subject login refusal and the job cron. Setting it back to `"0"`
+stops the receivers (they answer 404), pauses open jobs (they resume when it is turned on again; every step is idempotent) and
+LIFT the refusal for deleted accounts. To stop events, roll back by disabling the recipient in Auth
+(`UPDATE lifecycle_recipients SET status='disabled' ...`, section above) and leave this flag on.
 
 ## Inspect (no subjects in logs; use SQL)
 
@@ -92,7 +95,7 @@ Log lines: `bcl_reject <code>`, `set_reject <code>`, `lifecycle_logout sessions=
 
 ## Restore repair (non-destructive SQL)
 
-* Meowsenger D1 restored: nothing to do. Hourly reconcile re-purges resurrected rows and rebuilds `erased_subjects` from Auth (needs `LIFECYCLE_RECONCILE="1"`). A logout (not purge) that was delivered before the restore is NOT replayed; sessions come back until they expire (7 days).
+* Meowsenger D1 restored (**known gap, owner decision**): nothing replays logouts that were already delivered, so a restored `sessions` row is valid again until it expires (7 days). Deleted accounts are repaired: hourly reconcile re-purges resurrected rows and rebuilds `erased_subjects` from Auth (needs `LIFECYCLE_RECONCILE="1"`). A logout (not purge) that was delivered before the restore is NOT replayed; sessions come back until they expire (7 days).
 * A Conversation DO restored from PITR: re-apply every erasure to that chat:
   ```sql
   INSERT INTO lifecycle_jobs (id, kind, chat_id, phase, created_at, updated_at)

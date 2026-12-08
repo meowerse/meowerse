@@ -35,6 +35,20 @@ describe("useInbox link state", () => {
   });
 });
 
+describe("useInbox revoked frame", () => {
+  it("{revoked, reason:'session'} raises session-ended at once (not on a later 401); a plain chat_update does not", () => {
+    const onDelta = vi.fn();
+    renderHook(() => useInbox("", true, onDelta));
+    act(() => inbox().mockOpen());
+    act(() => inbox().mockEmit({ type: "chat_update", chatId: "c1", preview: "hi", at: 1, senderId: "u2" }));
+    expect(onDelta).toHaveBeenCalledTimes(1);
+    expect(hasSessionEnded()).toBe(false);
+    act(() => inbox().mockEmit({ type: "revoked", reason: "session" }));
+    expect(hasSessionEnded()).toBe(true);
+    expect(onDelta).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("useInbox link reset", () => {
   it("session end: open -> ended, down -> ended (never stays green / reconnecting)", () => {
     const a = renderHook(() => useInbox("", true, vi.fn()));
