@@ -26,7 +26,10 @@ import {
   GATE_VERSION,
   loadWorkspaceGraph,
   parseLedger,
-  reapAll,
+  interrupt,
+  isInterrupted,
+  reapStale,
+  setPidfileDir,
   runDag,
   settle,
   stageDotenvFiles,
@@ -144,15 +147,22 @@ if (import.meta.main) {
     process.exit(EXIT.usage);
   }
 
-  // Stages run in their own process groups (so Ctrl-C no longer reaches them): reap every group, then exit non-zero.
-  for (const sig of ["SIGINT", "SIGTERM"] as const) {
+  // Stages run in their own process groups (so Ctrl-C/hangup no longer reaches them): on a signal, stop scheduling,
+  // reap every group and exit non-zero without recording a verdict.
+  const interruptAc = new AbortController();
+  for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
     process.on(sig, () => {
-      void reapAll().then(() => process.exit(sig === "SIGINT" ? 130 : 143));
+      interruptAc.abort();
+      void interrupt().then(() => process.exit(sig === "SIGINT" ? 130 : sig === "SIGHUP" ? 129 : 143));
     });
   }
 
   const root = out(["git", "rev-parse", "--show-toplevel"]);
   process.chdir(root);
+  const gitCommon = out(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"]);
+  const staleReaped = await reapStale(gitCommon);
+  if (staleReaped.length) console.error(`gate: reaped stale stage process group(s) left by a dead gate: ${staleReaped.join(", ")}`);
+  setPidfileDir(gitCommon);
   const ledgerPath = join(out(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"]), "meowerse-gate-ledger.jsonl");
   const ledger: Entry[] = existsSync(ledgerPath) ? parseLedger(readFileSync(ledgerPath, "utf8")) : [];
   const fileCache = new Map<string, Uint8Array | string>();
@@ -306,7 +316,7 @@ if (import.meta.main) {
       }
       console.log(`-- ${s.name}: ${rc === 0 ? "OK" : `FAIL (rc=${rc})`} in ${sec}s${hash ? ` [hash ${hash.slice(0, 12)}]` : ""}`);
       return { name: s.name, sec, rc, ...(hash ? { hash } : {}) };
-    });
+    }, interruptAc.signal);
 
     for (const s of rest) {
       const r = results.get(s.name);
@@ -315,6 +325,12 @@ if (import.meta.main) {
     if (failed) stageResult = "fail";
   }
 
+  if (isInterrupted()) {
+    // killed stages can exit 0: an interrupted run is never a verdict and writes nothing to the ledger
+    console.error("GATE INTERRUPTED: no verdict recorded");
+    await interrupt();
+    process.exit(130);
+  }
   const { dirty, changed } = settle(pre0, snap());
   if (pre0.dirty) console.error("INVALID: the tree was dirty at start; commit or stash first (a dirty run is never authoritative)");
   if (changed) console.error("INVALID: the tree changed during the run (HEAD, status or file contents differ before/after)");

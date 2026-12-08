@@ -1,6 +1,6 @@
 // Pure parts of scripts/gate.ts (separate so bun test coverage sees a fully covered file).
 import { spawn } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 export type Stage = {
@@ -31,7 +31,7 @@ export const STAGES: Stage[] = [
   { name: "lint", cmd: ["bun", "run", "lint"], deps: ["install"], slots: 4 },
   { name: "typecheck", cmd: ["bun", "run", "typecheck"], deps: ["install", "lint"], slots: 2 },
   { name: "typecheck-selftest", cmd: ["bun", "run", "typecheck:selftest"], deps: ["install", "typecheck"], slots: 2, reusable: true },
-  { name: "test", cmd: ["bun", "run", "test"], deps: ["install", "typecheck"], slots: 5 },
+  { name: "test", cmd: ["bun", "run", "test"], deps: ["install", "typecheck", "build-meowsenger-web"], slots: 5 },
   { name: "build-web", cmd: ["bun", "run", "--filter", "@meowerse/web", "build"], turboCmd: ["bunx", "turbo", "run", "build", "--filter=@meowerse/web"], cleanDirs: ["apps/web/dist"], deps: ["install", "lint"], slots: 2 },
   { name: "build-meowsenger-web", cmd: ["bun", "run", "--filter", "@meowerse/meowsenger-web", "build"], turboCmd: ["bunx", "turbo", "run", "build", "--filter=@meowerse/meowsenger-web"], cleanDirs: ["apps/meowsenger-web/dist"], deps: ["install", "lint"], slots: 1 },
   { name: "budget", cmd: ["bun", "run", "--filter", "@meowerse/web", "budget"], deps: ["build-web"], slots: 1, reusable: true },
@@ -336,6 +336,7 @@ export async function runDag<T extends { name: string; deps?: string[]; slots: n
   stages: T[],
   maxSlots: number,
   runOne: (stage: T, activeSlots: number, signal: AbortSignal) => Promise<R>,
+  outer?: AbortSignal,
 ): Promise<{ results: Map<string, R>; failed: boolean }> {
   const selected = new Set(stages.map((s) => s.name));
   const pending = [...stages];
@@ -345,6 +346,10 @@ export async function runDag<T extends { name: string; deps?: string[]; slots: n
   const ac = new AbortController();
   let usedSlots = 0;
   let failed = false;
+  // an external interrupt stops scheduling, aborts running stages and makes the DAG result a failure
+  const onOuter = () => { failed = true; ac.abort(); };
+  if (outer?.aborted) onOuter();
+  else outer?.addEventListener("abort", onOuter, { once: true });
 
   const canRun = (s: T) =>
     (s.deps ?? []).every((d) => !selected.has(d) || done.has(d)) &&
@@ -384,6 +389,11 @@ export async function runDag<T extends { name: string; deps?: string[]; slots: n
 
 /** Process groups of running stages, so a gate-level signal can reap every grandchild. */
 const activeGroups = new Set<number>();
+let interrupted = false;
+let pidfile: string | undefined;
+export const isInterrupted = () => interrupted;
+/** Test hook only. */
+export const resetInterrupt = () => { interrupted = false; };
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const killGroup = (pid: number, sig: NodeJS.Signals) => {
   try { process.kill(-pid, sig); } catch { /* group already gone */ }
@@ -391,22 +401,72 @@ const killGroup = (pid: number, sig: NodeJS.Signals) => {
 const groupAlive = (pid: number) => {
   try { process.kill(-pid, 0); return true; } catch { return false; }
 };
-/** SIGTERM the whole group, SIGKILL after `graceMs` if anything is left, and wait until the group is gone. */
-async function reapGroup(pid: number, graceMs: number): Promise<void> {
+/** /proc/<pid>/stat field 22 (start time in ticks), or undefined when the process is gone. Guards against pid reuse. */
+function procStart(pid: number): string | undefined {
+  try {
+    const st = readFileSync(`/proc/${pid}/stat`, "utf8");
+    return st.slice(st.lastIndexOf(")") + 2).split(" ")[19];
+  } catch { return undefined; }
+}
+/** SIGTERM the whole group, SIGKILL after `graceMs` if anything is left, then wait (bounded) until the group is gone. */
+async function reapGroup(pid: number, graceMs: number, killWaitMs = 10_000): Promise<void> {
   killGroup(pid, "SIGTERM");
-  const end = Date.now() + graceMs;
+  let end = Date.now() + graceMs;
   while (groupAlive(pid) && Date.now() < end) await sleep(25);
   if (groupAlive(pid)) {
     killGroup(pid, "SIGKILL");
-    while (groupAlive(pid)) await sleep(25);
+    end = Date.now() + killWaitMs;
+    while (groupAlive(pid) && Date.now() < end) await sleep(25);
+    if (groupAlive(pid)) console.error(`gate: process group ${pid} survived SIGKILL (uninterruptible?); giving up`);
   }
 }
-/** Kill and wait for every running stage's process group (gate SIGINT/SIGTERM handler). */
-export async function reapAll(graceMs = 3000): Promise<void> {
+/** Mark the gate interrupted and kill + wait for every running stage's process group (gate SIGINT/SIGTERM/SIGHUP handler). */
+export async function interrupt(graceMs = 3000): Promise<void> {
+  interrupted = true;
   await Promise.all([...activeGroups].map((pid) => reapGroup(pid, graceMs)));
 }
 
-/** Run one stage in its own process group; on abort the whole group (grandchildren included) is reaped before returning. */
+type Pidfile = { gate: number; gateStart?: string; groups: { pgid: number; start?: string }[] };
+const writePidfile = () => {
+  if (!pidfile) return;
+  try {
+    if (activeGroups.size === 0) { rmSync(pidfile, { force: true }); return; }
+    const body: Pidfile = {
+      gate: process.pid,
+      gateStart: procStart(process.pid),
+      groups: [...activeGroups].map((pgid) => ({ pgid, start: procStart(pgid) })),
+    };
+    writeFileSync(pidfile, JSON.stringify(body));
+  } catch { /* best effort */ }
+};
+/** Directory-scoped pidfile of this gate's stage groups (one file per gate pid; removed when no stage runs). */
+export function setPidfileDir(dir: string): void {
+  pidfile = join(dir, `meowerse-gate-${process.pid}.pids`);
+}
+/** At gate start: reap stage groups left behind by a gate that died without cleanup (SIGKILL, power loss). Returns reaped pgids. */
+export async function reapStale(dir: string, graceMs = 3000): Promise<number[]> {
+  const reaped: number[] = [];
+  for (const f of readdirSync(dir).filter((n) => /^meowerse-gate-\d+\.pids$/.test(n))) {
+    const path = join(dir, f);
+    try {
+      const rec = JSON.parse(readFileSync(path, "utf8")) as Pidfile;
+      const gateAlive = rec.gate !== process.pid && procStart(rec.gate) !== undefined && procStart(rec.gate) === rec.gateStart;
+      if (gateAlive) continue; // another live gate owns it
+      for (const g of rec.groups) {
+        const cur = procStart(g.pgid);
+        // a pgid cannot be reallocated while members live; if the leader is still present its start time must match
+        if (groupAlive(g.pgid) && (cur === undefined || cur === g.start)) {
+          await reapGroup(g.pgid, graceMs);
+          reaped.push(g.pgid);
+        }
+      }
+    } catch { /* unreadable pidfile */ }
+    rmSync(path, { force: true });
+  }
+  return reaped;
+}
+
+/** Run one stage in its own process group; on abort the whole group (grandchildren included) is reaped before returning. Refuses to start once interrupted; an interrupted stage never reports rc 0. */
 export async function execStage(
   cmd: string[],
   env: Record<string, string | undefined>,
@@ -414,7 +474,7 @@ export async function execStage(
   bufferOutput: boolean,
   graceMs = 3000,
 ): Promise<{ rc: number; output: string }> {
-  if (signal.aborted) return { rc: 130, output: "" };
+  if (signal.aborted || interrupted) return { rc: 130, output: "" };
   const child = spawn(cmd[0]!, cmd.slice(1), {
     env: env as NodeJS.ProcessEnv,
     detached: true,
@@ -422,9 +482,11 @@ export async function execStage(
   });
   const pid = child.pid!;
   activeGroups.add(pid);
+  writePidfile();
   let output = "";
   child.stdout?.on("data", (d) => (output += d));
   child.stderr?.on("data", (d) => (output += d));
+  const closed = new Promise<void>((res) => child.on("close", () => res()));
   const exited = new Promise<number>((res) => {
     child.on("error", () => res(127));
     child.on("exit", (code, sig) => res(code ?? (sig ? 128 + (sig === "SIGKILL" ? 9 : 15) : 1)));
@@ -433,13 +495,16 @@ export async function execStage(
   const onAbort = () => { reaping = reapGroup(pid, graceMs); };
   signal.addEventListener("abort", onAbort, { once: true });
   try {
-    const rc = await exited;
+    let rc = await exited;
     if (signal.aborted) await (reaping ??= reapGroup(pid, graceMs));
-    if (bufferOutput) await sleep(50); // let the last pipe chunks land
+    // 'close' keeps the last output chunks; bounded in case a surviving grandchild still holds the pipe
+    if (bufferOutput) await Promise.race([closed, sleep(5000)]);
+    if (interrupted && rc === 0) rc = 130;
     return { rc, output };
   } finally {
     signal.removeEventListener("abort", onAbort);
     activeGroups.delete(pid);
+    writePidfile();
   }
 }
 

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -13,6 +13,11 @@ import {
   findGreen,
   findStageGreen,
   GATE_VERSION,
+  interrupt,
+  isInterrupted,
+  reapStale,
+  resetInterrupt,
+  setPidfileDir,
   loadWorkspaceGraph,
   parseLedger,
   runDag,
@@ -382,6 +387,76 @@ test("aborting a stage reaps its whole process group (no surviving grandchild)",
     let alive = true;
     try { process.kill(gc, 0); } catch { alive = false; }
     expect(alive).toBe(false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("an interrupted run never yields a pass: a stage that exits 0 on SIGTERM reports non-zero, scheduling stops, no new stage starts", async () => {
+  const ac = new AbortController();
+  const started: string[] = [];
+  try {
+    const dag = runDag(
+      [
+        { name: "a", deps: [], slots: 1 },
+        { name: "b", deps: ["a"], slots: 1 },
+      ],
+      4,
+      async (s, _u, signal) => {
+        started.push(s.name);
+        // exits 0 when terminated
+        return execStage(["sh", "-c", "trap 'exit 0' TERM; sleep 300 & wait"], { ...process.env }, signal, true, 300).then((r) => ({ rc: r.rc }));
+      },
+      ac.signal,
+    );
+    await new Promise((r) => setTimeout(r, 200));
+    ac.abort();
+    await interrupt(300);
+    const res = await dag;
+    expect(isInterrupted()).toBe(true);
+    expect(res.failed).toBe(true);
+    expect(res.results.get("a")?.rc).not.toBe(0);
+    expect(started).toEqual(["a"]);
+    expect((await execStage(["true"], { ...process.env }, new AbortController().signal, true)).rc).toBe(130); // refuses to start
+  } finally {
+    resetInterrupt();
+  }
+});
+
+test("a leftover pidfile of a dead gate gets its surviving stage group reaped at start (and a live gate's is left alone)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gate-stale-"));
+  try {
+    // a surviving orphan group: its own session/group leader, pidfile claims a dead gate pid
+    const orphan = Bun.spawn(["setsid", "sh", "-c", "sleep 300 & wait"], { stdio: ["ignore", "ignore", "ignore"] });
+    const pgid = orphan.pid;
+    await new Promise((r) => setTimeout(r, 150));
+    const start = (pid: number) => readFileSync(`/proc/${pid}/stat`, "utf8").split(")").pop()!.trim().split(" ")[19];
+    writeFileSync(join(dir, "meowerse-gate-999999.pids"), JSON.stringify({ gate: 999999, gateStart: "1", groups: [{ pgid, start: start(pgid) }] }));
+    // live gate (this process) with a wrong start time is "dead" by pid reuse; a matching one must be skipped
+    writeFileSync(join(dir, "meowerse-gate-1.pids"), JSON.stringify({ gate: 1, gateStart: start(1), groups: [{ pgid: 1, start: start(1) }] }));
+    const reaped = await reapStale(dir, 300);
+    expect(reaped).toEqual([pgid]);
+    await orphan.exited;
+    let alive = true;
+    try { process.kill(-pgid, 0); } catch { alive = false; }
+    expect(alive).toBe(false);
+    expect(readdirSync(dir)).toEqual(["meowerse-gate-1.pids"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("gate registers a pidfile while a stage runs and removes it afterwards", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gate-pid-"));
+  try {
+    setPidfileDir(dir);
+    const p = execStage(["sleep", "0.3"], { ...process.env }, new AbortController().signal, false);
+    await new Promise((r) => setTimeout(r, 100));
+    const rec = JSON.parse(readFileSync(join(dir, `meowerse-gate-${process.pid}.pids`), "utf8"));
+    expect(rec.gate).toBe(process.pid);
+    expect(rec.groups.length).toBe(1);
+    await p;
+    expect(readdirSync(dir)).toEqual([]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
