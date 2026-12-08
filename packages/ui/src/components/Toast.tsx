@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useRef, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { cx } from "../lib/cx";
 
 type ToastItem = { id: number; message: string; variant: "success" | "error" | "info" };
@@ -15,10 +15,17 @@ export function ToastProvider({ children }: {
 }) {
   const [items, setItems] = useState<ToastItem[]>([]);
   const seq = useRef(0);
+  const timers = useRef(new Set<ReturnType<typeof setTimeout>>());
+  // a timer outliving the provider would setItems after unmount (and after a test DOM is torn down).
+  useEffect(() => { const t = timers.current; return () => { t.forEach(clearTimeout); t.clear(); }; }, []);
   const push = useCallback((t: ToastInput) => {
     const id = ++seq.current;
     setItems((cur) => [...cur, { id, message: t.message, variant: t.variant ?? "info" }]);
-    setTimeout(() => setItems((cur) => cur.filter((x) => x.id !== id)), t.duration ?? 3500);
+    const h = setTimeout(() => {
+      timers.current.delete(h);
+      setItems((cur) => cur.filter((x) => x.id !== id));
+    }, t.duration ?? 3500);
+    timers.current.add(h);
   }, []);
   return (
     <Ctx.Provider value={push}>
