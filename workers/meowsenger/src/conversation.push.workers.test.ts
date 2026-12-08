@@ -565,6 +565,23 @@ describe("Conversation offline push decision", () => {
     console.info(`COST 300-push-target room: d1=${m.d1.length} inbox_fetches=${m.inbox.length} pushes=${pushCalls().length} alarms=${m.alarms}`);
   });
 
+  it("(x900) large-group acceptance: 900 members (3 with live sockets) -> every member pushed exactly once, within the per-invocation budget, queue key gone; the roster is one read of 900 rows", async () => {
+    const users = Array.from({ length: 900 }, (_, i) => `u${i}`);
+    const c = newChat(); await seed(c, ["sender", ...users], users); await configureVapid(c);
+    const sender = await connect(c, "sender");
+    for (const u of ["u0", "u1", "u2"]) await connect(c, u); // active on one device: still pushed (per device)
+    const roster = await DB.prepare("SELECT COUNT(*) AS n FROM chat_members WHERE chat_id = ?").bind(c).first<{ n: number }>();
+    expect(roster?.n).toBe(901);
+    await send(sender, "one");
+    await vi.waitFor(() => expect(pushCalls()).toHaveLength(900), { timeout: 90_000 });
+    await vi.waitFor(async () => expect(await queued(c)).toBeUndefined(), { timeout: 10_000 });
+    expect(new Set(pushedTo()).size).toBe(900);
+    expect(pushedTo()).toContain(EP(`${c}-u0`));
+    expect(allDecisionLogs().some((l) => l.startsWith("push_decision overflow_dropped"))).toBe(false);
+    // the first invocation never exceeds the external subrequest budget (45): mirror write + target read + pushes
+    expect(Math.max(...outcomeLogs().map((l) => Number(/attempted=(\d+)/.exec(l)?.[1] ?? 0)))).toBeLessThanOrEqual(45);
+  }, 120_000);
+
   /** Alarm control for tests that must not race the runtime's own alarm firing: the
    *  auto-fired alarm is ALWAYS a no-op (a toggle could let a runtime-fired alarm overlap
    *  a manual one), `runAlarm` calls the real handler directly. */
