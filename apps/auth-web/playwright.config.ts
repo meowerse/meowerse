@@ -6,6 +6,8 @@ const PORT = process.env.E2E_PORT ?? "4381";
 
 export default defineConfig({
   testDir: "tests/e2e",
+  fullyParallel: true,
+  ...(process.env.E2E_WORKERS ? { workers: Number(process.env.E2E_WORKERS) } : {}),
   timeout: 45_000,
   reporter: "list",
   // bfcache is enabled (Playwright disables it by default) so back/forward behaves like a real browser.

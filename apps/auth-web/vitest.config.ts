@@ -8,6 +8,8 @@ import type { ViteUserConfig } from "vitest/config";
 // getViteConfig is typed for plain Vite config; vitest's `test` key is accepted at runtime.
 export default getViteConfig({
   test: {
+    pool: "threads",
+    ...(process.env.VITEST_MAX_WORKERS ? { maxWorkers: Number(process.env.VITEST_MAX_WORKERS) } : {}),
     exclude: ["tests/e2e/**", "node_modules/**", "dist*/**"], // Playwright specs run via `bun run e2e`
     coverage: {
       provider: "v8",

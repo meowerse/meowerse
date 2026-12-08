@@ -7,7 +7,7 @@
     "dev": "wrangler dev",
     "deploy": "bash ../../infra/cloudflare/preflight-auth.sh && wrangler deploy",
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.test.json",
-    "lint": "bun run --filter @meowerse/auth-web build && wrangler deploy --dry-run --outdir tmp/wr-auth",
+    "lint": "if [ -n \"$TURBO_HASH\" ]; then wrangler deploy --dry-run --outdir tmp/wr-auth; else bun run --filter @meowerse/auth-web build && wrangler deploy --dry-run --outdir tmp/wr-auth; fi",
     "test": "vitest run --coverage",
     "secret:db-url": "wrangler secret put DATABASE_URL",
     "secret:db-token": "wrangler secret put DATABASE_AUTH_TOKEN",

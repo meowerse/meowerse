@@ -7,7 +7,7 @@
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.test.json",
-    "lint": "bun run --filter @meowerse/meowsenger-web build && wrangler deploy --dry-run --outdir tmp/wr-meowsenger",
+    "lint": "if [ -n \"$TURBO_HASH\" ]; then wrangler deploy --dry-run --outdir tmp/wr-meowsenger; else bun run --filter @meowerse/meowsenger-web build && wrangler deploy --dry-run --outdir tmp/wr-meowsenger; fi",
     "test": "vitest run --coverage --config vitest.config.ts && vitest run --config vitest.workers.config.ts",
     "test:node": "vitest run --config vitest.config.ts",
     "test:do": "vitest run --config vitest.workers.config.ts",

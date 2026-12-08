@@ -46,10 +46,9 @@ async function hoverAll(page: Page, sel: string) {
   }
 }
 
-test("hovering every link on public pages prefetches only the allowlist and never requests a flow path", async ({ page }) => {
-  const seen = await watch(page);
-  const all = new Set<string>();
-  for (const start of ["/", "/about/", "/docs/", "/privacy/", "/terms/", "/404/"]) {
+for (const start of ["/", "/about/", "/docs/", "/privacy/", "/terms/", "/404/"]) {
+  test(`hovering every link on ${start} prefetches only the allowlist and never requests a flow path`, async ({ page }) => {
+    const seen = await watch(page);
     await page.goto(start);
     await hydrated(page);
     const links = page.locator("a[href^='/']");
@@ -60,14 +59,14 @@ test("hovering every link on public pages prefetches only the allowlist and neve
       const [marked, path] = await a.evaluate((el) => [el.hasAttribute("data-astro-prefetch"), new URL((el as HTMLAnchorElement).href).pathname] as const);
       if (marked && path !== new URL(page.url()).pathname) await expect.poll(() => prefetched(page)).toContain(path);
     }
-    (await prefetched(page)).forEach((p) => all.add(p));
+    const all = new Set(await prefetched(page));
     await page.waitForLoadState("networkidle");
-  }
-  expect(all.size).toBeGreaterThan(0);
-  for (const p of all) expect(ALLOWED_PREFETCH).toContain(p);
-  expect(seen.flow()).toEqual([]);
-  expect(seen.violations).toEqual([]);
-});
+    expect(all.size).toBeGreaterThan(0);
+    for (const p of all) expect(ALLOWED_PREFETCH).toContain(p);
+    expect(seen.flow()).toEqual([]);
+    expect(seen.violations).toEqual([]);
+  });
+}
 
 test("hovering the sign-in / create-account links prefetches nothing", async ({ page }) => {
   const seen = await watch(page);
