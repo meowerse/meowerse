@@ -293,3 +293,32 @@ test("the request fast path delivers the purge event, and the receiver validates
   expect(await s.outbox()).toMatchObject([{ state: "delivered", attempts: 0 }]);
   expect(r.log[0]).toMatchObject({ kind: "set", sub: "acct_alice0001", eventKind: "purge", ct: "application/secevent+jwt" });
 });
+
+test("revoke-all: the new session inherits the OLD absolute expiry; idle never outlives it (a stolen session cannot extend itself)", async () => {
+  const s = await stack();
+  await seedWorld(s);
+  const near = await s.session("acct_alice0001");
+  await s.raw.execute({ sql: "UPDATE sessions SET absolute_expires_at = ?, idle_expires_at = ? WHERE id_hash = ?", args: [T0 + 3600, T0 + 3600, near.hash] });
+  const csrf = await s.accountCsrf(near.raw);
+  const r = await s.call("/api/account/sessions/revoke-all", { sess: near.raw, body: { csrf } });
+  expect(r.status).toBe(200);
+  const mine = (await s.q("SELECT idle_expires_at, absolute_expires_at FROM sessions WHERE id_hash = ?", [await sha256Hex(s.cookieOf(r)!)]))[0]!;
+  expect(mine).toMatchObject({ absolute_expires_at: T0 + 3600, idle_expires_at: T0 + 3600 });
+});
+
+test("a refresh family minted under a pre-rotation session id is still ended by logout; a pending code is not resurrected", async () => {
+  const s = await stack();
+  const { a1 } = await seedWorld(s);
+  const tk = await s.tokens(a1.raw);
+  const pending = await s.getCode(a1.raw); // unconsumed code bound to the old id
+  const { rotateSession } = await import("../src/session");
+  const rot = await rotateSession(s.db, a1.raw, { now: s.now(), accountId: "acct_alice0001" });
+  expect(rot).not.toBeNull();
+  expect((await s.refresh(tk.refresh_token)).status).toBe(200); // the family is alive before logout (and rotated)
+  expect(await s.n("oauth_codes WHERE session_id_hash = ? AND consumed_at IS NULL", [await sha256Hex(a1.raw)])).toBe(1);
+  expect(pending).toBeTruthy();
+  const out = await s.call("/logout", { sess: rot!.rawId });
+  expect([200, 302]).toContain(out.status);
+  expect(await s.n("access_tokens WHERE account_id = 'acct_alice0001' AND revoked_at IS NULL")).toBe(0);
+  expect(await s.n("refresh_tokens WHERE account_id = 'acct_alice0001' AND used_at IS NULL")).toBe(0);
+});

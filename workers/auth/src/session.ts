@@ -189,6 +189,8 @@ export async function rotateSession(
               SELECT ?, ?, ?, ?, ?, ?, ? WHERE ${exists.sql}`,
         args: [idHash, view.accountId, input.authTime ?? view.authTime, view.amr ?? "pwd", csrf, input.now + IDLE_TTL, input.now + ABSOLUTE_TTL, ...exists.args],
       },
+      // Families minted under the old id stay revocable by logout: re-bind CONSUMED codes only (a pending code must not become live again).
+      { sql: "UPDATE oauth_codes SET session_id_hash = ? WHERE session_id_hash = ? AND consumed_at IS NOT NULL AND EXISTS (SELECT 1 FROM sessions WHERE id_hash = ?)", args: [idHash, oldHash, idHash] },
     ],
     "write",
   );

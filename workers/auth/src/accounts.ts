@@ -391,10 +391,10 @@ export async function revokeAllForAccount(db: DbClient, i: RevokeAllInput): Prom
     stmts.push(
       {
         sql: `INSERT INTO sessions (id_hash, account_id, auth_time, amr, csrf_token, idle_expires_at, absolute_expires_at)
-              SELECT ?, s.account_id, s.auth_time, s.amr, ?, ?, ? FROM sessions s
+              SELECT ?, s.account_id, s.auth_time, s.amr, ?, MIN(?, s.absolute_expires_at), s.absolute_expires_at FROM sessions s
               WHERE s.id_hash = ? AND s.account_id = ? AND s.revoked_at IS NULL AND s.idle_expires_at >= ? AND s.absolute_expires_at >= ?
                 AND EXISTS (SELECT 1 FROM accounts WHERE id = ?)`,
-        args: [newSession.idHash, newSession.csrf, i.now + IDLE_TTL, i.now + ABSOLUTE_TTL, sessionIdHash, i.accountId, i.now, i.now, i.accountId],
+        args: [newSession.idHash, newSession.csrf, i.now + IDLE_TTL, sessionIdHash, i.accountId, i.now, i.now, i.accountId],
       },
       // The caller's session is no longer live (revoked in another tab): abort the whole batch (NOT NULL violation).
       { sql: "INSERT INTO audit_log (event) SELECT NULL WHERE changes() = 0", args: [] },
@@ -415,7 +415,7 @@ export async function revokeAllForAccount(db: DbClient, i: RevokeAllInput): Prom
     await db.batch(stmts, "write");
   } catch (e) {
     // Only the in-batch abort means "caller's session gone"; anything else (outage) must surface: never a false success.
-    if (i.current && String((e as { code?: unknown } | null)?.code ?? "").startsWith("SQLITE_CONSTRAINT")) return { ok: false, error: "no_session" };
+    if (i.current && /NOT NULL constraint failed: audit_log\.event/.test(String((e as { message?: unknown } | null)?.message ?? ""))) return { ok: false, error: "no_session" };
     throw e;
   }
   return { ok: true };

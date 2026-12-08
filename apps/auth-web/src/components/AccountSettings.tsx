@@ -129,7 +129,7 @@ export default function AccountSettings({ base }: { base: string }) {
       // The server rotated this session: adopt its CSRF token in place (acctRef too, so the csrf-changed reset in reload() doesn't fire).
       const cur0 = acctRef.current; // not the submit-time `acct`: a reload may have landed during the request
       if (r.csrf && cur0) { const a = { ...cur0, csrf: r.csrf }; acctRef.current = a; setAcct(a); }
-      toast({ message: "password changed. other sessions and apps were signed out.", variant: "success" }); setCur(""); setNext("");
+      toast({ message: "password changed. your other meowerse sessions and app tokens were ended.", variant: "success" }); setCur(""); setNext("");
     }
     else if (r.error === "conflict" || r.error === "no_session") toast({ message: "your password may have been changed from somewhere else or your session ended. reload the page and sign in again if needed.", variant: "error" });
     else toast({ message: r.error === "wrong_password" ? "current password is wrong" : "could not change password", variant: "error" });
@@ -145,7 +145,7 @@ export default function AccountSettings({ base }: { base: string }) {
       supersedeReloads(); // same as a password change: the server rotated THIS session, an older account read would bring back the old csrf
       const cur0 = acctRef.current;
       if (r.csrf && cur0) { const a = { ...cur0, csrf: r.csrf }; acctRef.current = a; setAcct(a); }
-      toast({ message: "signed out everywhere else.", variant: "success" });
+      toast({ message: "other meowerse sessions ended and app tokens revoked.", variant: "success" });
     }
     else if (r.error === "rate_limited") toast({ message: "too many attempts. try again later.", variant: "error" });
     else if (r.error === "no_session") toast({ message: "your session ended. reload the page and sign in again.", variant: "error" });
@@ -253,7 +253,7 @@ export default function AccountSettings({ base }: { base: string }) {
       )}
 
       <Card title="sessions">
-        <p className="mw-muted" style={{ marginTop: 0 }}>ends every other browser, device and app session. this one stays signed in.</p>
+        <p className="mw-muted" style={{ marginTop: 0 }}>ends your other meowerse sessions and revokes app tokens. an app that keeps its own session may stay signed in until it expires. this one stays signed in.</p>
         {signOutAsk ? (
           <div className="mw-row">
             <Button variant="danger" onClick={signOutEverywhere} disabled={signOutBusy}>yes, sign out everywhere else</Button>

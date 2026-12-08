@@ -7,19 +7,32 @@ Auth tells registered relying parties when sessions end (OIDC back-channel logou
 ## Deploy order (production runs with SKIP_MIGRATIONS=1)
 
 The new code READS `refresh_tokens.revoked_at` on every refresh, even with the flag off. Apply the one-shot DDL
-BEFORE deploying (the full list is the PROD ONE-SHOT comment in `workers/auth/src/db.ts`):
+BEFORE deploying (the full statement list is the PROD ONE-SHOT comment in `workers/auth/src/db.ts`):
 
-1. `ALTER TABLE refresh_tokens ADD COLUMN revoked_at TEXT`, the new index, then `CREATE TABLE IF NOT EXISTS` for
-   `lifecycle_recipients`, `lifecycle_outbox`, `account_tombstones` (+ indexes).
-2. Deploy the worker (flag still `"0"`). Cron `*/5 * * * *` is a no-op while the flag is off.
-3. Only the owner flips `LIFECYCLE_EVENTS` to `"1"` (after the Meowsenger receiver ships).
+1. Run the ALTER on its own. A "duplicate column name" error on a re-run is harmless and must not stop the rest:
+   ```sql
+   ALTER TABLE refresh_tokens ADD COLUMN revoked_at TEXT;
+   ```
+2. Then, as separate statements, `CREATE INDEX IF NOT EXISTS idx_oauth_codes_session ...`, and `CREATE TABLE IF NOT EXISTS`
+   for `lifecycle_recipients`, `lifecycle_outbox`, `account_tombstones` (+ their indexes), copied from `db.ts`.
+3. VERIFY BEFORE DEPLOYING THE WORKER: `PRAGMA table_info(refresh_tokens);` must list `revoked_at` (type TEXT). If it does
+   not, stop: every refresh would fail.
+4. Deploy the worker (flag still `"0"`). Cron `*/5 * * * *` is a no-op while the flag is off.
+5. Only the owner flips `LIFECYCLE_EVENTS` to `"1"` (after the Meowsenger receiver ships).
 
 ## Register a recipient (spec 4.3)
 
+Use the guarded INSERT ... SELECT with a fresh random `verify_state` (43+ url-safe characters; `openssl rand -base64 32 | tr '+/' '-_' | tr -d '='`).
+Without `verify_state` the verification event cannot be built and the recipient never verifies.
+
 ```sql
-INSERT INTO lifecycle_recipients (client_id, logout_uri, events_uri, status, created_at)
-VALUES ('<client_id>', 'https://<host>/oidc/backchannel-logout', 'https://<host>/oidc/security-events', 'pending', unixepoch());
+INSERT INTO lifecycle_recipients (client_id, logout_uri, events_uri, status, verify_state, created_at)
+SELECT client_id, 'https://<host>/oidc/backchannel-logout', 'https://<host>/oidc/security-events', 'pending', '<random verify_state>', unixepoch()
+FROM oauth_clients
+WHERE client_id = '<client_id>' AND first_party = 1 AND owner_account_id = 'acct_system'
+  AND client_type = 'confidential' AND deleted_at IS NULL;
 ```
+The WHERE enforces first-party, system-owned, confidential and live. Zero rows inserted: stop and investigate.
 Hosts must be on `LIFECYCLE_RECIPIENT_HOSTS`. The cron sends one verification event; the endpoint must echo the state.
 Status becomes `verified` on success. Only `verified` recipients get events.
 

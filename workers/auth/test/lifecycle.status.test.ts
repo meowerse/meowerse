@@ -144,3 +144,16 @@ test("every table deleteAccount names exists in the production schema, and a rec
   expect(named.has("recovery_codes")).toBe(true);
   expect(await s.n("recovery_codes WHERE account_id = ?", [A])).toBe(0);
 });
+
+test("receiver health: a failed Telegram send does not burn the day's slot", async () => {
+  const s = await world();
+  let ok = false;
+  const tg: string[] = [];
+  s.state.fetch = (u, i) => { if (u.includes("api.telegram.org")) { tg.push(String(i.body)); return new Response("{}", { status: ok ? 200 : 500 }); } return new Response("{}"); };
+  const h = { subs: [], health: { open_jobs: 3, oldest_open_job_age_s: 90000 } };
+  await status(s, h);
+  ok = true;
+  await status(s, h);
+  await status(s, h);
+  expect(tg).toHaveLength(2); // failed once, delivered once, then the daily limit holds
+});

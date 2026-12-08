@@ -528,7 +528,7 @@ describe("AccountSettings sign out everywhere else", () => {
     const posts = setup({ ok: true, csrf: "c-new" });
     fireEvent.click(await screen.findByRole("button", { name: "sign out everywhere else" }));
     fireEvent.click(screen.getByRole("button", { name: "yes, sign out everywhere else" }));
-    await screen.findByText("signed out everywhere else.");
+    await screen.findByText("other meowerse sessions ended and app tokens revoked.");
     expect(posts[0]).toEqual({ url: "https://api/api/account/sessions/revoke-all", body: { csrf: "c" } });
     fireEvent.click(screen.getByRole("button", { name: "revoke" }));
     fireEvent.click((await screen.findAllByRole("button", { name: "revoke access" })).at(-1)!);

@@ -377,7 +377,9 @@ export async function reportReceiverHealth(deps: Deps, env: Env, clientId: strin
   const rl = await checkRateLimit(deps.getDb(), `lcalert:health:${clientId}`, { limit: 1, windowSec: DAY, now: nowOf(deps) });
   if (!rl.allowed) return;
   const hours = Math.floor(h.oldest_open_job_age_s / 3600);
-  await sendAlert(deps, env, `⚠ lifecycle: ${clientId} reports ${h.open_jobs} open cleanup job(s), oldest ${hours}h`, `lifecycle_alert receiver_health ${clientId} n=${h.open_jobs} age_h=${hours}`);
+  const sent = await sendAlert(deps, env, `⚠ lifecycle: ${clientId} reports ${h.open_jobs} open cleanup job(s), oldest ${hours}h`, `lifecycle_alert receiver_health ${clientId} n=${h.open_jobs} age_h=${hours}`);
+  // A failed send must not burn the day's slot (the limiter allowed exactly one, so the row is ours to release).
+  if (!sent) await deps.getDb().execute({ sql: "DELETE FROM rate_limits WHERE bucket = ?", args: [`lcalert:health:${clientId}`] });
 }
 
 // --- audit minimisation (daily cron, spec §6.3) --------------------------------------------------------------------
