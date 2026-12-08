@@ -72,6 +72,8 @@ export const SCHEMA: string[] = [
     consumed_at TEXT
   )`,
   `CREATE INDEX IF NOT EXISTS idx_oauth_codes_exp ON oauth_codes(expires_at)`,
+  // logout resolves the token families minted from a session (oauth_codes.session_id_hash -> jti_family).
+  `CREATE INDEX IF NOT EXISTS idx_oauth_codes_session ON oauth_codes(session_id_hash)`,
   // --- Token revocation index + refresh (refresh = slice 2) ---
   `CREATE TABLE IF NOT EXISTS access_tokens (
     jti TEXT PRIMARY KEY, account_id TEXT NOT NULL, client_id TEXT NOT NULL,
@@ -86,6 +88,8 @@ export const SCHEMA: string[] = [
     token_hash TEXT PRIMARY KEY,
     family_id  TEXT NOT NULL, client_id TEXT NOT NULL, account_id TEXT NOT NULL, scope TEXT NOT NULL,
     prev_id TEXT, used_at TEXT,
+    -- deliberate revocation (logout, sign-out-everywhere, RFC 7009): a later presentation is a plain invalid_grant, never reuse
+    revoked_at TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     idle_expires_at INTEGER NOT NULL, absolute_expires_at INTEGER NOT NULL
   )`,
@@ -177,6 +181,43 @@ export const SCHEMA: string[] = [
     used_at INTEGER
   )`,
   `CREATE INDEX IF NOT EXISTS idx_delete_confirm_account ON account_delete_confirmations(account_id)`,
+  // --- Account lifecycle events (WP3 spec §4.1). Written only while LIFECYCLE_EVENTS is on. ---
+  `CREATE TABLE IF NOT EXISTS lifecycle_recipients (
+    client_id    TEXT PRIMARY KEY REFERENCES oauth_clients(client_id),
+    logout_uri   TEXT,
+    events_uri   TEXT,
+    status       TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','verified','disabled')),
+    verify_state TEXT,
+    verified_at  INTEGER,
+    created_at   INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS lifecycle_outbox (
+    event_id        TEXT PRIMARY KEY,
+    recipient       TEXT NOT NULL,
+    kind            TEXT NOT NULL CHECK (kind IN ('logout','purge','verify')),
+    sub             TEXT NOT NULL,
+    toe             INTEGER NOT NULL,
+    state           TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','delivered','dead','resolved')),
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at INTEGER NOT NULL,
+    deadline_at     INTEGER NOT NULL,
+    lease_owner     TEXT,
+    lease_until     INTEGER,
+    last_status     INTEGER,
+    last_error      TEXT,
+    alerted_at      INTEGER,
+    escalated_at    INTEGER,
+    created_at      INTEGER NOT NULL,
+    delivered_at    INTEGER,
+    CHECK ((kind = 'verify' AND sub = '') OR (kind <> 'verify' AND sub LIKE 'acct\\_%' ESCAPE '\\'))
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_outbox_due ON lifecycle_outbox(state, next_attempt_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_outbox_sub ON lifecycle_outbox(sub)`,
+  `CREATE TABLE IF NOT EXISTS account_tombstones (
+    account_id   TEXT PRIMARY KEY,
+    deleted_at   INTEGER NOT NULL,
+    minimised_at INTEGER
+  )`,
 ];
 
 /**
@@ -210,6 +251,8 @@ export interface Deps {
   clock?: () => number;
   /** Outbound fetch (Turnstile siteverify, Telegram avatar proxy). Injectable so tests never hit the network; defaults to global fetch. */
   fetch?: typeof fetch;
+  /** Jitter source in [0,1) for the lifecycle outbox backoff; injectable so retry schedules are deterministic in tests. */
+  random?: () => number;
   /** ExecutionContext for off-response-path work (e.g. edge cache.put). Present in prod, unset in tests. */
   ctx?: ExecutionContext;
 }
@@ -244,6 +287,36 @@ export function prodDeps(env: Env): Deps {
  *     CREATE INDEX IF NOT EXISTS idx_oauth_codes_exp ON oauth_codes(expires_at);"
  *
  * A fresh DB (tests, new deploy without SKIP_MIGRATIONS) gets them automatically.
+ *
+ * PROD ONE-SHOT (WP3 auth lifecycle; additive, idempotent EXCEPT the ALTER, which SQLite cannot make conditional:
+ * run it once, and a "duplicate column name" error on a re-run is harmless). Apply BEFORE deploying the auth worker
+ * that contains this code. The `revoked_at` column and the logout index are read/used on EVERY refresh and logout, flag
+ * or not; the three lifecycle tables are touched only while LIFECYCLE_EVENTS is on (and by /lifecycle/subject-status,
+ * which answers 503 until lifecycle_recipients exists). NOT run by this change: the owner applies it.
+ *
+ *   turso db shell <db> "ALTER TABLE refresh_tokens ADD COLUMN revoked_at TEXT;
+ *   CREATE INDEX IF NOT EXISTS idx_oauth_codes_session ON oauth_codes(session_id_hash);
+ *   CREATE TABLE IF NOT EXISTS lifecycle_recipients (
+ *     client_id TEXT PRIMARY KEY REFERENCES oauth_clients(client_id),
+ *     logout_uri TEXT, events_uri TEXT,
+ *     status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','verified','disabled')),
+ *     verify_state TEXT, verified_at INTEGER, created_at INTEGER NOT NULL);
+ *   CREATE TABLE IF NOT EXISTS lifecycle_outbox (
+ *     event_id TEXT PRIMARY KEY, recipient TEXT NOT NULL,
+ *     kind TEXT NOT NULL CHECK (kind IN ('logout','purge','verify')),
+ *     sub TEXT NOT NULL, toe INTEGER NOT NULL,
+ *     state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','delivered','dead','resolved')),
+ *     attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at INTEGER NOT NULL, deadline_at INTEGER NOT NULL,
+ *     lease_owner TEXT, lease_until INTEGER, last_status INTEGER, last_error TEXT,
+ *     alerted_at INTEGER, escalated_at INTEGER, created_at INTEGER NOT NULL, delivered_at INTEGER,
+ *     CHECK ((kind = 'verify' AND sub = '') OR (kind <> 'verify' AND sub LIKE 'acct\_%' ESCAPE '\')));
+ *   CREATE INDEX IF NOT EXISTS idx_outbox_due ON lifecycle_outbox(state, next_attempt_at);
+ *   CREATE INDEX IF NOT EXISTS idx_outbox_sub ON lifecycle_outbox(sub);
+ *   CREATE TABLE IF NOT EXISTS account_tombstones (
+ *     account_id TEXT PRIMARY KEY, deleted_at INTEGER NOT NULL, minimised_at INTEGER);"
+ *
+ * Rollback: the tables/column are additive and stay; DROP only after LIFECYCLE_EVENTS has been off 30 days with no
+ * pending/dead outbox rows.
  *
  * PROD ONE-SHOT (Telegram sign-in code confirmation; additive, idempotent). Apply BEFORE deploying the auth
  * worker that writes it (/tg/start inserts a row here and fails closed without the table):

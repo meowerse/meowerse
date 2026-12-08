@@ -301,12 +301,12 @@ test("scheduledHousekeeping logs one counts-only line; swallows errors", async (
   try {
     await scheduledHousekeeping({ getDb: () => db }, NOW);
     expect(log).toHaveBeenCalledTimes(1);
-    expect(log.mock.calls[0]![0]).toBe("housekeeping audit_log=1 rate_limits=0 login_tickets=0 login_ticket_ctx=0 sessions=0 account_delete_confirmations=0 access_tokens=0 refresh_tokens=0 oauth_codes_consumed=0 oauth_codes_unredeemed=0");
+    expect(log.mock.calls[0]![0]).toBe("housekeeping audit_log=1 rate_limits=0 login_tickets=0 login_ticket_ctx=0 sessions=0 account_delete_confirmations=0 access_tokens=0 refresh_tokens=0 oauth_codes_consumed=0 oauth_codes_unredeemed=0 lifecycle_outbox=0 account_tombstones=0 audit_minimised=0");
     await expect(scheduledHousekeeping({ getDb: () => { throw new Error("no db"); } }, NOW)).resolves.toBeUndefined();
     expect(err).toHaveBeenCalledWith("housekeeping_failed");
     const bad: DbClient = { execute: async () => { throw new Error("x"); }, batch: async () => [] };
     await scheduledHousekeeping({ getDb: () => bad }, NOW);
-    expect(log.mock.calls[1]![0]).toContain("failed=audit_log,rate_limits,login_tickets,login_ticket_ctx,sessions,account_delete_confirmations,access_tokens,refresh_tokens,oauth_codes_consumed,oauth_codes_unredeemed");
+    expect(log.mock.calls[1]![0]).toContain("failed=audit_log,rate_limits,login_tickets,login_ticket_ctx,sessions,account_delete_confirmations,access_tokens,refresh_tokens,oauth_codes_consumed,oauth_codes_unredeemed,lifecycle_outbox,account_tombstones");
   } finally {
     log.mockRestore();
     err.mockRestore();

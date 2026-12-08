@@ -1,3 +1,4 @@
+export { verifyLogoutToken, verifySecurityEvent, createJwksSource, LifecycleTokenError, type JwksSource, type LifecycleVerifyOpts, type LifecycleErrorCode, type SecurityEvent } from "./lifecycle";
 import { b64urlEncode, b64urlDecode, sha256, assertIdToken } from "@meowerse/auth-shared";
 
 /**
@@ -64,7 +65,8 @@ export type IdTokenErrorCode =
   | "aud-mismatch"
   | "azp-mismatch"
   | "nonce-required"
-  | "nonce-mismatch";
+  | "nonce-mismatch"
+  | "sub-mismatch";
 
 export class IdTokenError extends Error {
   constructor(readonly code: IdTokenErrorCode) {
@@ -79,7 +81,14 @@ export interface AuthClient {
   buildAuthorizationUrl(opts?: { scope?: string; prompt?: string }): Promise<AuthTransaction>;
   exchangeCode(opts: { code: string; codeVerifier: string }): Promise<TokenResponse>;
   refresh(refreshToken: string): Promise<TokenResponse>;
+  /** Authorization-callback id_token: the nonce is mandatory and must equal the one sent in the authorization request. */
   verifyIdToken(idToken: string, opts: { nonce: string; now?: number }): Promise<Record<string, unknown>>;
+  /**
+   * id_token returned by a refresh-token grant (OIDC Core 12.2): the OP issues NO new nonce, so `nonce` must be absent or
+   * equal to the ORIGINAL one. Pass `nonce` (and `sub`) from the session that obtained the refresh token. Without an
+   * original nonce, any nonce in the token is rejected. Everything else is checked exactly as in verifyIdToken.
+   */
+  verifyRefreshedIdToken(idToken: string, opts?: { nonce?: string; sub?: string; now?: number }): Promise<Record<string, unknown>>;
   buildLogoutUrl(opts?: { idTokenHint?: string; postLogoutRedirectUri?: string }): string;
 }
 
@@ -137,6 +146,13 @@ export function createAuthClient(config: AuthClientConfig): AuthClient {
     return again;
   }
 
+  function clockSeconds(override?: number): number {
+    const ms = nowMs();
+    const now = override ?? Math.floor(ms / 1000);
+    if (!Number.isFinite(ms) || typeof now !== "number" || !Number.isFinite(now)) throw new IdTokenError("bad-clock");
+    return now;
+  }
+
   async function postToken(body: Record<string, string>): Promise<TokenResponse> {
     const res = await doFetch(`${issuer}/token`, {
       method: "POST",
@@ -188,10 +204,14 @@ export function createAuthClient(config: AuthClientConfig): AuthClient {
 
     async verifyIdToken(idToken, opts) {
       if (typeof opts?.nonce !== "string" || opts.nonce === "") throw new IdTokenError("nonce-required");
-      const ms = nowMs();
-      const now = opts.now ?? Math.floor(ms / 1000);
-      if (!Number.isFinite(ms) || typeof now !== "number" || !Number.isFinite(now)) throw new IdTokenError("bad-clock");
-      return verifyEs256(idToken, getKey, { iss: issuer, aud: config.clientId, nonce: opts.nonce, now });
+      return verifyEs256(idToken, getKey, { iss: issuer, aud: config.clientId, nonce: opts.nonce, now: clockSeconds(opts.now) });
+    },
+
+    async verifyRefreshedIdToken(idToken, opts = {}) {
+      const original = opts.nonce === "" ? undefined : opts.nonce;
+      const claims = await verifyEs256(idToken, getKey, { iss: issuer, aud: config.clientId, nonce: original, refreshed: true, now: clockSeconds(opts.now) });
+      if (opts.sub !== undefined && claims.sub !== opts.sub) throw new IdTokenError("sub-mismatch");
+      return claims;
     },
 
     buildLogoutUrl(opts = {}) {
@@ -206,7 +226,7 @@ export function createAuthClient(config: AuthClientConfig): AuthClient {
 async function verifyEs256(
   token: string,
   getKey: (kid: string) => Promise<JsonWebKey>,
-  opts: { iss: string; aud: string; nonce: string; now: number },
+  opts: { iss: string; aud: string; nonce?: string; refreshed?: boolean; now: number },
 ): Promise<Record<string, unknown>> {
   const parts = token.split(".");
   if (parts.length !== 3) throw new IdTokenError("malformed");
@@ -243,14 +263,15 @@ async function verifyEs256(
   if (payload.nbf !== undefined && (!num(payload.nbf) || now + SKEW_SECONDS < payload.nbf)) throw new IdTokenError("not-yet-valid");
   if (payload.iat !== undefined && (!num(payload.iat) || payload.iat > now + SKEW_SECONDS)) throw new IdTokenError("iat-in-future");
   // Allow-list shared with the server: only typ "JWT" + token_use "id" is an id_token.
-  if (!assertIdToken(header, payload)) throw new IdTokenError("wrong-token-type");
+  if (!assertIdToken(header, payload) || "events" in payload) throw new IdTokenError("wrong-token-type"); // `events` marks a lifecycle token (logout / SET)
   if (payload.iss !== opts.iss) throw new IdTokenError("iss-mismatch");
   const aud = payload.aud;
   if (!(aud === opts.aud || (Array.isArray(aud) && aud.includes(opts.aud)))) throw new IdTokenError("aud-mismatch");
   if ((Array.isArray(aud) && aud.length > 1 && payload.azp !== opts.aud) || (payload.azp !== undefined && payload.azp !== opts.aud)) {
     throw new IdTokenError("azp-mismatch");
   }
-  if (payload.nonce !== opts.nonce) throw new IdTokenError("nonce-mismatch");
+  // Refresh (OIDC Core 12.2): the OP issues no nonce, so absent is fine; a present one must be the original.
+  if (opts.refreshed ? payload.nonce !== undefined && payload.nonce !== opts.nonce : payload.nonce !== opts.nonce) throw new IdTokenError("nonce-mismatch");
   return payload;
 }
 

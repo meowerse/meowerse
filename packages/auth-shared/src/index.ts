@@ -4,3 +4,4 @@ export { CATALOG, parseScope, effectiveScope, isSubset } from "./scopes";
 export { TYP, TOKEN_USE, assertAccessToken, assertIdToken } from "./tokentype";
 export { validatePassword, type PasswordResult } from "./password-policy";
 export { internalConfirmString, internalDescribeString, internalCancelString, type InternalConfirmFields } from "./telegram";
+export { LIFECYCLE_TYP, EVT, LIFECYCLE_TOKEN_TTL, LIFECYCLE_MAX_LIFETIME, LIFECYCLE_SKEW, EVENT_ID_RE, SUB_RE } from "./lifecycle";

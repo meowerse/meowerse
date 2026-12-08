@@ -3,6 +3,11 @@ import type { Env } from "./types";
 const DEFAULT_ISSUER = "https://auth.alxnko.dev";
 const DEFAULT_WEB_ORIGIN = "https://auth.alxnko.dev";
 
+/** The OP's issuer (the `iss` of every token it signs). */
+export function issuerOf(env: Env): string {
+  return env.ISSUER ?? DEFAULT_ISSUER;
+}
+
 /**
  * OIDC discovery document (spec §3). Advertises exactly the implemented surface:
  * authorization-code flow with S256 PKCE, ES256-signed tokens, public subjects,
@@ -13,7 +18,7 @@ const DEFAULT_WEB_ORIGIN = "https://auth.alxnko.dev";
  * integration guide so a generic OIDC client finds everything from one URL.
  */
 export function discoveryDoc(env: Env): Record<string, unknown> {
-  const iss = env.ISSUER ?? DEFAULT_ISSUER;
+  const iss = issuerOf(env);
   const web = env.WEB_ORIGIN ?? DEFAULT_WEB_ORIGIN;
   return {
     issuer: iss,

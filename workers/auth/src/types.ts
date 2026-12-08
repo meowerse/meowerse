@@ -23,6 +23,15 @@ export interface Env {
   SKIP_MIGRATIONS?: string;
   /** "1"/"true" enables POST /api/account/delete; anything else/unset ⇒ 503 deletion_unavailable. */
   ACCOUNT_DELETE_ENABLED?: string;
+  /**
+   * "1"/"true" turns the account-lifecycle outbox ON (enqueue in the revoking batches, signed delivery, alerts).
+   * Anything else/unset = OFF: no enqueue, no drain, no outbox alerts, pending rows untouched. Ships "0".
+   */
+  LIFECYCLE_EVENTS?: string;
+  /** Comma list of hosts a lifecycle recipient URI may point at (https only): the SSRF guard against a bad DB row. */
+  LIFECYCLE_RECIPIENT_HOSTS?: string;
+  /** Telegram chat id for ops alerts (sent with TELEGRAM_BOT_TOKEN). Empty/unset = alerts are log-only. */
+  OPS_ALERT_CHAT_ID?: string;
   /** Cloudflare Turnstile secret (bot protection on /signup + /login). Unset ⇒ disabled. */
   TURNSTILE_SECRET_KEY?: string;
   /** Static-assets binding (the Astro auth UI). Cloudflare serves matching assets

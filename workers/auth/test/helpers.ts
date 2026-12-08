@@ -103,8 +103,8 @@ export function memStore(): { db: DbClient; tables: Record<TableName, Row[]> } {
     }
     if (/FROM oauth_codes WHERE code_hash = \? AND consumed_at IS NULL\)/.test(sql))
       return t.oauth_codes.some((r) => r.code_hash === last && r.consumed_at == null);
-    if (/FROM refresh_tokens WHERE token_hash = \? AND used_at IS NULL\)/.test(sql))
-      return t.refresh_tokens.some((r) => r.token_hash === last && r.used_at == null);
+    if (/FROM refresh_tokens WHERE token_hash = \? AND used_at IS NULL AND revoked_at IS NULL\)/.test(sql))
+      return t.refresh_tokens.some((r) => r.token_hash === last && r.used_at == null && r.revoked_at == null);
     return true;
   };
   // Emulates SQLite changes() for the `INSERT INTO audit_log (event) SELECT NULL WHERE changes() = 0` abort guards:
@@ -529,6 +529,20 @@ export function memStore(): { db: DbClient; tables: Record<TableName, Row[]> } {
         return { rows: [], rowsAffected: row ? 1 : 0 };
       }
 
+      // --- deliberate family revoke (revokeFamiliesStmts): families given directly (`(?)`) or via the session's codes ---
+      if (/^UPDATE (refresh|access)_tokens SET revoked_at .* WHERE revoked_at IS NULL AND family_id IN /.test(sql)) {
+        const fams = /SELECT jti_family FROM oauth_codes WHERE session_id_hash/.test(sql)
+          ? t.oauth_codes.filter((c) => c.session_id_hash === a[0]).map((c) => c.jti_family)
+          : [a[0]];
+        let n = 0;
+        if (/^UPDATE refresh_tokens/.test(sql)) {
+          for (const r of t.refresh_tokens) if (fams.includes(r.family_id) && r.revoked_at == null) (r.revoked_at = "revoked", r.used_at ??= "used", n++);
+        } else {
+          for (const r of t.access_tokens) if (fams.includes(r.family_id) && r.revoked_at == null) (r.revoked_at = "revoked", n++);
+        }
+        return { rows: [], rowsAffected: n };
+      }
+
       // --- in-batch conditional family revoke (mintResponse): like real SQLite, only applies when
       //     this request's own guarded access insert did NOT happen (a[1] = its jti). Must precede
       //     the generic routes below, which would otherwise swallow/over-apply it.
@@ -574,6 +588,7 @@ export function memStore(): { db: DbClient; tables: Record<TableName, Row[]> } {
           scope: a[4],
           prev_id: a[5],
           used_at: null,
+          revoked_at: null,
           idle_expires_at: a[6],
           absolute_expires_at: a[7],
         });
@@ -583,8 +598,10 @@ export function memStore(): { db: DbClient; tables: Record<TableName, Row[]> } {
         return { rows: t.refresh_tokens.filter((r) => r.token_hash === a[0] && r.client_id === a[1]).map((r) => ({ family_id: r.family_id })) };
       if (/SELECT \* FROM refresh_tokens WHERE token_hash/.test(sql))
         return { rows: t.refresh_tokens.filter((r) => r.token_hash === a[0]) };
+      if (/SELECT 1 FROM refresh_tokens WHERE token_hash = \? AND revoked_at IS NULL/.test(sql))
+        return { rows: t.refresh_tokens.filter((r) => r.token_hash === a[0] && r.revoked_at == null).map(() => ({ "1": 1 })) };
       if (/UPDATE refresh_tokens SET used_at .* WHERE token_hash/.test(sql)) {
-        const row = t.refresh_tokens.find((r) => r.token_hash === a[0] && r.used_at == null);
+        const row = t.refresh_tokens.find((r) => r.token_hash === a[0] && r.used_at == null && r.revoked_at == null);
         if (row) row.used_at = "used";
         return { rows: [], rowsAffected: row ? 1 : 0 };
       }

@@ -69,15 +69,38 @@ Failures throw `IdTokenError` whose `code` (type `IdTokenErrorCode`, equal to
 `wrong-token-type`, `iss-mismatch`, `aud-mismatch`, `azp-mismatch`,
 `nonce-required`, `nonce-mismatch`.
 
-`id_token`s returned by the refresh grant carry no `nonce`, so they cannot be
-verified through `verifyIdToken` (which requires one); use the id_token from the
-original code exchange.
+`id_token`s returned by the refresh grant carry no `nonce` (OIDC Core 12.2), so
+`verifyIdToken` rejects them. Use `verifyRefreshedIdToken(idToken, { nonce?, sub? })`:
+everything else is checked exactly as above; pass the ORIGINAL `nonce` of the login
+that produced the refresh token (a token that carries a different nonce, or any nonce
+when you pass none, is rejected) and the `sub` of that login (`sub-mismatch`).
 
 The JWKS is cached for `jwksTtlSeconds` (finite and > 0, otherwise the default
 3600 is used; Infinity does not mean forever). Only entries with a string `kid`
 and `kty` are kept; a body with no usable keys is `jwks-unavailable`. An unknown `kid` triggers
 one shared refetch (at most one forced refetch per 30s); a failing JWKS endpoint
 fails closed with `jwks-unavailable` and never replaces a good cache.
+
+## Lifecycle events (back-channel logout, account purge)
+
+When Auth ends sessions (password change, sign out everywhere) or deletes an account it
+POSTs a signed token to the endpoints a first-party relying party registered. Verify it
+with the SDK; the three token kinds are separated by their `typ` header, so an id_token,
+a logout token and a security event can never stand in for each other:
+
+```ts
+import { verifyLogoutToken, verifySecurityEvent, createJwksSource } from "@meowerse/auth";
+const jwks = createJwksSource("https://auth.alxnko.eu.org"); // 600s TTL, one refetch per 60s on an unknown kid
+// POST application/x-www-form-urlencoded logout_token=...  (OIDC Back-Channel Logout 1.0)
+const { sub, jti } = await verifyLogoutToken(form.get("logout_token"), { issuer, clientId, jwks });
+// POST application/secevent+jwt  (RFC 8417; RISC account-purged, and the endpoint verification event)
+const ev = await verifySecurityEvent(body, { issuer, clientId, jwks });
+```
+
+Both throw `LifecycleTokenError` (`code`: `invalid_request`, `invalid_key`, `invalid_issuer`,
+`invalid_audience`; answer the sender with RFC 8935 `400 {"err": code}`). Deliveries are
+at-least-once: de-duplicate on `jti` and make the effect idempotent. Events are only sent
+while the operator has enabled them for your client.
 
 ## Scopes
 

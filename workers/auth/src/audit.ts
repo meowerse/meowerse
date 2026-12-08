@@ -14,6 +14,7 @@ export type AuditEvent =
   | "login.fail"
   | "logout"
   | "password.change"
+  | "sessions.revoke_all"
   | "recovery.regenerate" // historic: no longer emitted (removed 2026-11-26); rows stay readable
   | "telegram.login"
   | "telegram.link"

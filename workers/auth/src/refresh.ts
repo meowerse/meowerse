@@ -89,6 +89,10 @@ export async function rotateRefresh(
   const row = sel.rows[0];
   if (!row) return { ok: false, error: "invalid_grant" };
 
+  // Deliberately revoked (logout, sign-out-everywhere, RFC 7009 revoke): the holder presented a dead token, which is
+  // not token theft. Plain invalid_grant, no family revoke (already done) and no reuse audit.
+  if (row.revoked_at != null) return { ok: false, error: "invalid_grant" };
+
   if (row.used_at != null) {
     const ids = { reuse: true, accountId: String(row.account_id), familyClientId: String(row.client_id) };
     try {
@@ -125,6 +129,28 @@ export async function revokeFamily(db: DbClient, family: string): Promise<void> 
   ]);
 }
 
+/**
+ * DELIBERATE revocation of token families (logout, sign-out-everywhere, RFC 7009): every refresh row of the families gets
+ * `revoked_at` (and `used_at`, so the rotation guards see it spent) and every access token is revoked. Rows are kept
+ * (not deleted) as evidence; a later presentation of any of them is a plain `invalid_grant`, never a reuse alert
+ * (rotateRefresh). Run inside the caller's batch so it commits with the rest of the revocation. `familyIn` is an SQL
+ * list expression (`(?)` or a subquery) with its args.
+ */
+export function revokeFamiliesStmts(familyIn: { sql: string; args: unknown[] }): { sql: string; args: unknown[] }[] {
+  return [
+    {
+      sql: `UPDATE refresh_tokens SET revoked_at = datetime('now'), used_at = COALESCE(used_at, datetime('now')) WHERE revoked_at IS NULL AND family_id IN ${familyIn.sql}`,
+      args: familyIn.args,
+    },
+    { sql: `UPDATE access_tokens SET revoked_at = datetime('now') WHERE revoked_at IS NULL AND family_id IN ${familyIn.sql}`, args: familyIn.args },
+  ];
+}
+
+/** Deliberately revoke ONE family atomically (RFC 7009 revoke of a refresh token). */
+export async function revokeFamilyDeliberate(db: DbClient, family: string): Promise<void> {
+  await db.batch(revokeFamiliesStmts({ sql: "(?)", args: [family] }), "write");
+}
+
 const REVOKE_BACKOFF_MS = [0, 50, 200];
 const realSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 /**
@@ -144,12 +170,23 @@ export async function revokeFamilyWithRetry(
   family: string,
   sleep: (ms: number) => Promise<void> = realSleep,
   backoff: readonly number[] = REVOKE_BACKOFF_MS,
+  /** "revoked" = deliberate (RFC 7009), "reuse" (default) = compromise response (rows stay reuse evidence). */
+  kind: "reuse" | "revoked" = "reuse",
+): Promise<void> {
+  return withRetry(() => (kind === "revoked" ? revokeFamilyDeliberate(db, family) : revokeFamily(db, family)), sleep, backoff);
+}
+
+/** Run `fn` up to `backoff.length` times (sleeping `backoff[i]` ms before attempt i); rethrows the last error. */
+export async function withRetry(
+  fn: () => Promise<unknown>,
+  sleep: (ms: number) => Promise<void> = realSleep,
+  backoff: readonly number[] = REVOKE_BACKOFF_MS,
 ): Promise<void> {
   let last: unknown;
   for (const delay of backoff) {
     if (delay > 0) await sleep(delay);
     try {
-      await revokeFamily(db, family);
+      await fn();
       return;
     } catch (e) {
       last = e;

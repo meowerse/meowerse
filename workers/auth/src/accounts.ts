@@ -3,6 +3,7 @@ import { hashPassword, verifyPassword, DEFAULT_PBKDF2, type Pbkdf2Params } from 
 import { randomId } from "./security";
 import { IDLE_TTL, ABSOLUTE_TTL } from "./session";
 import { accountPresent, allOf, sessionLive, guardedInsert, type Guard } from "./codeguard";
+import { enqueueStmt } from "./lifecycle";
 import type { DbClient } from "./types";
 
 const USERNAME_RE = /^[a-zA-Z0-9_]{3,32}$/;
@@ -171,7 +172,12 @@ export async function getAccountDetail(db: DbClient, accountId: string): Promise
 /** Change password — verify the current one, validate + hash the new one. */
 export async function changePassword(
   db: DbClient,
-  i: { accountId: string; currentPassword: string; newPassword: string; pbkdf2?: Pbkdf2Params; sessionIdHash: string; newSession: { idHash: string; csrf: string; now: number } },
+  i: {
+    accountId: string; currentPassword: string; newPassword: string; pbkdf2?: Pbkdf2Params; sessionIdHash: string;
+    newSession: { idHash: string; csrf: string; now: number };
+    /** LIFECYCLE_EVENTS on: append the back-channel logout event to the same batch (conditioned on OUR new hash being current). */
+    lifecycle?: boolean;
+  },
 ): Promise<{ ok: boolean; error?: string }> {
   const cred = await db.execute({ sql: "SELECT phc FROM password_credentials WHERE account_id = ?", args: [i.accountId] });
   const row = cred.rows[0];
@@ -203,6 +209,8 @@ export async function changePassword(
       // false token.reuse_detected audit. With no row it is a plain invalid_grant.
       { sql: `DELETE FROM refresh_tokens WHERE account_id = ? AND ${ours.sql}`, args: [i.accountId, ...ours.args] },
       { sql: `UPDATE access_tokens SET revoked_at = datetime('now') WHERE account_id = ? AND revoked_at IS NULL AND ${ours.sql}`, args: [i.accountId, ...ours.args] },
+      // The logout event commits iff the password change did (guarded like every statement above), so a loser of the race enqueues nothing.
+      ...(i.lifecycle ? [enqueueStmt("logout", i.accountId, ns.now, ours)] : []),
     ],
     "write",
   );
@@ -295,6 +303,8 @@ export async function deleteAccount(
   accountId: string,
   audit: { ipTrunc: string | null; uaHash: string | null } = { ipTrunc: null, uaHash: null },
   confirm: DeleteConfirmation,
+  /** LIFECYCLE_EVENTS on: tombstone + purge events in the SAME batch (they commit iff the deletion did). */
+  lifecycle?: { now: number },
 ): Promise<void> {
   const owned = "(SELECT client_id FROM oauth_clients WHERE owner_account_id = ?)";
   const stmts: { sql: string; args: unknown[] }[] = [];
@@ -340,6 +350,9 @@ export async function deleteAccount(
   // management_tokens is keyed by owner_account_id (no account_id column).
   stmts.push({ sql: "DELETE FROM management_tokens WHERE owner_account_id = ?", args: [accountId] });
   stmts.push({ sql: "DELETE FROM oauth_clients WHERE owner_account_id = ?", args: [accountId] });
+  // The tombstone goes BEFORE the accounts DELETE so `changes()` in the audit statement still refers to that DELETE.
+  // Its primary key makes a second concurrent deleter abort the whole batch: the purge is enqueued at most once.
+  if (lifecycle) stmts.push({ sql: "INSERT INTO account_tombstones (account_id, deleted_at) VALUES (?, ?)", args: [accountId, lifecycle.now] });
   stmts.push({ sql: "DELETE FROM accounts WHERE id = ?", args: [accountId] });
   // LAST: the audit row commits iff the deletion committed (same columns as recordAudit writes).
   // `changes() = 1` (rows changed by the immediately preceding accounts DELETE) makes a concurrent
@@ -348,7 +361,64 @@ export async function deleteAccount(
     sql: "INSERT INTO audit_log (event, account_id, client_id, ip_trunc, ua_hash) SELECT ?, ?, ?, ?, ? WHERE changes() = 1",
     args: ["account.delete", accountId, null, audit.ipTrunc, audit.uaHash],
   });
+  // After the audit row: reaching here means every guard above held, so the purge row exists iff the deletion committed (I1).
+  if (lifecycle) stmts.push(enqueueStmt("purge", accountId, lifecycle.now));
   await db.batch(stmts, "write");
+}
+
+export interface RevokeAllInput {
+  accountId: string;
+  /** The caller's own session. Omit (bot "not me" path) to end every session of the account. */
+  current?: { sessionIdHash: string; newSession: { idHash: string; csrf: string } };
+  now: number;
+  /** LIFECYCLE_EVENTS on: back-channel logout event in the same batch. */
+  lifecycle: boolean;
+  audit?: { ipTrunc: string | null; uaHash: string | null };
+}
+
+/**
+ * Sign out everywhere (spec §7): ONE write batch that ends every session of the account except a freshly minted copy of the
+ * caller's own, deletes the account's refresh tokens (a delete, not "used": no false reuse alert), revokes its access
+ * tokens and pending delete confirmations, enqueues the logout event and writes the audit row. The new session copies the
+ * ORIGINAL auth_time/amr (a revoke never makes a session look fresher) and is inserted only while the caller's session is
+ * still live; otherwise the batch aborts and nothing changes ("no_session").
+ */
+export async function revokeAllForAccount(db: DbClient, i: RevokeAllInput): Promise<{ ok: true } | { ok: false; error: "no_session" }> {
+  const stmts: { sql: string; args: unknown[] }[] = [];
+  const keep = i.current?.newSession.idHash ?? null;
+  if (i.current) {
+    const { sessionIdHash, newSession } = i.current;
+    stmts.push(
+      {
+        sql: `INSERT INTO sessions (id_hash, account_id, auth_time, amr, csrf_token, idle_expires_at, absolute_expires_at)
+              SELECT ?, s.account_id, s.auth_time, s.amr, ?, MIN(?, s.absolute_expires_at), s.absolute_expires_at FROM sessions s
+              WHERE s.id_hash = ? AND s.account_id = ? AND s.revoked_at IS NULL AND s.idle_expires_at >= ? AND s.absolute_expires_at >= ?
+                AND EXISTS (SELECT 1 FROM accounts WHERE id = ?)`,
+        args: [newSession.idHash, newSession.csrf, i.now + IDLE_TTL, sessionIdHash, i.accountId, i.now, i.now, i.accountId],
+      },
+      // The caller's session is no longer live (revoked in another tab): abort the whole batch (NOT NULL violation).
+      { sql: "INSERT INTO audit_log (event) SELECT NULL WHERE changes() = 0", args: [] },
+    );
+  }
+  stmts.push(
+    { sql: "UPDATE sessions SET revoked_at = datetime('now') WHERE account_id = ? AND revoked_at IS NULL AND id_hash IS NOT ?", args: [i.accountId, keep] },
+    { sql: "DELETE FROM refresh_tokens WHERE account_id = ?", args: [i.accountId] },
+    { sql: "UPDATE access_tokens SET revoked_at = datetime('now') WHERE account_id = ? AND revoked_at IS NULL", args: [i.accountId] },
+    { sql: "DELETE FROM account_delete_confirmations WHERE account_id = ?", args: [i.accountId] },
+  );
+  if (i.lifecycle) stmts.push(enqueueStmt("logout", i.accountId, i.now));
+  stmts.push({
+    sql: "INSERT INTO audit_log (event, account_id, ip_trunc, ua_hash) VALUES ('sessions.revoke_all', ?, ?, ?)",
+    args: [i.accountId, i.audit?.ipTrunc ?? null, i.audit?.uaHash ?? null],
+  });
+  try {
+    await db.batch(stmts, "write");
+  } catch (e) {
+    // Only the in-batch abort means "caller's session gone"; anything else (outage) must surface: never a false success.
+    if (i.current && /NOT NULL constraint failed: audit_log\.event/.test(String((e as { message?: unknown } | null)?.message ?? ""))) return { ok: false, error: "no_session" };
+    throw e;
+  }
+  return { ok: true };
 }
 
 /** Active (not soft-deleted) clients owned by the account; deletion is refused while any exist. */
