@@ -59,6 +59,8 @@ const refresh = [
   "// 4. later, silently refresh (requires the offline_access scope)",
   "const next = await auth.refresh(tokens.refresh_token);",
   "// next.access_token / next.id_token / next.refresh_token (rotated)",
+  "// note: refreshed id_tokens carry no nonce, so verifyIdToken (nonce required) cannot verify them;",
+  "// verify the id_token from the original code exchange instead",
 ].join("\n");
 
 const logout = [
