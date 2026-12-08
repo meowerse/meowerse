@@ -1,5 +1,6 @@
 // Pure parts of scripts/gate.ts (separate so bun test coverage sees a fully covered file).
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 
 export type Stage = {
@@ -18,6 +19,8 @@ export type Stage = {
   reusable?: boolean;
   /** Also binds to the installed Playwright/Chromium browser fingerprint. */
   browser?: boolean;
+  /** Repo-relative output dirs deleted right before the stage: turbo restores cached outputs without removing files another tree's build left behind. */
+  cleanDirs?: string[];
 };
 
 // Order mirrors ci.yml. scripts/ci-time.sh and `just X` wrappers are dropped; `just X` == `bun run X` (see justfile).
@@ -29,15 +32,15 @@ export const STAGES: Stage[] = [
   { name: "typecheck", cmd: ["bun", "run", "typecheck"], deps: ["install", "lint"], slots: 2 },
   { name: "typecheck-selftest", cmd: ["bun", "run", "typecheck:selftest"], deps: ["install", "typecheck"], slots: 2, reusable: true },
   { name: "test", cmd: ["bun", "run", "test"], deps: ["install", "typecheck"], slots: 5 },
-  { name: "build-web", cmd: ["bun", "run", "--filter", "@meowerse/web", "build"], turboCmd: ["bunx", "turbo", "run", "build", "--filter=@meowerse/web"], deps: ["install", "lint"], slots: 2 },
-  { name: "build-meowsenger-web", cmd: ["bun", "run", "--filter", "@meowerse/meowsenger-web", "build"], turboCmd: ["bunx", "turbo", "run", "build", "--filter=@meowerse/meowsenger-web"], deps: ["install", "lint"], slots: 1 },
+  { name: "build-web", cmd: ["bun", "run", "--filter", "@meowerse/web", "build"], turboCmd: ["bunx", "turbo", "run", "build", "--filter=@meowerse/web"], cleanDirs: ["apps/web/dist"], deps: ["install", "lint"], slots: 2 },
+  { name: "build-meowsenger-web", cmd: ["bun", "run", "--filter", "@meowerse/meowsenger-web", "build"], turboCmd: ["bunx", "turbo", "run", "build", "--filter=@meowerse/meowsenger-web"], cleanDirs: ["apps/meowsenger-web/dist"], deps: ["install", "lint"], slots: 1 },
   { name: "budget", cmd: ["bun", "run", "--filter", "@meowerse/web", "budget"], deps: ["build-web"], slots: 1, reusable: true },
   { name: "e2e-web", cmd: ["bun", "run", "--filter", "@meowerse/web", "e2e"], deps: ["build-web"], slots: 5, port: true, reusable: true, browser: true },
   { name: "e2e-auth-web", cmd: ["bun", "run", "--filter", "@meowerse/auth-web", "e2e"], deps: ["install", "lint", "test"], slots: 3, port: true, reusable: true, browser: true },
 ];
 
 /** Bump when the gate's own semantics change (stages, verdict rules, hash rules): older ledger entries stop being reusable. */
-export const GATE_VERSION = 3;
+export const GATE_VERSION = 4;
 /** Exit codes: 0 pass (or reused green), 1 stage failed, 2 usage error, 3 INVALID (tree dirty at start or changed during the run). */
 export const EXIT = { pass: 0, fail: 1, usage: 2, invalid: 3 } as const;
 
@@ -60,6 +63,10 @@ export type Entry = {
   [k: string]: unknown;
 };
 
+/** An unresolved Playwright fingerprint proves nothing about the browser, so it never matches (not even another "unresolved"). */
+const pwMatch = (recorded: string | undefined, tc: Toolchain) =>
+  tc.playwright !== "unresolved" && recorded !== "unresolved" && (recorded ?? "") === (tc.playwright ?? "");
+
 /** Pure: the earlier green full run that makes this run a duplicate, or undefined. A dirty tree never dedupes; gate version, bun, node and playwright must all match. */
 export function findGreen(ledger: Entry[], tree: string, tc: Toolchain, dirty: boolean): Entry | undefined {
   if (dirty) return undefined;
@@ -69,14 +76,14 @@ export function findGreen(ledger: Entry[], tree: string, tc: Toolchain, dirty: b
       e.gate === tc.gate &&
       e.bun === tc.bun &&
       e.node === tc.node &&
-      (e.playwright ?? "") === (tc.playwright ?? "") &&
+      pwMatch(e.playwright, tc) &&
       !e.dirty &&
       e.full &&
       e.result === "pass",
   );
 }
 
-/** Pure: the newest clean passing ledger entry that already proved `stageName` on exact `inputHash` + matching toolchain. */
+/** Pure: the newest clean passing FULL-run ledger entry that itself executed `stageName` on exact `inputHash` + matching toolchain. `--only` runs may pass against a stale gitignored dist, so they never supply reuse. */
 export function findStageGreen(
   ledger: Entry[],
   stageName: string,
@@ -88,9 +95,9 @@ export function findStageGreen(
   if (dirty) return undefined;
   for (let i = ledger.length - 1; i >= 0; i--) {
     const e = ledger[i]!;
-    if (e.dirty || e.result !== "pass") continue;
+    if (e.dirty || !e.full || e.result !== "pass") continue;
     if (e.gate !== tc.gate || e.bun !== tc.bun || e.node !== tc.node) continue;
-    if (browser && (e.playwright ?? "") !== (tc.playwright ?? "")) continue;
+    if (browser && !pwMatch(e.playwright, tc)) continue;
     const st = e.stages?.find((s) => s.name === stageName && s.rc === 0 && s.hash === inputHash && !s.reusedFrom);
     if (st) return { entry: e, stage: st };
   }
@@ -373,4 +380,70 @@ export async function runDag<T extends { name: string; deps?: string[]; slots: n
   }
   if (running.size > 0) await Promise.allSettled(running);
   return { results, failed };
+}
+
+/** Process groups of running stages, so a gate-level signal can reap every grandchild. */
+const activeGroups = new Set<number>();
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+const killGroup = (pid: number, sig: NodeJS.Signals) => {
+  try { process.kill(-pid, sig); } catch { /* group already gone */ }
+};
+const groupAlive = (pid: number) => {
+  try { process.kill(-pid, 0); return true; } catch { return false; }
+};
+/** SIGTERM the whole group, SIGKILL after `graceMs` if anything is left, and wait until the group is gone. */
+async function reapGroup(pid: number, graceMs: number): Promise<void> {
+  killGroup(pid, "SIGTERM");
+  const end = Date.now() + graceMs;
+  while (groupAlive(pid) && Date.now() < end) await sleep(25);
+  if (groupAlive(pid)) {
+    killGroup(pid, "SIGKILL");
+    while (groupAlive(pid)) await sleep(25);
+  }
+}
+/** Kill and wait for every running stage's process group (gate SIGINT/SIGTERM handler). */
+export async function reapAll(graceMs = 3000): Promise<void> {
+  await Promise.all([...activeGroups].map((pid) => reapGroup(pid, graceMs)));
+}
+
+/** Run one stage in its own process group; on abort the whole group (grandchildren included) is reaped before returning. */
+export async function execStage(
+  cmd: string[],
+  env: Record<string, string | undefined>,
+  signal: AbortSignal,
+  bufferOutput: boolean,
+  graceMs = 3000,
+): Promise<{ rc: number; output: string }> {
+  if (signal.aborted) return { rc: 130, output: "" };
+  const child = spawn(cmd[0]!, cmd.slice(1), {
+    env: env as NodeJS.ProcessEnv,
+    detached: true,
+    stdio: bufferOutput ? ["ignore", "pipe", "pipe"] : ["ignore", "inherit", "inherit"],
+  });
+  const pid = child.pid!;
+  activeGroups.add(pid);
+  let output = "";
+  child.stdout?.on("data", (d) => (output += d));
+  child.stderr?.on("data", (d) => (output += d));
+  const exited = new Promise<number>((res) => {
+    child.on("error", () => res(127));
+    child.on("exit", (code, sig) => res(code ?? (sig ? 128 + (sig === "SIGKILL" ? 9 : 15) : 1)));
+  });
+  let reaping: Promise<void> | undefined;
+  const onAbort = () => { reaping = reapGroup(pid, graceMs); };
+  signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    const rc = await exited;
+    if (signal.aborted) await (reaping ??= reapGroup(pid, graceMs));
+    if (bufferOutput) await sleep(50); // let the last pipe chunks land
+    return { rc, output };
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+    activeGroups.delete(pid);
+  }
+}
+
+/** Delete stale stage outputs (see Stage.cleanDirs). */
+export function cleanStageDirs(s: Stage, root: string): void {
+  for (const d of s.cleanDirs ?? []) rmSync(join(root, d), { recursive: true, force: true });
 }

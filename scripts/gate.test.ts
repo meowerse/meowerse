@@ -1,12 +1,14 @@
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   affectedPackages,
   attemptNo,
+  cleanStageDirs,
   computeStageHash,
+  execStage,
   EXIT,
   findGreen,
   findStageGreen,
@@ -68,6 +70,12 @@ test("stage reuse requires clean pass, matching hash, and matching toolchain (in
   expect(findStageGreen([withStage({ bun: "2" })], "e2e-web", "H1", tc, false, true)).toBeUndefined();
   expect(findStageGreen([withStage({ node: "22" })], "e2e-web", "H1", tc, false, true)).toBeUndefined();
   expect(findStageGreen([withStage({ playwright: "old" })], "e2e-web", "H1", tc, false, true)).toBeUndefined();
+  // --only entries (full: false) never supply stage reuse: they may have passed against a stale gitignored dist
+  expect(findStageGreen([withStage({ full: false })], "e2e-web", "H1", tc, false, true)).toBeUndefined();
+  // an unresolved Playwright fingerprint never matches, not even another "unresolved"
+  const unres: Toolchain = { ...tc, playwright: "unresolved" };
+  expect(findStageGreen([withStage({ playwright: "unresolved" })], "e2e-web", "H1", unres, false, true)).toBeUndefined();
+  expect(findGreen([e({ playwright: "unresolved" })], "T", unres, false)).toBeUndefined();
   // Non-browser stage ignores playwright version changes
   expect(findStageGreen([withStage({ playwright: "old" })], "budget", "B1", tc, false, false)).toBeDefined();
   // Picks the newest matching entry that actually executed the stage (never chains through reusedFrom)
@@ -338,6 +346,42 @@ test("gate.ts exits 3 for dirty tree, 0 for clean, and 1 when a defect is plante
     expect(red.status).toBe(EXIT.fail);
     const l2 = parseLedger(readFileSync(ledgerFile, "utf8"));
     expect(l2.at(-1)?.result).toBe("fail");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("gate version is 4 and build stages clean their dist before turbo restores cached outputs", () => {
+  expect(GATE_VERSION).toBe(4);
+  expect(STAGES.find((s) => s.name === "build-web")?.cleanDirs).toEqual(["apps/web/dist"]);
+  expect(STAGES.find((s) => s.name === "build-meowsenger-web")?.cleanDirs).toEqual(["apps/meowsenger-web/dist"]);
+  const dir = mkdtempSync(join(tmpdir(), "gate-clean-"));
+  try {
+    mkdirSync(join(dir, "apps/web/dist"), { recursive: true });
+    writeFileSync(join(dir, "apps/web/dist/stale-page.html"), "x");
+    cleanStageDirs(STAGES.find((s) => s.name === "build-web")!, dir);
+    expect(existsSync(join(dir, "apps/web/dist"))).toBe(false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("aborting a stage reaps its whole process group (no surviving grandchild)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gate-reap-"));
+  const pidFile = join(dir, "gc.pid");
+  try {
+    const ac = new AbortController();
+    // the stage shell backgrounds a long-lived grandchild that ignores SIGTERM, records its pid, then waits
+    const p = execStage(["sh", "-c", `(trap '' TERM; sleep 300) & echo $! > ${pidFile}; wait`], { ...process.env }, ac.signal, true, 300);
+    for (let i = 0; i < 100 && !existsSync(pidFile); i++) await new Promise((r) => setTimeout(r, 20));
+    const gc = Number(readFileSync(pidFile, "utf8").trim());
+    expect(gc).toBeGreaterThan(1);
+    process.kill(gc, 0); // alive before abort
+    ac.abort();
+    await p;
+    let alive = true;
+    try { process.kill(gc, 0); } catch { alive = false; }
+    expect(alive).toBe(false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

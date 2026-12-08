@@ -17,13 +17,16 @@ import { dirname, join } from "node:path";
 import {
   affectedPackages,
   attemptNo,
+  cleanStageDirs,
   computeStageHash,
+  execStage,
   EXIT,
   findGreen,
   findStageGreen,
   GATE_VERSION,
   loadWorkspaceGraph,
   parseLedger,
+  reapAll,
   runDag,
   settle,
   stageDotenvFiles,
@@ -123,38 +126,6 @@ function changedVsBase(): { base: string; files: string[] } | undefined {
   return undefined;
 }
 
-async function execStage(
-  cmd: string[],
-  env: Record<string, string | undefined>,
-  signal: AbortSignal,
-  bufferOutput: boolean,
-): Promise<{ rc: number; output: string }> {
-  if (signal.aborted) return { rc: 130, output: "" };
-  const proc = Bun.spawn(cmd, {
-    env: env as Record<string, string>,
-    stdout: bufferOutput ? "pipe" : "inherit",
-    stderr: bufferOutput ? "pipe" : "inherit",
-  });
-  const onAbort = () => {
-    try { proc.kill("SIGTERM"); } catch { /* already exited */ }
-  };
-  signal.addEventListener("abort", onAbort, { once: true });
-  try {
-    if (!bufferOutput) {
-      const rc = await proc.exited;
-      return { rc, output: "" };
-    }
-    const [stdout, stderr, rc] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ]);
-    return { rc, output: stdout + (stderr ? (stdout && !stdout.endsWith("\n") ? "\n" : "") + stderr : "") };
-  } finally {
-    signal.removeEventListener("abort", onAbort);
-  }
-}
-
 if (import.meta.main) {
   const args = process.argv.slice(2);
   if (args.includes("--list")) {
@@ -171,6 +142,13 @@ if (import.meta.main) {
   if (unknown?.length) {
     console.error(`unknown stage(s): ${unknown}`);
     process.exit(EXIT.usage);
+  }
+
+  // Stages run in their own process groups (so Ctrl-C no longer reaches them): reap every group, then exit non-zero.
+  for (const sig of ["SIGINT", "SIGTERM"] as const) {
+    process.on(sig, () => {
+      void reapAll().then(() => process.exit(sig === "SIGINT" ? 130 : 143));
+    });
   }
 
   const root = out(["git", "rev-parse", "--show-toplevel"]);
@@ -316,11 +294,12 @@ if (import.meta.main) {
 
       const st = Date.now();
       console.log(`== ${s.name}: ${cmd.join(" ")}`);
+      cleanStageDirs(s, root);
       const { rc, output } = await execStage(cmd, e, signal, concurrentPlan);
       const sec = Math.round((Date.now() - st) / 100) / 10;
-      if (output && (rc !== 0 || !concurrentPlan)) {
-        process.stdout.write(output.endsWith("\n") ? output : output + "\n");
-      }
+      // buffered (concurrent) passing stages print only a tail as evidence; failures and serial stages print everything
+      const shown = rc !== 0 || !concurrentPlan ? output : output.split("\n").slice(-40).join("\n");
+      if (shown) process.stdout.write(shown.endsWith("\n") ? shown : shown + "\n");
       const hash = stageHashes.get(s.name);
       if (rc !== 0 && signal.aborted) {
         return { name: s.name, sec, rc, ...(hash ? { hash } : {}) };
