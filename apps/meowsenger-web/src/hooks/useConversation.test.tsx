@@ -862,6 +862,13 @@ describe("useConversation — lifecycle", () => {
     expect(MockWebSocket.instances.length).toBe(1);
   });
 
+  it("a {refetch} frame (a purged sender was re-attributed) reloads the newest page so tombstoned senders replace the old ids", async () => {
+    const { ws, result } = await open([msg({ id: "m1", senderId: "acct_gone", createdAt: 1000 })]);
+    H.history["c1"] = [msg({ id: "m1", senderId: "del_abcdefghijkl", createdAt: 1000 })];
+    act(() => ws.mockEmit({ type: "refetch" }));
+    await waitFor(() => expect(result.current.messages.find((m) => m.id === "m1")?.senderId).toBe("del_abcdefghijkl"));
+  });
+
   it("a {revoked, reason:'session'} frame is a signed-out session: session-ended path, NOT the 'removed from chat' purge", async () => {
     resetSessionEnded();
     // What installAuthChannel wires in the app (session-ended wipes the account cache), but with an

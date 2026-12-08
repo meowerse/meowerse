@@ -4,7 +4,7 @@ import { ConfirmDialog, LazyPanel, panels, prefetchPanels, preload } from "./Laz
 import { Icon, type RequestResult } from "@meowerse/ui";
 import { loginUrl, logoutUrl, type SessionUser } from "../lib/meowsengerApi";
 import { listChats, openDirect, resolveChat, getMembers, type ChatSummary, type Member, type Message, type InboxDelta } from "../lib/chat";
-import { shownName } from "../lib/userName";
+import { shownName, isDeletedSender, DELETED_ACCOUNT } from "../lib/userName";
 import { fmtDay } from "../lib/messageText";
 import { useConversation, type SendResult, isForbidden } from "../hooks/useConversation";
 import { useInbox } from "../hooks/useInbox";
@@ -147,7 +147,7 @@ export default function Chat({ base, user, initialChats }: { base: string; user:
   // name (Slice 9). Fed into the hook, which mirrors it so its stable applyFrame reads
   // the current roster/peer. Recomputed each render (cheap; the hook re-mirrors it).
   const resolveSenderName = (senderId: string): string =>
-    isMembered ? (memberMap.get(senderId)?.name ?? UNKNOWN_SENDER) : (peerName || "new message");
+    isDeletedSender(senderId) ? DELETED_ACCOUNT : isMembered ? (memberMap.get(senderId)?.name ?? UNKNOWN_SENDER) : (peerName || "new message");
   // Mirror into refs so the stable `onIncoming` reads the current resolver + user id.
   resolveNameRef.current = resolveSenderName;
   meIdRef.current = me?.id ?? null;
@@ -801,10 +801,14 @@ export default function Chat({ base, user, initialChats }: { base: string; user:
     const showSenderMeta = isMembered && !mine && firstInRun;
     // "seen" only for DMs: in a group one member's read watermark isn't "everyone saw it". (§ audit #1)
     const seen = !isMembered && mine && key === myLastId && !m.pending && peerLastReadAt >= m.createdAt;
-    const sender = isMembered
+    const sender = isDeletedSender(m.senderId)
+      ? { name: DELETED_ACCOUNT, avatarUrl: null }
+      : isMembered
       ? (memberMap.get(m.senderId) ?? { name: UNKNOWN_SENDER, avatarUrl: null })
       : { name: peerName, avatarUrl: peerAvatarUrl };
-    const replyName = isMembered && m.replyTo
+    const replyName = m.replyTo && isDeletedSender(m.replyTo.senderId)
+      ? DELETED_ACCOUNT
+      : isMembered && m.replyTo
       ? (memberMap.get(m.replyTo.senderId)?.name ?? UNKNOWN_SENDER)
       : peerName;
     return (
