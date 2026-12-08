@@ -59,8 +59,8 @@ const refresh = [
   "// 4. later, silently refresh (requires the offline_access scope)",
   "const next = await auth.refresh(tokens.refresh_token);",
   "// next.access_token / next.id_token / next.refresh_token (rotated)",
-  "// note: refreshed id_tokens carry no nonce, so verifyIdToken (nonce required) cannot verify them;",
-  "// verify the id_token from the original code exchange instead",
+  "// note: refreshed id_tokens carry no nonce, so verifyIdToken (nonce required) rejects them;",
+  "// verify them with auth.verifyRefreshedIdToken(next.id_token, { nonce: saved.nonce, sub })",
 ].join("\n");
 
 const logout = [
@@ -102,7 +102,7 @@ const endpoints = [
   ["POST", "/token", "exchange the code, or refresh (offline_access)"],
   ["GET/POST", "/userinfo", "profile claims — send the access_token as Bearer"],
   ["POST", "/token/introspect", "RFC 7662: send the access_token as `token`; returns active, scope, client_id, sub, exp (confidential clients)"],
-  ["POST", "/token/revoke", "RFC 7009: send an access_token or refresh_token (+ token_type_hint); always 200; refresh revokes the family (confidential clients)"],
+  ["POST", "/token/revoke", "RFC 7009: send an access_token (JWT) or refresh_token (+ token_type_hint); 200 once the revocation is stored (also for unknown tokens), 503 + Retry-After if it could not be persisted, so retry; revoking a refresh token revokes its whole family; the raw jti is not accepted (confidential clients)"],
   ["GET", "/logout", "end session + optional post_logout_redirect_uri"],
   ["PUT", "/mgmt/v1/clients", "provision a client from code (management token)"],
 ];

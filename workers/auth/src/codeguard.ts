@@ -50,9 +50,9 @@ export const codeUnconsumed = (codeHash: string): Guard => ({
   args: [codeHash],
 });
 
-/** The refresh token row exists and is unused. */
+/** The refresh token row exists, is unused and was not deliberately revoked (logout / sign-out-everywhere / RFC 7009). */
 export const refreshUnused = (tokenHash: string): Guard => ({
-  sql: "EXISTS (SELECT 1 FROM refresh_tokens WHERE token_hash = ? AND used_at IS NULL)",
+  sql: "EXISTS (SELECT 1 FROM refresh_tokens WHERE token_hash = ? AND used_at IS NULL AND revoked_at IS NULL)",
   args: [tokenHash],
 });
 
@@ -78,7 +78,7 @@ export function consumeCodeStmt(codeHash: string): Stmt {
 /** Mark a refresh token used; last statement of the rotation batch. rowsAffected 1 = we won, 0 = lost. */
 export function consumeRefreshStmt(tokenHash: string): Stmt {
   return {
-    sql: "UPDATE refresh_tokens SET used_at = datetime('now') WHERE token_hash = ? AND used_at IS NULL",
+    sql: "UPDATE refresh_tokens SET used_at = datetime('now') WHERE token_hash = ? AND used_at IS NULL AND revoked_at IS NULL",
     args: [tokenHash],
   };
 }

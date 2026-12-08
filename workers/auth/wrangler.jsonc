@@ -55,10 +55,19 @@
     // Account self-deletion (POST /api/account/delete) is ON ("1" or "true" enables it). It must stay in this file's vars
     // (a dashboard-only var is overwritten by the next deploy). Keep apps/auth-web privacy/terms copy in sync.
     // Request intake for people who cannot sign in: docs/runbooks/account-deletion-requests.md.
-    "ACCOUNT_DELETE_ENABLED": "1"
+    "ACCOUNT_DELETE_ENABLED": "1",
+    // Account lifecycle events (WP3, src/lifecycle.ts): back-channel logout + account-purged events to verified recipients.
+    // "0" = OFF (no enqueue, no drain, no outbox alerts). Only the owner-approved enable PR flips it, after the prod one-shot DDL
+    // in src/db.ts and the receiver is deployed.
+    "LIFECYCLE_EVENTS": "0",
+    // Hosts a lifecycle recipient URI may point at (https only). A URI elsewhere is never fetched (SSRF guard).
+    "LIFECYCLE_RECIPIENT_HOSTS": "meowsenger.alxnko.dev",
+    // Telegram chat id for lifecycle ops alerts (sent by the auth bot token). Empty = alerts are log-only.
+    "OPS_ALERT_CHAT_ID": ""
   },
   // Daily housekeeping (src/housekeeping.ts): bounded deletes of expired audit/ticket/session/access-token rows and refresh-token/auth-code rows 30d past family expiry.
-  "triggers": { "crons": ["17 3 * * *"] },
+  // Every 5 minutes: lifecycle outbox drain + recipient verification + alerts (src/lifecycle.ts; a no-op while LIFECYCLE_EVENTS is off).
+  "triggers": { "crons": ["17 3 * * *", "*/5 * * * *"] },
   // Custom domain — Cloudflare provisions cert + DNS.
   "routes": [
     { "pattern": "auth.alxnko.dev", "custom_domain": true },

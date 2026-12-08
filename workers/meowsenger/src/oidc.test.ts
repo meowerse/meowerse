@@ -11,6 +11,7 @@ const fakeAuth = (): AuthClient => ({
   async exchangeCode() { return {}; },
   async refresh() { return {}; },
   async verifyIdToken() { return {}; },
+  async verifyRefreshedIdToken() { return {}; },
   buildLogoutUrl() { return ""; },
 });
 
@@ -48,6 +49,7 @@ const authOk = (): AuthClient => ({
   async exchangeCode() { return { access_token: "AT", id_token: "ID", refresh_token: "RT", expires_in: 3600 }; },
   async refresh() { return {}; },
   async verifyIdToken() { return { sub: "u1", verified: true }; },
+  async verifyRefreshedIdToken() { return {}; },
   buildLogoutUrl() { return ""; },
 });
 

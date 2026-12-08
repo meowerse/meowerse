@@ -13,11 +13,11 @@ import {
   verifyRequest,
   type AuthorizeRequest,
 } from "./authorize";
-import { signup, loginVerify, deriveVerified, DEFAULT_DUMMY_PHC, getAccountInfo, getAccountDetail, changePassword, deleteAccount, ownsActiveClients, accountExists, verifyAccountPassword, DELETE_CONFIRM_TTL, issueDeleteConfirmation, deleteConfirmationUsable } from "./accounts";
+import { signup, loginVerify, deriveVerified, DEFAULT_DUMMY_PHC, getAccountInfo, getAccountDetail, changePassword, deleteAccount, revokeAllForAccount, ownsActiveClients, accountExists, verifyAccountPassword, DELETE_CONFIRM_TTL, issueDeleteConfirmation, deleteConfirmationUsable } from "./accounts";
 import { issueSession, mintSessionIds, lookupSession, rotateSession, revokeSession, whoami, rollIdle } from "./session";
 import { consentDecision, getConsent, grantConsent, listGrants, revokeGrant } from "./consent";
 import { createAuthCode, exchangeCode, mintTokens, accessTokenInsert, revokeAccessToken, introspect } from "./token";
-import { refreshTokenInsert, rotateRefresh, revokeFamilyWithRetry, REVOKE_BACKGROUND_BACKOFF_MS } from "./refresh";
+import { refreshTokenInsert, rotateRefresh, revokeFamilyWithRetry, withRetry, REVOKE_BACKGROUND_BACKOFF_MS } from "./refresh";
 import { codeSessionLive, codeUnconsumed, refreshUnused, consumeCodeStmt, consumeRefreshStmt, accountPresent, allOf, type Guard, type Stmt } from "./codeguard";
 import {
   verifyLoginWidget,
@@ -64,7 +64,10 @@ import { checkRateLimit } from "./ratelimit";
 import { turnstileGate } from "./turnstile";
 import { recordAudit, truncIp, uaHash } from "./audit";
 import { scheduledHousekeeping } from "./housekeeping";
+import { lifecycleEnabled, drainOutbox, scheduledLifecycle, parseSubjectStatusBody, isVerifiedRecipient, goneSubjects, reportReceiverHealth } from "./lifecycle";
 
+/** The 5-minute cron that drains the lifecycle outbox (wrangler.jsonc `triggers.crons`); any other cron is the daily sweep. */
+export const LIFECYCLE_CRON = "*/5 * * * *";
 const TKT_TTL = 900; // signed authorize request object lifetime (seconds)
 const SESS_COOKIE = "mw_sess";
 const TKT_COOKIE = "mw_tkt";
@@ -246,11 +249,17 @@ async function resolveNext(deps: Deps, env: Env, tkt: string | undefined, accoun
  * (ctx.waitUntil) so a short database outage that ends after the 5xx still
  * revokes the replayed/compromised family. Without a ctx (tests) nothing is scheduled.
  */
-function scheduleBackgroundRevoke(deps: Deps, db: DbClient, family: string | undefined): void {
-  if (!family || !deps.ctx) return;
+function scheduleBackgroundRevoke(deps: Deps, db: DbClient, family: string | undefined, kind: "reuse" | "revoked" = "reuse"): void {
+  if (!family) return;
+  scheduleBackground(deps, () => revokeFamilyWithRetry(db, family, undefined, REVOKE_BACKGROUND_BACKOFF_MS, kind));
+}
+
+/** Retry `fn` in the background (ctx.waitUntil) with the revoke backoff; a final failure is logged (no secrets). */
+function scheduleBackground(deps: Deps, fn: () => Promise<unknown>): void {
+  if (!deps.ctx) return;
   deps.ctx.waitUntil(
-    revokeFamilyWithRetry(db, family, undefined, REVOKE_BACKGROUND_BACKOFF_MS).catch(() => {
-      console.error("family_revoke_background_failed");
+    withRetry(fn, undefined, REVOKE_BACKGROUND_BACKOFF_MS).catch(() => {
+      console.error("revoke_background_failed");
     }),
   );
 }
@@ -712,7 +721,8 @@ async function handleToken(req: Request, env: Env, deps: Deps, cors: Record<stri
         // reused. Answer a plain invalid_grant: no family revoke (already gone) and no reuse_detected audit.
         // Unknown (read failed) falls through to the conservative reuse path below.
         try {
-          const rowGone = (await db.execute({ sql: "SELECT 1 FROM refresh_tokens WHERE token_hash = ?", args: [rot.tokenHash] })).rows.length === 0;
+          // Gone OR deliberately revoked (logout / sign-out-everywhere / RFC 7009 racing this refresh): a dead grant, not reuse.
+          const rowGone = (await db.execute({ sql: "SELECT 1 FROM refresh_tokens WHERE token_hash = ? AND revoked_at IS NULL", args: [rot.tokenHash] })).rows.length === 0;
           if (rowGone) return json({ error: "invalid_grant" }, 400, { ...cors, ...noStore });
         } catch { /* fall through */ }
         // Lost to a concurrent rotation/reuse of the same token: treat as reuse (unless the account is gone).
@@ -1049,12 +1059,14 @@ async function authedConfidentialClient(req: Request, deps: Deps, p: Record<stri
 }
 
 /**
- * Map a presented access token to the jti we store. A JWT must verify against OUR keys/issuer, be an access
- * token, and be bound to THIS client (client_id claim); anything else -> null (no revoke, inactive). A string
- * that is not JWT-shaped is the legacy raw-jti form, used as-is (the DB lookup is client-scoped anyway).
+ * Map a presented access token to the jti we store. It must be a JWT that verifies against OUR keys/issuer, is an access
+ * token and is bound to THIS client (client_id claim); anything else -> null (no revoke, inactive). The pre-#140 form where
+ * the raw jti string itself was presented is NOT accepted: the only thing a client ever receives is the JWT, nothing in the
+ * repo (SDK, Meowsenger, docs) sends a bare jti, and a jti is readable by every holder of the token, so keeping that path
+ * only widened what an authenticated client could poke at.
  */
 async function accessJti(env: Env, deps: Deps, token: string, clientId: string): Promise<string | null> {
-  if (token.split(".").length !== 3) return token;
+  if (token.split(".").length !== 3) return null;
   try {
     const resourceAud = env.RESOURCE_AUD ?? "https://api.meow.alxnko.dev";
     const { header, payload } = await verifyJwt(token, (await getSigning(env)).jwks, { iss: issuer(env), aud: resourceAud, now: now(deps) });
@@ -1065,37 +1077,89 @@ async function accessJti(env: Env, deps: Deps, token: string, clientId: string):
   }
 }
 
+/** RFC 7009 §2.2.1: the revocation could not be persisted, so the client must retry. Never a 200 for an unpersisted revoke. */
+function revokeUnavailable(cors: Record<string, string>): Response {
+  return json({ error: "temporarily_unavailable" }, 503, { ...cors, "Retry-After": "5", "Cache-Control": "no-store" });
+}
+
 async function handleRevoke(req: Request, env: Env, deps: Deps, cors: Record<string, string>): Promise<Response> {
   const p = await readParams(req);
   const clientId = await authedConfidentialClient(req, deps, p);
   if (!clientId) return json({ error: "invalid_client" }, 401, { ...cors, "WWW-Authenticate": "Basic" });
   const db = deps.getDb();
   if (p.token) {
-    let revoked = false;
-    if (p.token_type_hint === "refresh_token" || p.token.startsWith("rt_")) {
-      // Stored as SHA-256 (refresh.ts); the family belongs to the authenticated client or nothing happens.
-      const row = (await db.execute({ sql: "SELECT family_id FROM refresh_tokens WHERE token_hash = ? AND client_id = ?", args: [await sha256Hex(p.token), clientId] })).rows[0];
-      if (row) {
-        await revokeFamilyWithRetry(db, String(row.family_id));
-        revoked = true;
+    let family: string | undefined;
+    let jti: string | null = null;
+    try {
+      let revoked = false;
+      if (p.token_type_hint === "refresh_token" || p.token.startsWith("rt_")) {
+        // Stored as SHA-256 (refresh.ts); the family belongs to the authenticated client or nothing happens.
+        const row = (await db.execute({ sql: "SELECT family_id FROM refresh_tokens WHERE token_hash = ? AND client_id = ?", args: [await sha256Hex(p.token), clientId] })).rows[0];
+        if (row) {
+          family = String(row.family_id);
+          await revokeFamilyWithRetry(db, family, undefined, undefined, "revoked");
+          revoked = true;
+        }
       }
+      if (!revoked) {
+        jti = await accessJti(env, deps, p.token, clientId);
+        if (jti) revoked = await revokeAccessToken(db, jti, clientId);
+      }
+      if (revoked) await recordAudit(deps, req, { event: "token.revoke", clientId });
+    } catch {
+      // The revocation did not persist: answer 503 (never a false 200) and keep retrying in the background so a short outage
+      // that ends after this response still revokes the token. The client retries too; both are idempotent.
+      console.error("token_revoke_failed");
+      scheduleBackgroundRevoke(deps, db, family, "revoked");
+      if (!family && jti) {
+        const j = jti;
+        scheduleBackground(deps, () => revokeAccessToken(db, j, clientId));
+      }
+      return revokeUnavailable(cors);
     }
-    if (!revoked) {
-      const jti = await accessJti(env, deps, p.token, clientId);
-      if (jti) revoked = await revokeAccessToken(db, jti, clientId);
-    }
-    if (revoked) await recordAudit(deps, req, { event: "token.revoke", clientId });
   }
-  return json({}, 200, cors); // RFC 7009: always 200 after client auth, identical for known/unknown tokens
+  return json({}, 200, cors); // RFC 7009: 200 after client auth, identical for known/unknown tokens
 }
 
 async function handleIntrospect(req: Request, env: Env, deps: Deps, cors: Record<string, string>): Promise<Response> {
   const p = await readParams(req);
   const clientId = await authedConfidentialClient(req, deps, p);
   if (!clientId) return json({ error: "invalid_client" }, 401, { ...cors, "WWW-Authenticate": "Basic" });
-  const jti = p.token ? await accessJti(env, deps, p.token, clientId) : null;
-  const res = jti ? await introspect(deps.getDb(), jti, now(deps), clientId) : { active: false };
-  return json(res, 200, { ...cors, "Cache-Control": "no-store" });
+  try {
+    const jti = p.token ? await accessJti(env, deps, p.token, clientId) : null;
+    const res = jti ? await introspect(deps.getDb(), jti, now(deps), clientId) : { active: false };
+    return json(res, 200, { ...cors, "Cache-Control": "no-store" });
+  } catch {
+    // A lookup failure must not read as "inactive" (a caller would treat the token as dead): ask it to retry.
+    console.error("token_introspect_failed");
+    return revokeUnavailable(cors);
+  }
+}
+
+/**
+ * POST /lifecycle/subject-status (spec §9.1): a verified lifecycle recipient (confidential client, HTTP Basic) asks which of
+ * up to 100 account ids no longer exist, so it can repair a restored backup. Read-only; works regardless of LIFECYCLE_EVENTS.
+ * The optional `health` block feeds the receiver-stuck alert.
+ */
+async function handleSubjectStatus(req: Request, env: Env, deps: Deps, cors: Record<string, string>): Promise<Response> {
+  const noStore = { ...cors, "Cache-Control": "no-store" };
+  const denied = () => json({ error: "invalid_client" }, 401, { ...noStore, "WWW-Authenticate": "Basic" });
+  if (!(req.headers.get("Authorization") ?? "").startsWith("Basic ")) return denied();
+  const db = deps.getDb();
+  const { clientId, clientSecret } = parseClientAuth(req, {});
+  try {
+    const ca = await authenticateClient(db, clientId, clientSecret);
+    if (!ca.ok || ca.clientType !== "confidential" || !(await isVerifiedRecipient(db, clientId))) return denied();
+    if (!(await checkRateLimit(db, `lcstatus:${clientId}`, { limit: 30, windowSec: 3600, now: now(deps) })).allowed) return tooMany("rate_limited", 3600, noStore);
+    const body = parseSubjectStatusBody(await req.json().catch(() => null));
+    if (!body) return json({ error: "invalid_request" }, 400, noStore);
+    const gone = await goneSubjects(db, body.subs);
+    if (body.health) await reportReceiverHealth(deps, env, clientId, body.health);
+    return json({ gone }, 200, noStore);
+  } catch {
+    console.error("subject_status_failed");
+    return json({ error: "temporarily_unavailable" }, 503, noStore);
+  }
 }
 
 function splitList(v: string | undefined): string[] {
@@ -1267,16 +1331,36 @@ async function handleAccount(req: Request, env: Env, deps: Deps, cors: Record<st
     if (!(await stepUpAllowed(db, accountId, now(deps)))) return tooMany("rate_limited", 900, cors);
     // Rotate the CURRENT session too: the cookie that was used to change the password may be the stolen one.
     const fresh = await mintSessionIds();
-    const r = await changePassword(db, { accountId, currentPassword: p.current_password ?? "", newPassword: p.new_password ?? "", sessionIdHash: await sha256Hex(cookies[`__Host-${SESS_COOKIE}`] ?? ""), newSession: { idHash: fresh.idHash, csrf: fresh.csrf, now: now(deps) } });
+    const r = await changePassword(db, { accountId, currentPassword: p.current_password ?? "", newPassword: p.new_password ?? "", sessionIdHash: await sha256Hex(cookies[`__Host-${SESS_COOKIE}`] ?? ""), newSession: { idHash: fresh.idHash, csrf: fresh.csrf, now: now(deps) }, lifecycle: lifecycleEnabled(env) });
     if (r.error === "account_gone") return json({ error: "account_gone" }, 401, { ...cors, ...securityHeaders(), "Set-Cookie": clearHostCookie(SESS_COOKIE) });
     // Lost a race (someone changed the password first) or the session was revoked meanwhile: nothing was written.
     if (r.error === "conflict") return json({ error: "conflict" }, 409, { ...cors, ...securityHeaders() });
     if (r.error === "no_session") return json({ error: "no_session" }, 401, { ...cors, ...securityHeaders() });
-    if (r.ok) await recordAudit(deps, req, { event: "password.change", accountId });
+    if (r.ok) {
+      await recordAudit(deps, req, { event: "password.change", accountId });
+      if (ctx && lifecycleEnabled(env)) ctx.waitUntil(drainOutbox(deps, env, { sub: accountId, limit: 5 })); // fast path; the 5-minute cron is the safety net
+    }
     // csrf is additive: an old client that ignores it still sees ok:true.
     return r.ok
       ? json({ ok: true, csrf: fresh.csrf }, 200, { ...cors, ...securityHeaders(), "Set-Cookie": hostCookie(SESS_COOKIE, fresh.rawId, { maxAge: 30 * 24 * 3600 }) })
       : json({ error: r.error }, 400, cors);
+  }
+  if (sub === "sessions/revoke-all") {
+    // No step-up on purpose: this only removes access, so a holder of a stolen session gains nothing and a Telegram-only
+    // user with an old session can still evict an attacker. Rate limited per account instead.
+    const t = now(deps);
+    if (!(await checkRateLimit(db, `revokeall:${accountId}`, { limit: 5, windowSec: 3600, now: t })).allowed) return tooMany("rate_limited", 3600, { ...cors, ...securityHeaders() });
+    const fresh = await mintSessionIds();
+    const r = await revokeAllForAccount(db, {
+      accountId,
+      current: { sessionIdHash: await sha256Hex(cookies[`__Host-${SESS_COOKIE}`] ?? ""), newSession: { idHash: fresh.idHash, csrf: fresh.csrf } },
+      now: t,
+      lifecycle: lifecycleEnabled(env),
+      audit: { ipTrunc: truncIp(req.headers.get("CF-Connecting-IP")), uaHash: await uaHash(req.headers.get("User-Agent")) },
+    });
+    if (!r.ok) return json({ error: "no_session" }, 401, { ...cors, ...securityHeaders() });
+    if (ctx && lifecycleEnabled(env)) ctx.waitUntil(drainOutbox(deps, env, { sub: accountId, limit: 5 }));
+    return json({ ok: true, csrf: fresh.csrf }, 200, { ...cors, ...securityHeaders(), "Set-Cookie": hostCookie(SESS_COOKIE, fresh.rawId, { maxAge: 30 * 24 * 3600 }) });
   }
   if (sub === "grants/revoke") {
     const revoked = await revokeGrant(db, accountId, p.client_id ?? "");
@@ -1320,7 +1404,7 @@ async function handleAccount(req: Request, env: Env, deps: Deps, cors: Record<st
     // The token is consumed and the account.delete audit row is written INSIDE the delete batch (exists iff the deletion committed).
     const audit = { ipTrunc: truncIp(req.headers.get("CF-Connecting-IP")), uaHash: await uaHash(req.headers.get("User-Agent")) };
     try {
-      await deleteAccount(db, accountId, audit, confirmation);
+      await deleteAccount(db, accountId, audit, confirmation, lifecycleEnabled(env) ? { now: now(deps) } : undefined);
     } catch (e) {
       console.error("account_delete_failed", errCode(e));
       const constraint = String(errCode(e)).startsWith("SQLITE_CONSTRAINT");
@@ -1341,6 +1425,8 @@ async function handleAccount(req: Request, env: Env, deps: Deps, cors: Record<st
       }
       if (!gone) return json({ error: "server_error" }, 500, cors); // rolled back: nothing deleted
     }
+    // Fast path for the purge event (the account row is gone, so only the outbox row identifies the work).
+    if (ctx && lifecycleEnabled(env)) ctx.waitUntil(drainOutbox(deps, env, { sub: accountId, limit: 5 }));
     return json({ ok: true }, 200, { ...cors, "Set-Cookie": clearHostCookie(SESS_COOKIE) });
   }
   return json({ error: "not_found" }, 404, cors);
@@ -1436,6 +1522,7 @@ export async function handle(req: Request, env: Env, deps: Deps, ctx?: Execution
   if (pathname === "/token" && m === "POST") return handleToken(req, env, d, cors);
   if (pathname === "/token/revoke" && m === "POST") return handleRevoke(req, env, d, cors);
   if (pathname === "/token/introspect" && m === "POST") return handleIntrospect(req, env, d, cors);
+  if (pathname === "/lifecycle/subject-status" && m === "POST") return handleSubjectStatus(req, env, d, cors);
   if (pathname === "/tg/start" && m === "POST") return handleTgStart(req, env, d, cors, ctx);
   if (pathname === "/internal/tg/confirm" && m === "POST") return handleTgConfirm(req, env, d, cors);
   if (pathname === "/internal/tg/describe" && m === "POST") return handleTgDescribe(req, env, d, cors);
@@ -1500,9 +1587,12 @@ export default {
       return json({ error: "internal_error" }, 500, corsHeaders(request.headers.get("Origin"), env));
     }
   },
-  /** Daily Cron Trigger (wrangler.jsonc `triggers.crons`): bounded retention sweep. */
-  async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+  /**
+   * Cron Triggers (wrangler.jsonc `triggers.crons`): the 5-minute lifecycle drain (a no-op while LIFECYCLE_EVENTS is off),
+   * otherwise the daily bounded retention sweep.
+   */
+  async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     cachedDeps ??= prodDeps(env);
-    ctx.waitUntil(scheduledHousekeeping(cachedDeps));
+    ctx.waitUntil(controller.cron === LIFECYCLE_CRON ? scheduledLifecycle(cachedDeps, env) : scheduledHousekeeping(cachedDeps));
   },
 };
