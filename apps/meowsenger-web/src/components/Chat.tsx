@@ -189,6 +189,10 @@ export default function Chat({ base, user, initialChats }: { base: string; user:
     const cs = res.data;
     // A role change in the refreshed list: keep showing the roster but revalidate it.
     for (const c of cs) { const o = chatsRef.current.find((x) => x.id === c.id); if (o && o.myRole !== c.myRole) memberCache.markStale(c.id); }
+    // A chat that vanished from an applied list (removed, deleted, left elsewhere) is purged from
+    // every cache (the documented store invariant). The open chat is left to its own revoke path.
+    const kept = new Set(cs.map((c) => c.id));
+    for (const o of chatsRef.current) if (!kept.has(o.id) && o.id !== act) purgeChat(o.id);
     // The ?chat=/?m= deep link runs ONCE, on the FIRST successful list (initial load,
     // a sidebar retry or a poll) — a failed first load must not drop it for good.
     if (!deepLinkDoneRef.current) { deepLinkDoneRef.current = true; deepLinkRef.current(cs); }

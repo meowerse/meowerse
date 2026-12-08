@@ -765,6 +765,15 @@ describe("Chat island — realtime sidebar", () => {
       expect(screen.queryByText("OLDER")).toBeNull();
       expect(screen.getByText("NEWER")).toBeTruthy();
     });
+    it("a chat that vanishes from an applied list is purged from the conversation + member caches (not the open one)", async () => {
+      const inbox = await mountReal();
+      setScope("u1");
+      conversationCache.put("c2", { messages: [msg({ id: "m9", body: "secret line", createdAt: 1 })], hasMore: false, fetchedAt: 1 }, getEpoch());
+      expect(conversationCache.peek("c2")).toBeTruthy();
+      H.chats = [dm()]; // c2 gone: we were removed
+      inbox.mockEmit({ type: "chat_update", chatId: "c2", invalidate: true });
+      await waitFor(() => expect(conversationCache.peek("c2")).toBeFalsy());
+    });
     it("an unknown-chat delta forces exactly one fetch even inside the gap", async () => {
       const inbox = await mountReal();
       const base = calls();

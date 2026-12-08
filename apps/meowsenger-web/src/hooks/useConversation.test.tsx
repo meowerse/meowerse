@@ -113,6 +113,32 @@ describe("useConversation — load + read receipts", () => {
   });
 });
 
+describe("useConversation — read cursor + refused sends", () => {
+  it("the read cursor never comes from an unconfirmed bubble's device-clock createdAt", async () => {
+    const { result, ws } = await open([msg({ id: "m1", createdAt: 1000 })]);
+    await waitFor(() => expect(ws.sentFrames().some((f) => f.type === "read" && f.upTo === 1000)).toBe(true));
+    act(() => { result.current.send("mine"); }); // optimistic bubble: createdAt = Date.now()
+    act(() => window.dispatchEvent(new Event("focus")));
+    for (const f of ws.sentFrames().filter((x) => x.type === "read")) expect(f.upTo).toBe(1000);
+  });
+
+  it("a send refused on a chat that is no longer on screen is kept and resent on return, then shown as 'not sent' if refused again", async () => {
+    H.history.c2 = [];
+    const { result, ws, rerender } = await open([], "c1");
+    act(() => { result.current.send("slow down"); });
+    const tempId = ws.sentFrames().find((f) => f.type === "send")!.tempId as string;
+    rerender({ activeId: "c2" });
+    act(() => ws.mockEmit({ type: "error", code: "rate_limited", tempId })); // lands after the switch
+    rerender({ activeId: "c1" });
+    await waitFor(() => expect(MockWebSocket.last).not.toBe(ws));
+    const ws2 = MockWebSocket.last;
+    act(() => ws2.mockOpen());
+    await waitFor(() => expect(ws2.sentFrames().some((f) => f.type === "send" && f.tempId === tempId && f.body === "slow down")).toBe(true));
+    act(() => ws2.mockEmit({ type: "error", code: "rate_limited", tempId }));
+    expect(result.current.messages.find((b) => b.tempId === tempId)).toMatchObject({ sendFailed: true, pending: false });
+  });
+});
+
 describe("useConversation — frame handling", () => {
   it("appends a live message and acks it when at bottom", async () => {
     const { result, ws } = await open([msg({ id: "m1", createdAt: 1000 })]);

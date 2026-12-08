@@ -795,8 +795,8 @@ export async function setPrivacy(
  * additionally requires owner/admin — the server enforces both and answers 403).
  * Each forwarded message is appended with `is_forwarded=1` so it carries the
  * "forwarded" badge and broadcasts to live members. Returns `{forwarded:count}`
- * (blank/over-long bodies are skipped server-side; the batch is capped at 20), or
- * an error code (bad_json / bad_messages / forbidden / read_only). Network failure
+ * (an invalid batch -- blank/over-long body, more than 20 -- is refused whole with
+ * bad_message / bad_messages), or an error code (bad_json / forbidden / read_only). Network failure
  * degrades to `{error:"network"}`.
  */
 export async function forwardMessages(
@@ -804,16 +804,21 @@ export async function forwardMessages(
   targetId: string,
   bodies: string[],
 ): Promise<{ forwarded?: number; error?: string }> {
-  try {
-    const r = await fetch(`${base}/api/chats/${encodeURIComponent(targetId)}/forward`, {
-      method: "POST",
-      credentials: "include",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ messages: bodies.map((body) => ({ body })) }),
-    });
-    return (await r.json()) as { forwarded?: number; error?: string };
-  } catch {
-    return { error: "network" };
+  // One id per message, minted once per call and reused by the retry: the server returns the
+  // original rows for a repeated id, so a lost response never duplicates the batch.
+  const payload = JSON.stringify({ messages: bodies.map((body) => ({ body, id: `f-${crypto.randomUUID()}` })) });
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const r = await fetch(`${base}/api/chats/${encodeURIComponent(targetId)}/forward`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: payload,
+      });
+      return (await r.json()) as { forwarded?: number; error?: string };
+    } catch {
+      if (attempt >= 1) return { error: "network" };
+    }
   }
 }
 

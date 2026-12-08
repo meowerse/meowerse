@@ -2,7 +2,7 @@ export type RequestError =
   | { kind: "timeout" }
   | { kind: "network" }
   | { kind: "unauthorized"; status: 401 }
-  | { kind: "http"; status: number; body: unknown }
+  | { kind: "http"; status: number; body: unknown; /** Server `Retry-After` in ms (429/503), when sent. */ retryAfterMs?: number }
   | { kind: "parse" };
 export type RequestResult<T> = { ok: true; status: number; data: T } | { ok: false; error: RequestError };
 
@@ -10,6 +10,12 @@ export const DEFAULT_TIMEOUT_MS = 10_000;
 
 async function body(res: Response): Promise<unknown> {
   try { return await res.json(); } catch { return null; }
+}
+
+/** `Retry-After` as delta-seconds only (what the Meowsenger worker emits); an HTTP-date is ignored. */
+function retryAfter(res: Response): { retryAfterMs?: number } {
+  const v = res.headers?.get("Retry-After");
+  return v && /^\d+$/.test(v.trim()) ? { retryAfterMs: Number(v) * 1000 } : {};
 }
 
 /** fetch with a timeout, credentials, `res.ok` checks and a typed result — never throws. */
@@ -24,7 +30,7 @@ export async function request<T>(url: string, init: RequestInit & { timeoutMs?: 
   try {
     const res = await fetch(url, { ...rest, credentials: "include", signal: ac.signal });
     if (res.status === 401) return { ok: false, error: { kind: "unauthorized", status: 401 } };
-    if (!res.ok) return { ok: false, error: { kind: "http", status: res.status, body: await body(res) } };
+    if (!res.ok) return { ok: false, error: { kind: "http", status: res.status, body: await body(res), ...retryAfter(res) } };
     if (res.status === 204) return { ok: true, status: 204, data: null as T };
     try {
       return { ok: true, status: res.status, data: (await res.json()) as T };

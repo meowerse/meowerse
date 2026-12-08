@@ -3,7 +3,7 @@ import { loadHistory, loadHistoryAround, loadHistoryAfter, wsUrl, applyReaction,
 import type { SessionUser } from "../lib/meowsengerApi";
 import type { Bubble } from "../components/MessageItem";
 import { pushConfirmedFor } from "../lib/pushLazy";
-import { retryDelay } from "../lib/backoff";
+import { retryDelay, retryAfterOf } from "../lib/backoff";
 import { PROBE_AFTER_FAILED_OPENS, probeSession, startHeartbeat } from "../lib/socketHealth";
 import { hasSessionEnded, notifySessionEnded, subscribeSessionEnded } from "../lib/sessionEnded";
 // The ONLY store import allowed here: token-authorised, memory-only cache writes.
@@ -768,8 +768,10 @@ export function useConversation(input: UseConversationInput): UseConversation {
     // auto-ack — that would advance the peer's "seen" tick + wipe our unread for
     // messages no human saw. The visibility/focus catch-up re-acks once shown.
     if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
-    const newest = msgs[msgs.length - 1].createdAt;
-    if (newest <= sentReadUpToRef.current) return;
+    // Newest CONFIRMED row only: an unconfirmed bubble's createdAt is the device clock, never a valid cursor.
+    let newest = 0;
+    for (let i = msgs.length - 1; i >= 0; i--) if (!isUnconfirmed(msgs[i])) { newest = msgs[i].createdAt; break; }
+    if (newest <= 0 || newest <= sentReadUpToRef.current) return;
     sentReadUpToRef.current = newest;
     ws.send(JSON.stringify({ type: "read", upTo: newest }));
     const chatId = activeRef.current;
@@ -992,8 +994,11 @@ export function useConversation(input: UseConversationInput): UseConversation {
       return;
     }
     if (frame.type === "error") {
-      if (frame.tempId) unackedRef.current.get(chatId)?.delete(frame.tempId); // a refused send: stop resending it
+      // A refused send stops being resent -- but only once the user can SEE the refusal. For a chat
+      // that is no longer on screen the entry is kept: re-entering the chat resends it (same tempId)
+      // and a repeated refusal then lands on screen as "not sent -- retry". Never a silent loss.
       if (!isActive) return;
+      if (frame.tempId) unackedRef.current.get(chatId)?.delete(frame.tempId);
       onToastRef.current(ERROR_COPY[frame.code] ?? "something went wrong");
       if (frame.tempId) {
         // ...and turn its bubble into "not sent -- retry / edit".
@@ -1228,9 +1233,9 @@ export function useConversation(input: UseConversationInput): UseConversation {
       if (st.signal.aborted) ac.abort();
       revalStatus = "running";
       const alive = () => activeRef.current === chatId && revalGenRef.current === gen && valid(ftok);
-      const fail = () => {
+      const fail = (retryAfterMs?: number) => {
         revalStatus = "failed";
-        if (retry < CATCHUP_MAX_RETRIES) revalTimer = window.setTimeout(() => { revalTimer = null; if (alive()) void revalidate(retry + 1); }, retryDelay(retry));
+        if (retry < CATCHUP_MAX_RETRIES) revalTimer = window.setTimeout(() => { revalTimer = null; if (alive()) void revalidate(retry + 1); }, retryDelay(retry, Math.random, retryAfterMs));
       };
       const live = liveSince(liveSeqRef.current);
       try {
@@ -1239,7 +1244,7 @@ export function useConversation(input: UseConversationInput): UseConversation {
         if (!p0.ok) {
           if (isForbidden(p0)) { onRevokedRef.current(chatId); return; }
           if (isUnauthorized(p0)) return; // the session ended: nothing to retry
-          fail();
+          fail(retryAfterOf(p0));
           return;
         }
         if (hasNewerRef.current) { revalStatus = "idle"; return; } // jumped away: never replace that window
@@ -1349,10 +1354,10 @@ export function useConversation(input: UseConversationInput): UseConversation {
       const startSeq = liveSeqRef.current; // live frames stamped after this beat any fetched row
       const live = liveSince(startSeq);
       const alive = () => !cancelled && activeRef.current === chatId && catchGen === gen;
-      const again = () => {
+      const again = (retryAfterMs?: number) => {
         if (retry >= CATCHUP_MAX_RETRIES || !alive()) return;
         if (catchTimer != null) clearTimeout(catchTimer);
-        catchTimer = window.setTimeout(() => { catchTimer = null; void catchUp(retry + 1); }, retryDelay(retry));
+        catchTimer = window.setTimeout(() => { catchTimer = null; void catchUp(retry + 1); }, retryDelay(retry, Math.random, retryAfterMs));
       };
       // A detached (jumped) window has no live tail to extend; the user pages forward instead.
       if (hasNewerRef.current) return;
@@ -1363,7 +1368,7 @@ export function useConversation(input: UseConversationInput): UseConversation {
       for (let page = 0; anchor != null && page < CATCHUP_MAX_PAGES; page++) {
         const res = await loadHistoryAfter(base, chatId, anchor);
         if (!alive()) return;
-        if (!res.ok) { if (isForbidden(res)) onRevokedRef.current(chatId); else again(); return; }
+        if (!res.ok) { if (isForbidden(res)) onRevokedRef.current(chatId); else again(retryAfterOf(res)); return; }
         if (res.unknown) { replaceWithNewest = true; break; } // our anchor is gone: reconcile on the newest page
         rows = rows.concat(res.data);
         if (res.data.length < HISTORY_PAGE) break;
@@ -1374,7 +1379,7 @@ export function useConversation(input: UseConversationInput): UseConversation {
       if (replaceWithNewest || overflow) {
         const res = await loadHistory(base, chatId);
         if (!alive()) return;
-        if (!res.ok) { if (isForbidden(res)) onRevokedRef.current(chatId); else again(); return; }
+        if (!res.ok) { if (isForbidden(res)) onRevokedRef.current(chatId); else again(retryAfterOf(res)); return; }
         fetched = res.data;
         commitLog(chatId, (prev) => keepLocalOwn(fetched, prev, live), { src: "fetch", hasMore: fetched.length >= HISTORY_PAGE });
         if (overflow) onToastRef.current("lots of new messages while you were away — showing the latest");

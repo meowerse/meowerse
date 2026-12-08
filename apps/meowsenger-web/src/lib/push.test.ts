@@ -698,12 +698,23 @@ describe("opt-in id is written to IndexedDB directly (not only posted)", () => {
     const f = fakeIdb();
     vi.stubGlobal("indexedDB", f.idb);
     localStorage.setItem("mw_push_synced", "u1|https://push/e1");
+    localStorage.setItem("mw_push_reasserted", String(Date.now())); // asserted recently: no server call
     const fetchMock = okFetch();
     stubEnv({ permission: "granted", subscription: sub, fetch: fetchMock });
     expect(f.value()).toBeNull();
     expect(await syncPushSubscription(BASE, "u1")).toBe(false); // nothing to repair on the server
     expect(fetchMock).not.toHaveBeenCalled();
     expect(f.value()).toBe("u1");
+  });
+  it("a confirmed marker is re-asserted to the server when the last assertion is stale (heals a pruned row), then not again", async () => {
+    localStorage.setItem("mw_push_synced", "u1|https://push/e1");
+    const fetchMock = okFetch();
+    stubEnv({ permission: "granted", subscription: sub, fetch: fetchMock });
+    expect(await syncPushSubscription(BASE, "u1")).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(((fetchMock.mock.calls[0] as unknown[])[1] as { body: string }).body)).mode).toBe("enable");
+    expect(await syncPushSubscription(BASE, "u1")).toBe(false); // within REASSERT_MS
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
   it("repair success also writes it", async () => {
     const f = fakeIdb();
