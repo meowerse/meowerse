@@ -26,6 +26,8 @@ type Frame =
   // (membership revoked) → the client drops the chat and stops reconnecting.
   // `reason:"session"`: the LOGIN ended (not a chat removal) -> treat as a signed-out session.
   | { type: "revoked"; reason?: string }
+  // A purged account's messages were re-attributed server-side (WP3): reload the newest page.
+  | { type: "refetch" }
   // `tempId` correlates a refused send; `messageId` a refused edit/delete/react (older
   // servers send neither -> the client falls back to the oldest in-flight edit).
   | { type: "error"; code: string; tempId?: string; messageId?: string; op?: string };
@@ -637,6 +639,8 @@ export function useConversation(input: UseConversationInput): UseConversation {
   // Set when a `revoked` frame arrives → the onclose handler must NOT reconnect
   // (the /ws gate would reject the now-removed member anyway). Reset per chat switch.
   const revokedRef = useRef(false);
+  // `refetch` (a purged sender was re-attributed) reloads the newest page via attachLatest, defined further down.
+  const attachLatestRef = useRef<((silent: boolean) => Promise<boolean>) | null>(null);
 
   // Mirror the current user id + all view callbacks into refs so the stable
   // sendRead/applyFrame read the CURRENT values without depending on them (keeping
@@ -982,6 +986,10 @@ export function useConversation(input: UseConversationInput): UseConversation {
         // clearAll, after the snapshot). No "removed from chat" purge/toast.
         notifySessionEnded();
       } else onRevokedRef.current(chatId);
+      return;
+    }
+    if (frame.type === "refetch") {
+      if (isActive) void attachLatestRef.current?.(true);
       return;
     }
     if (frame.type === "sent") {
@@ -1728,6 +1736,7 @@ export function useConversation(input: UseConversationInput): UseConversation {
     if (el) el.scrollTop = el.scrollHeight;
     return true;
   }, [base, sendRead, markAttached, liveSince, commitLog]);
+  attachLatestRef.current = attachLatest;
   const jumpToLatest = useCallback(async () => { await attachLatest(false); }, [attachLatest]);
 
   // After a send from a detached window: attach the live tail. If that fails the message

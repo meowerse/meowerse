@@ -59,3 +59,57 @@ recipient. Delivered rows are removed by housekeeping after 30 days; dead rows a
 
 `OPS_ALERT_CHAT_ID` (Telegram) receives: undelivered > 24 h (once), dead (escalation repeats daily), receiver health
 reports. Without it alerts are log lines (`lifecycle_alert ...`). No subject ids appear in alert text.
+
+# Meowsenger receiver (consumer) — operator runbook
+
+Code: `workers/meowsenger/src/lifecycle.ts`. Everything is OFF by default; none of it touches the lifecycle tables while
+`LIFECYCLE_RECEIVER` is `"0"`.
+
+| Flag (`workers/meowsenger/wrangler.jsonc`) | Values | Effect |
+|---|---|---|
+| `LIFECYCLE_RECEIVER` | `"0"` (default) / `"1"` | `"1"`: serve `/oidc/backchannel-logout` + `/oidc/security-events` (else 404), refuse login for erased subs, run the 5-minute job cron |
+| `LIFECYCLE_RECONCILE` | `"0"` / `"dry"` / `"1"` | hourly check of 100 users against Auth `/lifecycle/subject-status`. `dry` logs counts only. `"1"` purges accounts Auth reports gone (**including every account deleted before this feature: a one-time, irreversible mass purge; review the `dry` counts first**) |
+| `LIFECYCLE_ORPHAN_CLEANUP` | `"0"` / `"dry"` / `"1"` | DESTRUCTIVE, separate slice: after a purge finishes, visit every room and tombstone the sub's messages in rooms it left earlier. `dry` counts rows only |
+
+## Deploy order (never deploy code ahead of the DDL)
+
+1. `wrangler d1 execute meowsenger --remote --file schema-lifecycle.sql` (additive, idempotent; mirrored in `schema.sql`).
+2. Deploy with all flags `"0"`: no behaviour change (the cron is a no-op).
+3. Owner turns `LIFECYCLE_RECEIVER` to `"1"`, registers the recipient in Auth (section above), then `LIFECYCLE_RECONCILE="dry"`.
+4. Owner flips `LIFECYCLE_RECONCILE="1"` after reading the `reconcile_dry checked=<n> gone=<m>` counts, and
+   `LIFECYCLE_ORPHAN_CLEANUP` last (`dry` first).
+
+**Rollback trap:** `LIFECYCLE_RECEIVER` also gates the erased-subject login refusal and the job cron. Setting it back to `"0"`
+stops the receivers (they answer 404), pauses open jobs (they resume when it is turned on again; every step is idempotent) and
+lifts the refusal for deleted accounts. To stop events, roll back by disabling the recipient in Auth
+(`UPDATE lifecycle_recipients SET status='disabled' ...`, section above) and leave this flag on.
+
+## Inspect (no subjects in logs; use SQL)
+
+```sql
+SELECT kind, phase, COUNT(*), MIN(created_at) FROM lifecycle_jobs WHERE done_at IS NULL GROUP BY 1,2;
+SELECT COUNT(*) FROM erased_subjects;
+```
+Log lines: `bcl_reject <code>`, `set_reject <code>`, `lifecycle_logout sessions=<n> push=<n>`, `lifecycle_purge_done ms=<t>`,
+`lifecycle_job_stuck kind phase age_h`, `reconcile[_dry] checked= gone= resurrected=`, `reconcile_failed <status>`, `orphan_dry|orphan_run chats= rows=`.
+
+## Restore repair (non-destructive SQL)
+
+* Meowsenger D1 restored (**OPEN: owner decision required before activation**; needs a producer-side per-account "sessions revoked at" answer, or an explicit owner waiver): nothing replays logouts that were already delivered, so a restored `sessions` row is valid again until it expires (7 days). Deleted accounts are repaired: hourly reconcile re-purges resurrected rows and rebuilds `erased_subjects` from Auth (needs `LIFECYCLE_RECONCILE="1"`). A logout (not purge) that was delivered before the restore is NOT replayed; sessions come back until they expire (7 days).
+* A Conversation DO restored from PITR: re-apply every erasure to that chat:
+  ```sql
+  INSERT INTO lifecycle_jobs (id, kind, chat_id, phase, created_at, updated_at)
+  VALUES ('job_'||lower(hex(randomblob(16))), 'reapply', '<chat id>', 'A', unixepoch()*1000, unixepoch()*1000);
+  ```
+* Enqueue the orphan sweep for already-erased subs once `LIFECYCLE_ORPHAN_CLEANUP` is `dry`/`"1"`: If you flip `dry` to `1` while an orphan job is open, rooms already visited stay only counted: re-run this enqueue after the open job closes (the open-orphan unique index blocks it until then).
+  ```sql
+  INSERT OR IGNORE INTO lifecycle_jobs (id, kind, sub, phase, cursor, created_at, updated_at)
+  SELECT 'job_'||lower(hex(randomblob(16))), 'orphan', sub, 'C', '', unixepoch()*1000, unixepoch()*1000 FROM erased_subjects;
+  ```
+
+## Behaviour to know
+
+* A job that fails on one room retries from that room every 5 minutes and holds back the rooms after it (cursor order); `lifecycle_job_stuck` is logged after 20 attempts. It is never abandoned.
+* After a purge, messages in surviving rooms keep their bodies; the sender becomes `del_<12 chars>`, a different id per room, shown as "Deleted account". Reactions and send-dedupe rows are deleted. A room nobody remains in is deleted with its message log (direct chats too).
+* Future attachment features must delete a purged sender's objects in surviving rooms (spec 8.3).
+* Plain "log out" at Auth does not propagate (no `sid` binding); only account-wide revocations (password change, sign out everywhere, "not me", deletion) do.

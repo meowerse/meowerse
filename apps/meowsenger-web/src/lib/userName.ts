@@ -14,3 +14,7 @@ export function shownUsername(username: string | null | undefined): string | nul
 export function shownName(displayName: string | null | undefined, username: string | null | undefined): string {
   return displayName || shownUsername(username) || "former user";
 }
+
+/** A purged account's messages carry a per-chat `del_…` sender id (workers/meowsenger/src/lifecycle.ts): no profile, no avatar. */
+export const DELETED_ACCOUNT = "Deleted account";
+export const isDeletedSender = (senderId: string | null | undefined): boolean => !!senderId && senderId.startsWith("del_");

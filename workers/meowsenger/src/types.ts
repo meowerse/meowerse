@@ -18,6 +18,10 @@ export interface Env {
   // Cloudflare Workers Rate Limiting binding (wrangler.jsonc `ratelimits`). Edge-
   // local + free — used to throttle the expensive D1-write POSTs per IP. Optional
   // so tests (and any env without the binding) typecheck and no-op the throttle.
+  // Account lifecycle consumer (WP3). All default OFF; see docs/runbooks/lifecycle-events.md.
+  LIFECYCLE_RECEIVER?: string;        // "1" = serve the back-channel logout + security-event endpoints, guard login, run the job cron
+  LIFECYCLE_RECONCILE?: string;       // "0" (default) | "dry" (count only) | "1" (purge accounts Auth reports gone)
+  LIFECYCLE_ORPHAN_CLEANUP?: string;  // "0" (default) | "dry" | "1": DESTRUCTIVE tombstoning in rooms a purged account left earlier
   WRITE_LIMIT?: { limit(opts: { key: string }): Promise<{ success: boolean }> };
 }
 

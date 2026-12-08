@@ -3,7 +3,7 @@ import type { LinkState } from "./useConnectionIndicator";
 import { inboxWsUrl, type InboxDelta } from "../lib/chat";
 import { retryDelay } from "../lib/backoff";
 import { PROBE_AFTER_FAILED_OPENS, probeSession, startHeartbeat } from "../lib/socketHealth";
-import { hasSessionEnded, subscribeSessionEnded } from "../lib/sessionEnded";
+import { hasSessionEnded, notifySessionEnded, subscribeSessionEnded } from "../lib/sessionEnded";
 
 /**
  * Opens the user's single persistent "inbox" WebSocket and invokes `onDelta` for
@@ -91,7 +91,9 @@ export function useInbox(base: string, enabled: boolean, onDelta: (d: InboxDelta
         if (cancelled) return;
         if (hb?.onFrame(ev.data)) return;
         try {
-          const frame = JSON.parse(ev.data as string) as { type?: string } & Partial<InboxDelta>;
+          const frame = JSON.parse(ev.data as string) as { type?: string; reason?: string } & Partial<InboxDelta>;
+          // The LOGIN ended (logout / sign out everywhere / account deleted): drop the cached previews now, not on the next 401.
+          if (frame.type === "revoked" && frame.reason === "session") { notifySessionEnded(); return; }
           if (frame.type === "chat_update" && frame.chatId) {
             onDeltaRef.current({
               chatId: frame.chatId,

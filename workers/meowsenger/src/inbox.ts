@@ -168,6 +168,41 @@ export class UserInbox extends DurableObject<Env> {
     return new Response(null, { status: 101, webSocket: pair[0] });
   }
 
+  /** Close this user's inbox sockets (WP3 8.4). `onlyDeadSessions`: keep sockets whose session still exists
+   *  (logout); otherwise close all (purge). A D1 failure throws so the job retries. */
+  private async revoke(userId: string, onlyDeadSessions: boolean): Promise<number> {
+    const alive = new Map<string, boolean>();
+    let closed = 0;
+    for (const ws of this.ctx.getWebSockets()) {
+      const a = ws.deserializeAttachment() as Attach | null;
+      if (a?.userId !== userId) continue;
+      let ok = false;
+      if (onlyDeadSessions && a.sid) {
+        let v = alive.get(a.sid);
+        if (v === undefined) {
+          v = (await d1Client(this.env.DB).first("SELECT 1 AS ok FROM sessions WHERE id = ? AND user_id = ? AND expires_at >= ?", [a.sid, userId, Date.now()])) !== undefined;
+          alive.set(a.sid, v);
+        }
+        ok = v;
+      }
+      if (ok) continue;
+      try { ws.send(JSON.stringify({ type: "revoked", reason: "session" })); } catch { /* closed underneath us */ }
+      try { ws.close(4001, "revoked"); } catch { /* already closing */ }
+      closed++;
+    }
+    return closed;
+  }
+
+  /** Lifecycle RPC: logout / revoke-all — close the sockets whose session is gone. */
+  closeSessions(userId: string): Promise<number> { return this.revoke(userId, true); }
+
+  /** Lifecycle RPC: account purge — close every socket and wipe storage. */
+  async purgeUser(userId: string): Promise<number> {
+    const n = await this.revoke(userId, false);
+    await this.ctx.storage.deleteAll();
+    return n;
+  }
+
   // The client only RECEIVES deltas (its keepalive ping is auto-answered by the
   // runtime), so there is no webSocketMessage handler and nothing to clean up on
   // close — the runtime drops the evicted socket; the next getWebSockets() omits it.
