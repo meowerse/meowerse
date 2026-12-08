@@ -1,18 +1,25 @@
 import { expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { attemptNo, findGreen, parseLedger, settle, STAGES, type Entry } from "./gate-lib";
+import { attemptNo, EXIT, findGreen, GATE_VERSION, parseLedger, settle, STAGES, verdictOf, type Entry } from "./gate-lib";
 
-const e = (o: Partial<Entry>): Entry => ({ tree: "T", bun: "1", dirty: false, full: true, result: "pass", ...o });
+const e = (o: Partial<Entry>): Entry => ({ tree: "T", bun: "1", node: "20", gate: GATE_VERSION, dirty: false, full: true, result: "pass", ...o });
+const tc = { gate: GATE_VERSION, bun: "1", node: "20" };
 
 test("dedupe only on a clean, full, green entry with the same tree and bun", () => {
-  expect(findGreen([e({})], "T", "1", false)).toBeDefined();
-  expect(findGreen([e({})], "T", "1", true)).toBeUndefined(); // dirty now
-  expect(findGreen([e({ dirty: true })], "T", "1", false)).toBeUndefined();
-  expect(findGreen([e({ full: false })], "T", "1", false)).toBeUndefined(); // --only run
-  expect(findGreen([e({ result: "fail" })], "T", "1", false)).toBeUndefined();
-  expect(findGreen([e({ bun: "2" })], "T", "1", false)).toBeUndefined();
-  expect(findGreen([e({ tree: "U" })], "T", "1", false)).toBeUndefined();
+  expect(findGreen([e({})], "T", tc, false)).toBeDefined();
+  expect(findGreen([e({})], "T", tc, true)).toBeUndefined(); // dirty now
+  expect(findGreen([e({ dirty: true })], "T", tc, false)).toBeUndefined();
+  expect(findGreen([e({ full: false })], "T", tc, false)).toBeUndefined(); // --only run
+  expect(findGreen([e({ result: "fail" })], "T", tc, false)).toBeUndefined();
+  expect(findGreen([e({ bun: "2" })], "T", tc, false)).toBeUndefined();
+  expect(findGreen([e({ node: "22" })], "T", tc, false)).toBeUndefined(); // toolchain change
+  expect(findGreen([e({ gate: GATE_VERSION - 1 })], "T", tc, false)).toBeUndefined(); // gate semantics change
+  expect(findGreen([e({ gate: undefined })], "T", tc, false)).toBeUndefined(); // pre-v2 ledger entry
+  expect(findGreen([e({ result: "invalid" })], "T", tc, false)).toBeUndefined(); // invalid is never reusable
+  expect(findGreen([e({ tree: "U" })], "T", tc, false)).toBeUndefined();
 });
 
 test("attempt counts earlier clean runs of the same tree", () => {
@@ -38,14 +45,47 @@ test("gate stages cover every ci.yml command", () => {
 });
 
 test("a tree that changes during the run is recorded dirty", () => {
-  const a = { sha: "s", tree: "T", dirty: false };
+  const a = { sha: "s", tree: "T", dirty: false, files: "h" };
   expect(settle(a, a)).toEqual({ dirty: false, changed: false });
   expect(settle(a, { ...a, dirty: true })).toEqual({ dirty: true, changed: true });
   expect(settle(a, { ...a, tree: "U" }).dirty).toBe(true);
   expect(settle(a, { ...a, sha: "t" }).changed).toBe(true);
+  expect(settle(a, { ...a, files: "h2" })).toEqual({ dirty: true, changed: true }); // content edit, same HEAD and status
   expect(settle({ ...a, dirty: true }, { ...a, dirty: true })).toEqual({ dirty: true, changed: false });
 });
 
 test("parseLedger skips torn and blank lines", () => {
   expect(parseLedger('{"tree":"T"}\n\n{"tree":\n{"tree":"U"}\n').map((x) => x.tree)).toEqual(["T", "U"]);
+});
+
+test("a green run on a dirty or changed tree is invalid, a failure stays a failure", () => {
+  expect(verdictOf("pass", false)).toBe("pass");
+  expect(verdictOf("pass", true)).toBe("invalid");
+  expect(verdictOf("fail", true)).toBe("fail");
+  expect(verdictOf("fail", false)).toBe("fail");
+  expect(EXIT).toEqual({ pass: 0, fail: 1, usage: 2, invalid: 3 });
+});
+
+// End to end in a throwaway repo: dirty start => exit 3 + ledger "invalid"; clean => 0.
+test("gate.ts exits 3 and records invalid for a dirty tree", () => {
+  const dir = mkdtempSync(join(tmpdir(), "gate-"));
+  try {
+    const sh = (...c: string[]) => spawnSync(c[0], c.slice(1), { cwd: dir, encoding: "utf8" });
+    sh("git", "init", "-q"); sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "i");
+    // a dependency-free package so the real `install` stage passes and the preflight's ci-lint is a no-op
+    mkdirSync(join(dir, "scripts"));
+    writeFileSync(join(dir, "scripts/ci-lint.ts"), "");
+    writeFileSync(join(dir, "package.json"), "{}");
+    sh("bun", "install");
+    writeFileSync(join(dir, "x"), "dirty"); // untracked, so the tree is dirty at start
+    expect(sh("bun", join(import.meta.dir, "gate.ts"), "--only", "nope").status).toBe(EXIT.usage);
+    const r = sh("bun", join(import.meta.dir, "gate.ts"), "--only", "install");
+    expect(r.status).toBe(EXIT.invalid);
+    expect(r.stderr).toContain("INVALID");
+    const l = parseLedger(readFileSync(join(dir, ".git", "meowerse-gate-ledger.jsonl"), "utf8"));
+    expect(l.at(-1)?.result).toBe("invalid");
+    // committed (clean): the same stage is green and exits 0
+    sh("git", "add", "-A"); sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "c");
+    expect(sh("bun", join(import.meta.dir, "gate.ts"), "--only", "install").status).toBe(EXIT.pass);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
