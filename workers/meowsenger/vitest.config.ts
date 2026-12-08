@@ -18,6 +18,8 @@ export default defineConfig({
     },
   },
   test: {
+    pool: "threads",
+    ...(process.env.VITEST_MAX_WORKERS ? { maxWorkers: Number(process.env.VITEST_MAX_WORKERS) } : {}),
     exclude: [...configDefaults.exclude, "src/**/*.workers.test.ts"],
     coverage: {
       provider: "v8",

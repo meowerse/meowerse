@@ -28,6 +28,19 @@ function resolve(pathname: string): Hit {
   return { file: join(dist, "404.html"), status: 404 };
 }
 
+const rawCache = new Map<string, Buffer>();
+const gzCache = new Map<string, Buffer>();
+const readCached = (file: string) => {
+  let b = rawCache.get(file);
+  if (!b) rawCache.set(file, (b = readFileSync(file)));
+  return b;
+};
+const gzCached = (file: string) => {
+  let b = gzCache.get(file);
+  if (!b) gzCache.set(file, (b = gzipSync(readCached(file))));
+  return b;
+};
+
 createServer((req, res) => {
   const url = new URL(req.url ?? "/", "http://localhost");
   const hit = resolve(url.pathname);
@@ -35,11 +48,13 @@ createServer((req, res) => {
   const headers: Record<string, string> = Object.fromEntries(headersFor(rules, url.pathname));
   const ext = extname(hit.file);
   headers["content-type"] ??= TYPES[ext] ?? "application/octet-stream"; // a _headers Content-Type wins, as on Pages
-  let body: Buffer = readFileSync(hit.file);
+  let body: Buffer;
   if (COMPRESS.has(ext) && /\bgzip\b/.test(String(req.headers["accept-encoding"] ?? ""))) {
-    body = gzipSync(body);
+    body = gzCached(hit.file);
     headers["content-encoding"] = "gzip";
     headers["vary"] = "Accept-Encoding";
+  } else {
+    body = readCached(hit.file);
   }
   res.writeHead(hit.status, headers);
   res.end(req.method === "HEAD" ? undefined : body);

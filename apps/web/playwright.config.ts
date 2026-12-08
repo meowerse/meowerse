@@ -7,6 +7,8 @@ const PORT = process.env.E2E_PORT ?? "4371";
 
 export default defineConfig({
   testDir: "tests/e2e",
+  fullyParallel: true,
+  ...(process.env.E2E_WORKERS ? { workers: Number(process.env.E2E_WORKERS) } : {}),
   // Screenshot baselines are local-only (runner fonts differ in CI, like tokens:drift, B28):
   // `bun run e2e` never picks them up. `bun run shots` (playwright.screenshots.config.ts) does.
   testIgnore: "**/screenshots.spec.ts",
