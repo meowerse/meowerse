@@ -1,10 +1,16 @@
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  acquireLock,
+  appendLedger,
   affectedPackages,
+  KEYED_ENV,
+  pickReuseSample,
+  reuseSound,
   attemptNo,
   cleanStageDirs,
   computeStageHash,
@@ -356,8 +362,8 @@ test("gate.ts exits 3 for dirty tree, 0 for clean, and 1 when a defect is plante
   }
 });
 
-test("gate version is 4 and build stages clean their dist before turbo restores cached outputs", () => {
-  expect(GATE_VERSION).toBe(4);
+test("gate version is 5 and build stages clean their dist before turbo restores cached outputs", () => {
+  expect(GATE_VERSION).toBe(5);
   expect(STAGES.find((s) => s.name === "build-web")?.cleanDirs).toEqual(["apps/web/dist"]);
   expect(STAGES.find((s) => s.name === "build-meowsenger-web")?.cleanDirs).toEqual(["apps/meowsenger-web/dist"]);
   const dir = mkdtempSync(join(tmpdir(), "gate-clean-"));
@@ -461,3 +467,370 @@ test("gate registers a pidfile while a stage runs and removes it afterwards", as
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// ---------------------------------------------------------------------------------------------------------------
+// Hardening: real-process tests (SIGKILL recovery, pid reuse, concurrency, cache-key completeness, reuse soundness)
+// ---------------------------------------------------------------------------------------------------------------
+const GATE = join(import.meta.dir, "gate.ts");
+const sleepMs = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+const pidAlive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const until = async (cond: () => boolean, ms = 20_000) => {
+  const end = Date.now() + ms;
+  while (!cond()) {
+    if (Date.now() > end) throw new Error("timed out waiting for condition");
+    await sleepMs(25);
+  }
+};
+const GIT_ID = ["-c", "user.name=t", "-c", "user.email=t@t"];
+const git = (cwd: string, ...a: string[]) => spawnSync("git", [...GIT_ID, ...a], { cwd, encoding: "utf8" });
+
+/** Tiny repo whose every gate stage is `sh scripts/run-stage.sh <name>`; behaviour is steered by files/env OUTSIDE the repo (so the tree stays clean and the inputs are invisible to the reuse key). */
+function mkFixture(): { dir: string; fx: string; log: string; env: Record<string, string | undefined>; run: (args: string[], extraEnv?: Record<string, string>) => ReturnType<typeof spawnSync>; ledger: () => Entry[] } {
+  const dir = mkdtempSync(join(tmpdir(), "gate-fx-"));
+  const fx = mkdtempSync(join(tmpdir(), "gate-fxctl-"));
+  const log = join(fx, "log");
+  const w = (rel: string, body: string) => { mkdirSync(dirname(join(dir, rel)), { recursive: true }); writeFileSync(join(dir, rel), body); };
+  const st = (n: string) => `sh scripts/run-stage.sh ${n}`;
+  w("package.json", JSON.stringify({ name: "fx", private: true, workspaces: ["apps/*"], scripts: { lint: st("lint"), typecheck: st("typecheck"), "typecheck:selftest": st("typecheck-selftest"), test: st("test") } }));
+  w("apps/web/package.json", JSON.stringify({ name: "@meowerse/web", version: "0.0.0", scripts: { build: st("build-web").replace("scripts", "../../scripts"), budget: st("budget").replace("scripts", "../../scripts"), e2e: st("e2e-web").replace("scripts", "../../scripts") } }));
+  w("apps/auth-web/package.json", JSON.stringify({ name: "@meowerse/auth-web", version: "0.0.0", scripts: { e2e: st("e2e-auth-web").replace("scripts", "../../scripts") } }));
+  w("apps/meowsenger-web/package.json", JSON.stringify({ name: "@meowerse/meowsenger-web", version: "0.0.0", scripts: { build: st("build-meowsenger-web").replace("scripts", "../../scripts") } }));
+  w("scripts/ci-lint.ts", "");
+  w(".gitignore", "node_modules\n");
+  w("README.md", "v1\n");
+  w(
+    "scripts/run-stage.sh",
+    [
+      "#!/bin/sh",
+      'n=$1',
+      'echo "start $n" >> "$GATE_FX_LOG"',
+      'if [ -n "$GATE_FX_SLEEP" ] && [ "$n" = lint ]; then sleep "$GATE_FX_SLEEP"; fi',
+      // a hung stage with a grandchild; the grandchild pid is published so the test can prove it is reaped
+      'if [ -e "$GATE_FX_DIR/hang-$n" ]; then sleep 600 & echo $! > "$GATE_FX_DIR/orphan-$n.pid"; wait; fi',
+      'if [ -e "$GATE_FX_DIR/fail-$n" ]; then exit 1; fi',
+      'echo "end $n" >> "$GATE_FX_LOG"',
+      "",
+    ].join("\n"),
+  );
+  git(dir, "init", "-q");
+  spawnSync("bun", ["install"], { cwd: dir });
+  git(dir, "add", ".gitignore", "package.json", "bun.lock", "apps", "scripts", "README.md");
+  git(dir, "commit", "-q", "-m", "init");
+  const env = { ...process.env, GATE_FX_DIR: fx, GATE_FX_LOG: log };
+  const ledgerFile = join(dir, ".git", "meowerse-gate-ledger.jsonl");
+  return {
+    dir, fx, log, env,
+    run: (args, extraEnv = {}) => spawnSync("bun", [GATE, ...args], { cwd: dir, encoding: "utf8", env: { ...env, ...extraEnv }, timeout: 120_000 }),
+    ledger: () => (existsSync(ledgerFile) ? parseLedger(readFileSync(ledgerFile, "utf8")) : []),
+  };
+}
+const rmFixture = (f: { dir: string; fx: string }) => { rmSync(f.dir, { recursive: true, force: true }); rmSync(f.fx, { recursive: true, force: true }); };
+const logLines = (f: { log: string }) => (existsSync(f.log) ? readFileSync(f.log, "utf8").split("\n").filter(Boolean) : []);
+
+test("SIGKILL mid-stage: next gate reaps the orphaned stage group, clears the stale pidfile and lock, and nothing false-green is recorded", async () => {
+  const f = mkFixture();
+  let orphan = 0;
+  try {
+    writeFileSync(join(f.fx, "hang-lint"), "");
+    const gate = Bun.spawn(["bun", GATE, "--only", "lint"], { cwd: f.dir, env: f.env, stdio: ["ignore", "ignore", "ignore"] });
+    const orphanFile = join(f.fx, "orphan-lint.pid");
+    const gitDir = join(f.dir, ".git");
+    await until(() => existsSync(orphanFile) && readdirSync(gitDir).some((n) => n === `meowerse-gate-${gate.pid}.pids`));
+    orphan = Number(readFileSync(orphanFile, "utf8"));
+    gate.kill("SIGKILL"); // exact pid of the gate we spawned
+    await gate.exited;
+    // the crash left everything behind: orphan stage process, pidfile, lock, and (correctly) no ledger line
+    expect(pidAlive(orphan)).toBe(true);
+    expect(readdirSync(gitDir).filter((n) => n.endsWith(".pids")).length).toBe(1);
+    expect(readdirSync(gitDir).filter((n) => n.endsWith(".lock")).length).toBe(1);
+    expect(f.ledger()).toEqual([]);
+
+    rmSync(join(f.fx, "hang-lint"));
+    const r = f.run(["--only", "lint"]);
+    expect(r.status).toBe(EXIT.pass);
+    expect(r.stderr).toContain("reaped stale stage process group");
+    await until(() => !pidAlive(orphan), 5000);
+    expect(readdirSync(gitDir).filter((n) => n.endsWith(".pids") || n.endsWith(".lock") || n.endsWith(".tmp"))).toEqual([]);
+    const l = f.ledger();
+    expect(l.length).toBe(1); // only the recovery run; the killed run recorded nothing
+    expect(l[0]!.result).toBe("pass");
+    expect(l[0]!.full).toBe(false); // --only is never a full-run verdict
+  } finally {
+    if (orphan && pidAlive(orphan)) process.kill(orphan, "SIGKILL");
+    rmFixture(f);
+  }
+}, 60_000);
+
+test("pid reuse: reapStale never signals a live unrelated process that holds a recorded pid, and never unregisters a live gate", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gate-reuse-"));
+  const bystander = Bun.spawn(["setsid", "sleep", "300"], { stdio: ["ignore", "ignore", "ignore"] }); // own group leader, i.e. a recycled pgid look-alike
+  const orphan = Bun.spawn(["setsid", "sh", "-c", "sleep 300 & wait"], { stdio: ["ignore", "ignore", "ignore"] });
+  const dead = spawnSync("true").pid!; // an exited pid
+  const start = (pid: number) => readFileSync(`/proc/${pid}/stat`, "utf8").split(")").pop()!.trim().split(" ")[19];
+  const pf = (gate: number, gateStart: string | undefined, pgid: number, st: string | undefined) =>
+    writeFileSync(join(dir, `meowerse-gate-${gate}.pids`), JSON.stringify({ gate, gateStart, groups: [{ pgid, start: st }] }));
+  try {
+    await sleepMs(200);
+    // 1. dead gate; the recorded pgid is now a different process (start time differs): must NOT be signalled
+    pf(dead, "1", bystander.pid, "999999999");
+    // 2. dead gate whose recorded start time is unknown but the pid is a live leader: cannot prove identity, must NOT be signalled
+    pf(dead + 1, "1", bystander.pid, undefined);
+    expect(await reapStale(dir, 200)).toEqual([]);
+    expect(pidAlive(bystander.pid)).toBe(true);
+    expect(readdirSync(dir)).toEqual([]); // stale files removed either way
+    // 3. a LIVE gate with unknown recorded start time must not have its groups reaped (identity unverifiable => assume alive)
+    pf(bystander.pid, undefined, orphan.pid, start(orphan.pid));
+    expect(await reapStale(dir, 200)).toEqual([]);
+    expect(pidAlive(orphan.pid)).toBe(true);
+    expect(readdirSync(dir)).toEqual([`meowerse-gate-${bystander.pid}.pids`]);
+    // 4. a torn (unparsable) pidfile of a live gate is kept; one of a dead gate is removed
+    writeFileSync(join(dir, `meowerse-gate-${bystander.pid}.pids`), '{"gate":');
+    writeFileSync(join(dir, `meowerse-gate-${dead}.pids`), '{"gate":');
+    await reapStale(dir, 200);
+    expect(readdirSync(dir)).toEqual([`meowerse-gate-${bystander.pid}.pids`]);
+    expect(pidAlive(bystander.pid)).toBe(true);
+    // 5. positive control: dead gate + matching start => the orphan IS reaped
+    pf(dead, "1", orphan.pid, start(orphan.pid));
+    expect(await reapStale(dir, 300)).toEqual([orphan.pid]);
+    await orphan.exited;
+  } finally {
+    bystander.kill("SIGKILL");
+    orphan.kill("SIGKILL");
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a reader never sees a torn pidfile while stages start and stop", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gate-atomic-"));
+  try {
+    const script = join(dir, "churn.ts");
+    writeFileSync(script, `import { execStage, setPidfileDir } from ${JSON.stringify(join(import.meta.dir, "gate-lib"))};
+setPidfileDir(${JSON.stringify(dir)});
+for (let i = 0; i < 300; i++) await execStage(["true"], process.env as any, new AbortController().signal, true);`);
+    const p = Bun.spawn(["bun", script], { stdio: ["ignore", "ignore", "ignore"] });
+    const file = join(dir, `meowerse-gate-${p.pid}.pids`);
+    let reads = 0;
+    let torn = 0;
+    let done = false;
+    void p.exited.then(() => (done = true));
+    while (!done) {
+      for (let k = 0; k < 500; k++) {
+        try { JSON.parse(readFileSync(file, "utf8")); reads++; } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") torn++; }
+      }
+      await sleepMs(0);
+    }
+    expect(torn).toBe(0);
+    expect(reads).toBeGreaterThan(0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 30_000);
+
+test("lock: stale holder is broken, live holder blocks until released or timeout, release is idempotent", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gate-lock-"));
+  const lock = join(dir, "l.lock");
+  const holder = Bun.spawn(["sleep", "300"], { stdio: ["ignore", "ignore", "ignore"] });
+  const deadPid = spawnSync("true").pid!;
+  try {
+    writeFileSync(lock, JSON.stringify({ pid: deadPid, start: "1" })); // crashed holder
+    const rel = await acquireLock(lock);
+    expect(JSON.parse(readFileSync(lock, "utf8")).pid).toBe(process.pid);
+    // our own live lock blocks a second acquirer (same pid + start): times out, and says who holds it
+    let waited = 0;
+    await expect(acquireLock(lock, { waitMs: 300, pollMs: 20, onWait: (p) => (waited = p) })).rejects.toThrow("timed out");
+    expect(waited).toBe(process.pid);
+    rel();
+    rel();
+    expect(existsSync(lock)).toBe(false);
+    // corrupt lock file counts as stale
+    writeFileSync(lock, "{");
+    (await acquireLock(lock))();
+    // a lock whose pid is alive but whose start time differs is a reused pid => stale
+    writeFileSync(lock, JSON.stringify({ pid: holder.pid, start: "0" }));
+    (await acquireLock(lock))();
+    // a live holder (matching start) blocks until it releases
+    const st = readFileSync(`/proc/${holder.pid}/stat`, "utf8").split(")").pop()!.trim().split(" ")[19];
+    writeFileSync(lock, JSON.stringify({ pid: holder.pid, start: st }));
+    setTimeout(() => holder.kill("SIGKILL"), 150);
+    const t0 = Date.now();
+    (await acquireLock(lock, { pollMs: 20 }))();
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(100);
+    expect(readdirSync(dir)).toEqual([]);
+  } finally {
+    holder.kill("SIGKILL");
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("ledger append: a torn last line never swallows the next entry; concurrent appenders never interleave", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gate-ledger-"));
+  const path = join(dir, "l.jsonl");
+  try {
+    writeFileSync(path, JSON.stringify({ ok: 1 }) + '\n{"torn":');
+    appendLedger(path, { ok: 2 });
+    expect(parseLedger(readFileSync(path, "utf8"))).toEqual([{ ok: 1 }, { ok: 2 }] as unknown as Entry[]);
+    rmSync(path);
+    const script = join(dir, "w.ts");
+    writeFileSync(script, `import { appendLedger } from ${JSON.stringify(join(import.meta.dir, "gate-lib"))};
+for (let i = 0; i < 60; i++) appendLedger(${JSON.stringify(path)}, { w: process.argv[2], i, pad: "x".repeat(20000) });`);
+    await Promise.all([0, 1, 2, 3, 4, 5].map((w) => Bun.spawn(["bun", script, String(w)], { stdio: ["ignore", "ignore", "ignore"] }).exited));
+    expect(parseLedger(readFileSync(path, "utf8")).length).toBe(360);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 60_000);
+
+test("concurrent gates: the same candidate is serialized (and waits), different candidates overlap, the shared ledger stays whole", async () => {
+  const f = mkFixture();
+  try {
+    const sp = (cwd: string) => Bun.spawn(["bun", GATE, "--only", "lint"], { cwd, env: { ...f.env, GATE_FX_SLEEP: "1.5" }, stdout: "pipe", stderr: "pipe" });
+    // same tree twice from the same worktree
+    const a = sp(f.dir);
+    await until(() => logLines(f).length >= 1);
+    const b = sp(f.dir);
+    expect([await a.exited, await b.exited]).toEqual([0, 0]);
+    expect(logLines(f)).toEqual(["start lint", "end lint", "start lint", "end lint"]); // never overlapped
+    expect(await new Response(b.stderr).text()).toContain("waiting for it");
+    expect(f.ledger().length).toBe(2);
+    // different candidates (second worktree, different tree) run at the same time and take different locks
+    rmSync(f.log);
+    writeFileSync(join(f.dir, "README.md"), "v2\n");
+    git(f.dir, "commit", "-q", "-am", "v2");
+    const wt = join(f.dir, "..", `${f.dir.split("/").pop()}-wt`);
+    git(f.dir, "worktree", "add", "-q", wt, "HEAD~1");
+    try {
+      const c = sp(f.dir);
+      const d = sp(wt);
+      expect([await c.exited, await d.exited]).toEqual([0, 0]);
+      expect(logLines(f).slice(0, 2)).toEqual(["start lint", "start lint"]); // overlapped
+      const l = f.ledger();
+      expect(l.length).toBe(4);
+      expect(new Set(l.map((e) => e.tree)).size).toBe(2);
+    } finally {
+      rmSync(wt, { recursive: true, force: true });
+    }
+    expect(readdirSync(join(f.dir, ".git")).filter((n) => n.endsWith(".lock") || n.endsWith(".pids"))).toEqual([]);
+  } finally {
+    rmFixture(f);
+  }
+}, 90_000);
+
+test("reuse key covers every verdict-relevant input: changing any one of them invalidates reuse", () => {
+  const graph = loadWorkspaceGraph(ROOT);
+  const base = [
+    "tsconfig.base.json", "bunfig.toml", "package.json", "bun.lock", "turbo.json", ".npmrc", ".nvmrc", ".node-version", ".bun-version", ".tool-versions", "mise.toml",
+    "apps/web/src/a.astro", "apps/web/.env.local", "packages/ui/src/u.ts", "infra/services.sh", "workers/meowsenger/src/oidc.ts", "apps/auth-web/x.ts",
+  ];
+  const stage = "e2e-web";
+  const h = (over: { files?: Record<string, string>; env?: Record<string, string>; t?: Partial<Toolchain>; cmd?: string[]; platform?: string; all?: string[] } = {}) => {
+    const all = over.all ?? base;
+    return computeStageHash(
+      stage,
+      stageInputFiles(stage, all, graph)!,
+      stageDotenvFiles(stage),
+      (p) => over.files?.[p] ?? `v1:${p}`,
+      { ...tc, ...over.t },
+      over.env ?? {},
+      true,
+      over.cmd ?? ["bun", "run", "e2e"],
+      over.platform ?? "linux-x64",
+    );
+  };
+  const ref = h();
+  expect(h()).toBe(ref);
+  const changes: Record<string, string> = {
+    "bun version": h({ t: { bun: "9" } }),
+    "node version": h({ t: { node: "99" } }),
+    "gate version": h({ t: { gate: 99 } }),
+    "playwright/chromium": h({ t: { playwright: "other" } }),
+    platform: h({ platform: "darwin-arm64" }),
+    "stage command": h({ cmd: ["bun", "run", "e2e", "--grep", "x"] }),
+    lockfile: h({ files: { "bun.lock": "v2" } }),
+    "turbo config": h({ files: { "turbo.json": "v2" } }),
+    bunfig: h({ files: { "bunfig.toml": "v2" } }),
+    "root package.json": h({ files: { "package.json": "v2" } }),
+    "node pin": h({ files: { ".nvmrc": "v2" } }),
+    "bun pin": h({ files: { ".bun-version": "v2" } }),
+    ".npmrc": h({ files: { ".npmrc": "v2" } }),
+    "app dotenv variant": h({ files: { "apps/web/.env.local": "v2" } }),
+    "transitive workspace dep": h({ files: { "packages/ui/src/u.ts": "v2" } }),
+    "audited cross-package file read by tests": h({ files: { "infra/services.sh": "v2" } }),
+    "newly appearing pin file": h({ all: [...base, ".node-version.extra"].filter((x) => x !== ".nvmrc") }),
+  };
+  for (const [k, v] of Object.entries(changes)) expect(v, k).not.toBe(ref);
+  for (const k of ["CI", "NODE_ENV", "NODE_OPTIONS", "TZ", "LANG", "LC_ALL", "BROWSERSLIST", "PUBLIC_X", "VITE_X", "ASTRO_X", "PLAYWRIGHT_X"]) {
+    expect(KEYED_ENV(k), k).toBe(true);
+    expect(h({ env: { [k]: "1" } }), `env ${k}`).not.toBe(ref);
+  }
+  // gate-assigned / derived variables must NOT churn the key (E2E_PORT is random per run)
+  for (const k of ["E2E_PORT", "E2E_WORKERS", "E2E_NO_REUSE", "VITEST_MAX_WORKERS", "MEOWERSE_TOOLCHAIN", "TURBO_FORCE", "HOME"]) {
+    expect(KEYED_ENV(k), k).toBe(false);
+    expect(h({ env: { [k]: "1" } }), `env ${k}`).toBe(ref);
+  }
+  // unrelated package files are not inputs
+  expect(h({ files: { "apps/auth-web/x.ts": "v2" } })).toBe(ref);
+  // the real repo's closure for every reusable stage includes lockfile, turbo config and the toolchain pins that exist
+  const real = spawnSync("git", ["ls-files"], { cwd: ROOT, encoding: "utf8" }).stdout.split("\n").filter(Boolean);
+  for (const s of STAGES.filter((x) => x.reusable)) {
+    const files = stageInputFiles(s.name, real, graph)!;
+    for (const must of ["bun.lock", "turbo.json", "package.json", "bunfig.toml", "tsconfig.base.json"]) expect(files, `${s.name} ${must}`).toContain(must);
+  }
+  expect(stageInputFiles("e2e-web", real, graph)).toContain("infra/services.sh");
+  expect(stageDotenvFiles("e2e-web")).toContain("apps/web/.env.production.local");
+  expect(stageDotenvFiles("lint")).toEqual([]);
+});
+
+test("verify-reuse: pure helpers", () => {
+  expect(pickReuseSample(["a", "b", "c"], new Set(["b", "c"]))).toBe("b");
+  expect(pickReuseSample(["a", "b", "c"], new Set(["b", "c"]), "c")).toBe("c");
+  expect(pickReuseSample(["a", "b"], new Set(["b"]), "a")).toBeUndefined();
+  expect(pickReuseSample(["a"], new Set())).toBeUndefined();
+  expect(reuseSound(0)).toBe(true);
+  expect(reuseSound(1)).toBe(false);
+  expect(reuseSound(130)).toBe(false);
+});
+
+test("--verify-reuse re-executes a reusable stage: agrees when sound, fails loudly when the recorded green is stale, refuses when nothing is reusable", () => {
+  const f = mkFixture();
+  try {
+    expect(f.run(["--verify-reuse"]).status).toBe(EXIT.usage); // empty ledger: nothing to verify is never a silent pass
+    expect(f.run(["--verify-reuse", "--only", "lint"]).status).toBe(EXIT.usage);
+    expect(f.run(["--verify-reuse=lint"]).status).toBe(EXIT.usage); // lint is not reusable
+
+    const a = f.run([]);
+    expect(a.status, a.stdout + a.stderr).toBe(EXIT.pass); // full run: every stage executes and records its hash
+    expect(f.ledger()[0]!.stages!.find((s) => s.name === "typecheck-selftest")?.hash).toBeDefined();
+
+    writeFileSync(join(f.dir, "README.md"), "v2\n"); // outside every reusable closure
+    git(f.dir, "commit", "-q", "-am", "readme");
+    const b = f.run([]);
+    expect(b.status, b.stdout + b.stderr).toBe(EXIT.pass);
+    expect(b.stdout).toContain("typecheck-selftest: REUSED");
+    expect(b.stdout).toContain("budget: REUSED");
+
+    const v = f.run(["--verify-reuse=typecheck-selftest"]);
+    expect(v.status, v.stdout + v.stderr).toBe(EXIT.pass);
+    expect(v.stdout).toContain("REUSE VERIFIED: typecheck-selftest");
+    expect(v.stdout).not.toContain("typecheck-selftest: REUSED");
+    const last = f.ledger().at(-1)!;
+    expect(last.verifyReuse).toBe("verified");
+    expect(last.stages!.find((s) => s.name === "typecheck-selftest")?.reusedFrom).toBeUndefined();
+
+    // an input the key cannot see (env/file outside the repo) flips the verdict: plain run still reuses the stale green...
+    writeFileSync(join(f.fx, "fail-typecheck-selftest"), "");
+    writeFileSync(join(f.dir, "README.md"), "v3\n");
+    git(f.dir, "commit", "-q", "-am", "readme2");
+    const stale = f.run([]);
+    expect(stale.status).toBe(EXIT.pass);
+    expect(stale.stdout).toContain("typecheck-selftest: REUSED");
+    // ...and the self-check catches it
+    const bad = f.run(["--verify-reuse"]);
+    expect(bad.status).toBe(EXIT.fail);
+    expect(bad.stderr).toContain("REUSE UNSOUND: typecheck-selftest");
+    const l = f.ledger().at(-1)!;
+    expect(l.result).toBe("fail");
+    expect(l.verifyReuse).toBe("unsound");
+  } finally {
+    rmFixture(f);
+  }
+}, 120_000);
