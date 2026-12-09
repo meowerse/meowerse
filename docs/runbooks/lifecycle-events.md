@@ -62,40 +62,99 @@ reports. Without it alerts are log lines (`lifecycle_alert ...`). No subject ids
 
 # Meowsenger receiver (consumer) — operator runbook
 
-Code: `workers/meowsenger/src/lifecycle.ts`. Everything is OFF by default; none of it touches the lifecycle tables while
-`LIFECYCLE_RECEIVER` is `"0"`.
+Code: `workers/meowsenger/src/lifecycle.ts` (jobs, gate, reporting), `src/erased.ts` (guards). Design:
+`meowverse-design/2026-12-09-lifecycle-completion-design.md` (sections 4 and 6). **Enforcement is not a flag.** The erased-login
+refusal, the guards on every membership / push / join-request insert, the report of local logouts to Auth and the restore gate
+run whatever `LIFECYCLE_RECEIVER` says. Only ingestion, the job runner and the hourly health ping need the flag.
 
 | Flag (`workers/meowsenger/wrangler.jsonc`) | Values | Effect |
 |---|---|---|
-| `LIFECYCLE_RECEIVER` | `"0"` (default) / `"1"` | `"1"`: serve `/oidc/backchannel-logout` + `/oidc/security-events` (else 404), refuse login for erased subs, run the 5-minute job cron |
-| `LIFECYCLE_RECONCILE` | `"0"` / `"dry"` / `"1"` | hourly check of 100 users against Auth `/lifecycle/subject-status`. `dry` logs counts only. `"1"` purges accounts Auth reports gone (**including every account deleted before this feature: a one-time, irreversible mass purge; review the `dry` counts first**) |
+| `LIFECYCLE_RECEIVER` | `"0"` (default) / `"1"` | `"1"`: serve `/oidc/backchannel-logout` + `/oidc/security-events` (else 404), run the job runner, close sockets after a local logout, send the hourly health ping. **Never lifts enforcement.** |
+| `LIFECYCLE_RECONCILE` | `"0"` / `"dry"` / `"1"` | hourly gone scan of 100 users against Auth `/lifecycle/subject-status` (needs only this flag). `dry` logs counts only. `"1"` purges accounts Auth reports gone (**including every account deleted before this feature: a one-time, irreversible mass purge; review the `dry` counts first**). The restore gate never content-purges those. |
 | `LIFECYCLE_ORPHAN_CLEANUP` | `"0"` / `"dry"` / `"1"` | DESTRUCTIVE, separate slice: after a purge finishes, visit every room and tombstone the sub's messages in rooms it left earlier. `dry` counts rows only |
+| `LIFECYCLE_RESTORE_GATE` | `""` (default) / `rg_<yyyymmddhhmm>` | restore gate (below). Use a FRESH id per restore. |
 
 ## Deploy order (never deploy code ahead of the DDL)
 
-1. `wrangler d1 execute meowsenger --remote --file schema-lifecycle.sql` (additive, idempotent; mirrored in `schema.sql`).
-2. Deploy with all flags `"0"`: no behaviour change (the cron is a no-op).
-3. Owner turns `LIFECYCLE_RECEIVER` to `"1"`, registers the recipient in Auth (section above), then `LIFECYCLE_RECONCILE="dry"`.
-4. Owner flips `LIFECYCLE_RECONCILE="1"` after reading the `reconcile_dry checked=<n> gone=<m>` counts, and
-   `LIFECYCLE_ORPHAN_CLEANUP` last (`dry` first).
+The new guards read `erased_subjects` on every login and insert and FAIL CLOSED without it. From a database that never had the
+lifecycle schema, all of it is manual:
 
-**Rollback trap:** `LIFECYCLE_RECEIVER` also gates the erased-subject login refusal and the job cron. Setting it back to `"0"`
-stops the receivers (they answer 404), pauses open jobs (they resume when it is turned on again; every step is idempotent) and
-lifts the refusal for deleted accounts. To stop events, roll back by disabling the recipient in Auth
-(`UPDATE lifecycle_recipients SET status='disabled' ...`, section above) and leave this flag on.
+1. `wrangler d1 execute meowsenger --remote --file schema-lifecycle.sql` (if not yet applied; additive, idempotent).
+2. `wrangler d1 execute meowsenger --remote --file schema-lifecycle-2.sql` (`rp_logout_outbox`, `lifecycle_job_items`).
+3. On its own: `wrangler d1 execute meowsenger --remote --file schema-lifecycle-2-alter.sql` (`ALTER TABLE lifecycle_jobs ADD COLUMN parked_at`). "duplicate column name" on a re-run is harmless.
+4. VERIFY: `PRAGMA table_info(lifecycle_jobs);` lists `parked_at`, and `SELECT name FROM sqlite_master WHERE name IN ('erased_subjects','rp_logout_outbox','lifecycle_job_items');` returns 3 rows. Otherwise STOP.
+5. Deploy with every flag at its current value and the gate var empty. Sign-in works; `POST /auth/logout` writes one `rp_logout_outbox` row, which the 5-minute cron sends to Auth.
+6. Auth must already run the matching Auth PR (checkpoint tables, `/lifecycle/session-revocations`, extended `/lifecycle/subject-status`). Until it does, the cron logs `rp_logout_report_failed <status>` and keeps the rows for 8 days.
+7. Owner turns `LIFECYCLE_RECEIVER` to `"1"`, registers the recipient in Auth (section above), then `LIFECYCLE_RECONCILE="dry"`.
+8. Owner flips `LIFECYCLE_RECONCILE="1"` after reading the `reconcile_dry checked=<n> gone=<m>` counts, and `LIFECYCLE_ORPHAN_CLEANUP` last (`dry` first).
+
+**Rollback.** An app rollback restores the previous version; the schema stays (old code ignores unknown tables and columns).
+Setting `LIFECYCLE_RECEIVER` back to `"0"` stops ingestion (404), pauses open jobs (they resume when it is turned on again; every
+step is idempotent) and stops the health ping, but erased accounts stay refused. To stop events at the source, disable the
+recipient in Auth (`UPDATE lifecycle_recipients SET status='disabled' ...`): the restore gate and the logout report keep working
+for a disabled recipient. **Exception:** an app rollback to code from BEFORE this change puts enforcement behind
+`LIFECYCLE_RECEIVER` again; keep it `"1"` if it was on.
+
+## Restore gate (D1 Time Travel restore)
+
+A Time Travel restore is IN PLACE: sessions and push rows come back, and so do deletions and logouts that were delivered after the
+restore point R. The gate closes Meowsenger until it has reconciled them against Auth (account-wide checkpoint, tombstones,
+reported local logouts).
+
+1. Set `LIFECYCLE_RESTORE_GATE` to a fresh id (`rg_202612091200`) and deploy BEFORE restoring. Every authenticated route, login
+   and callback now answers `503 {"error":"restore_reconciling"}` with `Retry-After: 60`. `/health`, `/oidc/*`, `/.well-known/*`
+   and static assets stay up; the server-to-server receivers keep working.
+2. Restore: `wrangler d1 time-travel restore meowsenger --timestamp <R>`. Note R in epoch **milliseconds**.
+3. THEN arm the gate (an arming row written before the restore is erased by it; the gate stays closed and logs
+   `restore_gate_unarmed` hourly):
+   ```sql
+   INSERT INTO lifecycle_state (k, v) VALUES ('restore_gate:rg_202612091200',
+     '{"phase":"S","cursor":"","restored_to":<R in ms>,"checked":0,"sessions_deleted":0,"push_deleted":0,"repurged_subs":0,"denied_subs":0,"failures":0}');
+   ```
+4. The 5-minute cron walks sessions (S), push subscriptions (P) and resurrected erasures (E), at most 6 Auth calls of 100 per run.
+   A session is deleted when its account is gone at Auth, was created at or before `revoked_before + 60 s`, or was reported
+   logged out. A sub deleted AFTER R (tombstone `deleted_at * 1000 > R`) is fully re-purged even with `LIFECYCLE_RECONCILE="0"`
+   (`repurged_subs`). A gone sub with no tombstone, or one at or before R, is only denied (`denied_subs`): content purge of
+   historical deletions waits for `LIFECYCLE_RECONCILE="1"`. The re-purge jobs need `LIFECYCLE_RECEIVER="1"`; the denial itself does not.
+5. Progress: `SELECT v FROM lifecycle_state WHERE k = 'restore_gate:<id>';` (`phase` S, P, E, `done`). Log line
+   `restore_gate_done checked= sessions_deleted= push_deleted= repurged= denied=`. When `phase` is `done` the gate opens; clear the
+   var at your leisure with a later deploy.
+6. Auth unreachable, rate-limited or answering garbage: the gate stays closed and logs `restore_gate_blocked <auth_unavailable|auth_rejected|shape>`
+   (fail closed). A recipient row in ANY status (including `disabled`) is enough for Auth to answer. Break-glass, owner only: clear the
+   var (the deploy is the audit trail); sessions of accounts deleted after R are then valid again until reconciled by hand.
+7. A restored Conversation DO still needs the `reapply` job per chat (below).
+
+## Requeue a parked job
+
+A chat that keeps failing is retried with backoff (5 min doubling to a 6 h cap, 14 attempts, about 2 days), then its item is dead and
+the job is PARKED (out of the claim set, reported by the hourly health ping, one Auth alert a day, log
+`lifecycle_job_parked kind phase category`). Erasure stays incomplete until you act. Find and requeue:
+
+```sql
+SELECT j.id, j.kind, j.phase, j.last_error, i.chat_id, i.op, i.attempts, i.category FROM lifecycle_jobs j
+  LEFT JOIN lifecycle_job_items i ON i.job_id = j.id WHERE j.parked_at IS NOT NULL AND j.done_at IS NULL;
+UPDATE lifecycle_job_items SET dead_at = NULL, attempts = 0, next_attempt_at = unixepoch() * 1000 WHERE job_id = '<id>';
+UPDATE lifecycle_jobs SET parked_at = NULL, attempts = 0, lease_until = NULL WHERE id = '<id>';
+```
 
 ## Inspect (no subjects in logs; use SQL)
 
 ```sql
 SELECT kind, phase, COUNT(*), MIN(created_at) FROM lifecycle_jobs WHERE done_at IS NULL GROUP BY 1,2;
+SELECT op, category, COUNT(*), SUM(dead_at IS NOT NULL) AS dead FROM lifecycle_job_items GROUP BY 1,2;
 SELECT COUNT(*) FROM erased_subjects;
+SELECT COUNT(*), SUM(sent_at IS NULL) AS unsent FROM rp_logout_outbox;
 ```
 Log lines: `bcl_reject <code>`, `set_reject <code>`, `lifecycle_logout sessions=<n> push=<n>`, `lifecycle_purge_done ms=<t>`,
-`lifecycle_job_stuck kind phase age_h`, `reconcile[_dry] checked= gone= resurrected=`, `reconcile_failed <status>`, `orphan_dry|orphan_run chats= rows=`.
+`lifecycle_job_parked kind phase category`, `lifecycle_item_dead op category`, `reconcile[_dry] checked= gone=`,
+`reconcile_failed <status>`, `orphan_dry|orphan_run chats= rows=`, `rp_logout_report_failed <status>`, `health_failed <status>`,
+`restore_gate_unarmed|restore_gate_blocked <category>|restore_gate_bad_state|restore_gate_done ...`.
 
 ## Restore repair (non-destructive SQL)
 
-* Meowsenger D1 restored (**OPEN: owner decision required before activation**; needs a producer-side per-account "sessions revoked at" answer, or an explicit owner waiver): nothing replays logouts that were already delivered, so a restored `sessions` row is valid again until it expires (7 days). Deleted accounts are repaired: hourly reconcile re-purges resurrected rows and rebuilds `erased_subjects` from Auth (needs `LIFECYCLE_RECONCILE="1"`). A logout (not purge) that was delivered before the restore is NOT replayed; sessions come back until they expire (7 days).
+* Meowsenger D1 restored: use the restore gate above. It replaces the old "OPEN: owner decision" item: Auth now keeps the
+  account-wide checkpoint and the reported local logouts. Residual: a local logout whose report to Auth had not got through before the
+  restore (minutes, at most 8 days of retries) resurrects that one session.
 * A Conversation DO restored from PITR: re-apply every erasure to that chat:
   ```sql
   INSERT INTO lifecycle_jobs (id, kind, chat_id, phase, created_at, updated_at)
@@ -109,7 +168,9 @@ Log lines: `bcl_reject <code>`, `set_reject <code>`, `lifecycle_logout sessions=
 
 ## Behaviour to know
 
-* A job that fails on one room retries from that room every 5 minutes and holds back the rooms after it (cursor order); `lifecycle_job_stuck` is logged after 20 attempts. It is never abandoned.
+* The cron (every 5 min) is split: prune, the logout report and the restore gate always run; the job runner and the hourly health ping need `LIFECYCLE_RECEIVER="1"`; the gone scan needs `LIFECYCLE_RECONCILE`.
+* Jobs work per chat. One failing room no longer blocks the rooms after it; it becomes an item with backoff and, after about 2 days, parks the job (see above). It is never silently dropped.
+* An empty room is decided in ONE D1 batch (abort if anyone else is a member now, delete its rows, queue a durable wipe), then the Durable Object is wiped from the queued item. A DM reopen or invite join racing the decision either wins (the batch aborts and the room is kept) or finds the room gone.
 * After a purge, messages in surviving rooms keep their bodies; the sender becomes `del_<12 chars>`, a different id per room, shown as "Deleted account". Reactions and send-dedupe rows are deleted. A room nobody remains in is deleted with its message log (direct chats too).
 * Future attachment features must delete a purged sender's objects in surviving rooms (spec 8.3).
-* Plain "log out" at Auth does not propagate (no `sid` binding); only account-wide revocations (password change, sign out everywhere, "not me", deletion) do.
+* Plain "log out" at Auth does not propagate (no `sid` binding); only account-wide revocations (password change, sign out everywhere, "not me", deletion) do. Meowsenger's OWN local logouts are reported to Auth (`/lifecycle/session-revocations`) so a restore can replay them.

@@ -565,11 +565,11 @@ export async function restoreGateStep(env: Env, deps: Deps, hourly: boolean): Pr
   const kill = (r: { user: string; created: number; id?: string }, a: NonNullable<Awaited<ReturnType<typeof gateAsk>>>): boolean =>
     a.gone.has(r.user) || (a.revokedBefore[r.user] !== undefined && r.created <= (a.revokedBefore[r.user]! + GATE_SKEW_S) * 1000) || (r.id !== undefined && a.revokedSessions.has(r.id));
   /** Gone subs: deleted after the restore point = full re-purge (irreversible content path); otherwise denial only. */
-  const goneStmts = (a: NonNullable<Awaited<ReturnType<typeof gateAsk>>>, repurged: string[]) => {
+  const goneStmts = (a: NonNullable<Awaited<ReturnType<typeof gateAsk>>>) => {
     const stmts: { sql: string; params: unknown[] }[] = [];
     for (const sub of a.gone) {
       const t = a.deletedAt[sub];
-      if (t !== undefined && t * 1000 > R) { stmts.push(...purgeStatements(sub, now, "reconcile", randomId("job_"))); repurged.push(sub); st.repurged_subs++; }
+      if (t !== undefined && t * 1000 > R) { stmts.push(...purgeStatements(sub, now, "reconcile", randomId("job_"))); st.repurged_subs++; }
       else { stmts.push({ sql: "DELETE FROM sessions WHERE user_id = ?", params: [sub] }, { sql: "DELETE FROM push_subscriptions WHERE user_id = ?", params: [sub] }); st.denied_subs++; }
     }
     return stmts;
@@ -584,7 +584,7 @@ export async function restoreGateStep(env: Env, deps: Deps, hourly: boolean): Pr
       if (!a) { st.failures++; return; }
       const dead = rows.filter((r) => kill({ user: String(r.user_id), created: Number(r.created_at), id: String(r.id) }, a)).map((r) => String(r.id));
       st.checked += rows.length; st.sessions_deleted += dead.length; st.cursor = ids[ids.length - 1]!;
-      await db.batch!([...goneStmts(a, []), ...dead.map((d) => ({ sql: "DELETE FROM sessions WHERE id = ?", params: [d] })), stateStmt()]);
+      await db.batch!([...goneStmts(a), ...dead.map((d) => ({ sql: "DELETE FROM sessions WHERE id = ?", params: [d] })), stateStmt()]);
     } else if (st.phase === "P") {
       const rows = await db.all("SELECT endpoint, user_id, created_at FROM push_subscriptions WHERE endpoint > ? ORDER BY endpoint LIMIT 100", [st.cursor]);
       if (rows.length === 0) { st.phase = "E"; st.cursor = ""; await db.run(stateStmt().sql, stateStmt().params); continue; }
@@ -593,13 +593,14 @@ export async function restoreGateStep(env: Env, deps: Deps, hourly: boolean): Pr
       if (!a) { st.failures++; return; }
       const dead = rows.filter((r) => kill({ user: String(r.user_id), created: Number(r.created_at) }, a)).map((r) => String(r.endpoint));
       st.push_deleted += dead.length; st.cursor = String(rows[rows.length - 1]!.endpoint);
-      await db.batch!([...goneStmts(a, []), ...dead.map((d) => ({ sql: "DELETE FROM push_subscriptions WHERE endpoint = ?", params: [d] })), stateStmt()]);
+      await db.batch!([...goneStmts(a), ...dead.map((d) => ({ sql: "DELETE FROM push_subscriptions WHERE endpoint = ?", params: [d] })), stateStmt()]);
     } else {
       // E: an already-approved erasure that reappeared in the restored data is purged again (moved here from reconcile()).
       const back = await db.all(
         `SELECT sub FROM erased_subjects e WHERE sub > ? AND (EXISTS (SELECT 1 FROM users WHERE id = e.sub) OR EXISTS (SELECT 1 FROM sessions WHERE user_id = e.sub)
-         OR EXISTS (SELECT 1 FROM chat_members WHERE user_id = e.sub)) ORDER BY sub LIMIT 50`, [st.cursor]);
-      for (const r of back) st.repurged_subs++;
+         OR EXISTS (SELECT 1 FROM chat_members WHERE user_id = e.sub))
+         AND NOT EXISTS (SELECT 1 FROM lifecycle_jobs WHERE kind = 'purge' AND sub = e.sub AND done_at IS NULL) ORDER BY sub LIMIT 50`, [st.cursor]);
+      st.repurged_subs += back.length; // a sub this gate already re-purged (S/P) has an open purge job and is skipped here
       if (back.length < 50) { st.phase = "done"; console.log(`restore_gate_done checked=${st.checked} sessions_deleted=${st.sessions_deleted} push_deleted=${st.push_deleted} repurged=${st.repurged_subs} denied=${st.denied_subs}`); }
       else st.cursor = String(back[back.length - 1]!.sub);
       await db.batch!([...back.flatMap((r) => purgeStatements(String(r.sub), now, "reconcile", randomId("job_"))), stateStmt()]);

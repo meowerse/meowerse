@@ -87,6 +87,15 @@ export function makeWorld(issuer: Issuer, flags: Partial<Env> = {}) {
   const login = async (user: string, id: string, createdAt = w.now): Promise<string> => { seedSession(await sha256hex(id), user, createdAt); return `__Host-mw_session=${id}`; };
   const api = (path: string, cookie: string, init: RequestInit = {}) =>
     send(new Request("https://meowsenger.test" + path, { ...init, headers: { Cookie: cookie, Origin: "https://meowsenger.test", "Content-Type": "application/json", ...(init.headers as object) } }));
-  return { sql, db, env, deps, w, auth, rows, seedSession, seedUser, seedChat, snapshot, send, token, login, api };
+  /** D1 Time Travel stand-in: capture every table, and later restore them IN PLACE (rows written since vanish). */
+  const tables = () => (sql.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").all() as Row[]).map((r) => String(r.name));
+  const dump = () => Object.fromEntries(tables().map((t) => [t, sql.prepare(`SELECT * FROM ${t}`).all() as Row[]]));
+  const restore = (d: ReturnType<typeof dump>) => {
+    for (const t of tables()) {
+      sql.exec(`DELETE FROM ${t}`);
+      for (const r of d[t] ?? []) sql.prepare(`INSERT INTO ${t} (${Object.keys(r).join(", ")}) VALUES (${Object.keys(r).map(() => "?").join(", ")})`).run(...(Object.values(r) as never[]));
+    }
+  };
+  return { sql, db, env, deps, w, auth, dump, restore, rows, seedSession, seedUser, seedChat, snapshot, send, token, login, api };
 }
 export type World = ReturnType<typeof makeWorld>;
