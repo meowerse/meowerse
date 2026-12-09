@@ -85,10 +85,10 @@ test("account delete: a replayed confirmation aborts and the outbox still holds 
   expect(await s.n("account_tombstones")).toBe(1);
 });
 
-test("flag OFF: deletion, password change and revoke-all never touch a lifecycle table (they can be absent)", async () => {
+test("flag OFF: deletion, password change and revoke-all never touch an EVENT table (outbox/recipients can be absent); the checkpoint and tombstone are always written", async () => {
   const s = await stack({ lifecycle: false });
   const { a1, a2 } = await seedWorld(s);
-  for (const t of ["lifecycle_outbox", "lifecycle_recipients", "account_tombstones"]) await s.raw.execute(`DROP TABLE ${t}`);
+  for (const t of ["lifecycle_outbox", "lifecycle_recipients"]) await s.raw.execute(`DROP TABLE ${t}`);
   const csrf = await s.accountCsrf(a2.raw);
   expect((await s.call("/api/account/sessions/revoke-all", { sess: a2.raw, body: { csrf } })).status).toBe(200);
   const ns = await mintSessionIds();
@@ -96,9 +96,13 @@ test("flag OFF: deletion, password change and revoke-all never touch a lifecycle
   void a1;
   const s2 = await stack({ lifecycle: false });
   const w = await seedWorld(s2);
-  for (const t of ["lifecycle_outbox", "lifecycle_recipients", "account_tombstones"]) await s2.raw.execute(`DROP TABLE ${t}`);
+  for (const t of ["lifecycle_outbox", "lifecycle_recipients"]) await s2.raw.execute(`DROP TABLE ${t}`);
   expect((await deleteViaHandler(s2, w.a1.raw)).status).toBe(200);
   expect(await s2.n("accounts WHERE id = 'acct_alice0001'")).toBe(0);
+  expect(await s2.n("account_tombstones WHERE account_id = 'acct_alice0001'")).toBe(1);
+  expect(await s2.n("account_revocations WHERE account_id = 'acct_alice0001'")).toBe(1);
+  expect(await s.n("account_revocations WHERE account_id = 'acct_alice0001'")).toBe(1); // revoke-all with the flag off
+  expect(await s.n("account_revocations WHERE account_id = 'acct_bob000001'")).toBe(1); // password change with the flag off
 });
 
 // ---- planted defect: the enqueue moved OUT of the batch ----------------------------------------------------------------

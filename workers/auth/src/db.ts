@@ -218,6 +218,22 @@ export const SCHEMA: string[] = [
     deleted_at   INTEGER NOT NULL,
     minimised_at INTEGER
   )`,
+  // --- Lifecycle completion (design 2026-12-09 §2.1). Written ALWAYS (no flag). Epoch SECONDS. ---
+  // One monotone row per account: every session/token of the account issued at or before revoked_before is dead. No FK:
+  // it must survive the account's deletion.
+  `CREATE TABLE IF NOT EXISTS account_revocations (
+    account_id     TEXT PRIMARY KEY,
+    revoked_before INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_acct_rev_at ON account_revocations(revoked_before)`,
+  // Individual RP-session revocations reported by a lifecycle client (Meowsenger local logout). No sub is stored.
+  `CREATE TABLE IF NOT EXISTS rp_session_revocations (
+    client_id  TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    revoked_at INTEGER NOT NULL,
+    PRIMARY KEY (client_id, session_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_rp_sess_rev_at ON rp_session_revocations(revoked_at)`,
 ];
 
 /**
@@ -317,6 +333,11 @@ export function prodDeps(env: Env): Deps {
  *
  * Rollback: the tables/column are additive and stay; DROP only after LIFECYCLE_EVENTS has been off 30 days with no
  * pending/dead outbox rows.
+ *
+ * PROD ONE-SHOT (lifecycle completion, design 2026-12-09 §2.1/§2.3): `workers/auth/schema-lifecycle-checkpoint.sql` (additive,
+ * idempotent; mirrors the two tables above). Apply BEFORE deploying this worker: password change, sign-out-everywhere and
+ * account deletion write `account_revocations` in their own batch UNCONDITIONALLY and fail without it. The file carries the
+ * ordered verify-or-STOP checks. NOT run by this change: the owner applies it.
  *
  * PROD ONE-SHOT (Telegram sign-in code confirmation; additive, idempotent). Apply BEFORE deploying the auth
  * worker that writes it (/tg/start inserts a row here and fails closed without the table):
