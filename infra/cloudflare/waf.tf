@@ -73,3 +73,36 @@ resource "cloudflare_ruleset" "api_rate_limit" {
     }
   }]
 }
+
+# --- alxnko.dev zone -------------------------------------------------------------
+# The alxnko.dev zone's http_ratelimit entrypoint was created outside Terraform (2026-09-19,
+# same rule/expression as above), so it is IMPORTED, not created: a plain resource would
+# conflict (one entrypoint per zone+phase). Config mirrors the live ruleset exactly
+# (name "default", same expression incl. the eu.org hosts) so adoption is a no-op.
+
+import {
+  for_each = var.enable_waf && var.cloudflare_zone_id_dev != "" ? { dev = true } : {}
+  to       = cloudflare_ruleset.api_rate_limit_dev[0]
+  id       = "zones/${var.cloudflare_zone_id_dev}/efdc5b1a88524a5a8867135e00846da3"
+}
+
+resource "cloudflare_ruleset" "api_rate_limit_dev" {
+  count   = var.enable_waf && var.cloudflare_zone_id_dev != "" ? 1 : 0
+  zone_id = var.cloudflare_zone_id_dev
+  name    = "default"
+  kind    = "zone"
+  phase   = "http_ratelimit"
+
+  rules = [{
+    ref         = "api_per_ip_flood"
+    description = "Per-IP flood block on worker paths (protects the free-tier request quota; assets + server-to-server OIDC excluded)"
+    expression  = local.waf_ratelimit_expression
+    action      = "block"
+    ratelimit = {
+      characteristics     = ["ip.src", "cf.colo.id"]
+      period              = 10
+      requests_per_period = var.waf_requests_per_10s
+      mitigation_timeout  = 10
+    }
+  }]
+}
