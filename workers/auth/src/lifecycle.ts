@@ -1,4 +1,4 @@
-import { LIFECYCLE_TYP, EVT, LIFECYCLE_TOKEN_TTL, SUB_RE } from "@meowerse/auth-shared";
+import { LIFECYCLE_TYP, EVT, LIFECYCLE_TOKEN_TTL, parseSubjectStatusRequest, type SubjectStatusRequest, type SubjectStatusResponse } from "@meowerse/auth-shared";
 import type { Deps } from "./db";
 import type { DbClient, Env } from "./types";
 import type { Guard } from "./codeguard";
@@ -28,6 +28,19 @@ export function lifecycleEnabled(env: Env): boolean {
 }
 
 type Stmt = { sql: string; args: unknown[] };
+
+/**
+ * Account-wide revocation checkpoint (design §2.1): monotone `revoked_before` = the event `toe`. Written ALWAYS, in the same
+ * batch as every account-wide revocation (never behind LIFECYCLE_EVENTS: it is the restore witness). The WHERE is required
+ * before ON CONFLICT (SQLite parse rule); `guard` conditions batches that do not abort as a whole (changePassword).
+ */
+export function checkpointStmt(accountId: string, toe: number, guard?: Guard): Stmt {
+  return {
+    sql: `INSERT INTO account_revocations (account_id, revoked_before) SELECT ?, ? WHERE ${guard ? guard.sql : "1"}
+          ON CONFLICT(account_id) DO UPDATE SET revoked_before = MAX(revoked_before, excluded.revoked_before)`,
+    args: [accountId, toe, ...(guard?.args ?? [])],
+  };
+}
 
 /**
  * One outbox row per verified, live, first-party recipient that subscribed to this event class. Pure builder, used INSIDE
@@ -337,29 +350,54 @@ export async function scheduledLifecycle(deps: Deps, env: Env): Promise<void> {
 
 // --- reconciliation endpoint (spec §9.1) ---------------------------------------------------------------------------
 
-export interface SubjectStatusBody {
-  subs: string[];
-  health?: { open_jobs: number; oldest_open_job_age_s: number };
+export type SubjectStatusBody = SubjectStatusRequest;
+
+/** Strict body check (contract: packages/auth-shared/src/lifecycle-status.ts): anything else is a 400. Returns null when invalid. */
+export const parseSubjectStatusBody = parseSubjectStatusRequest;
+
+/**
+ * Client gate for the two lifecycle read/report endpoints (design §3.1): the caller already passed authenticateClient +
+ * confidential; this adds first-party, system-owned, live, and a `lifecycle_recipients` row in ANY status. Disabling event
+ * delivery (the documented rollback) must not disable restore protection.
+ */
+export async function isLifecycleClient(db: DbClient, clientId: string): Promise<boolean> {
+  return (
+    (
+      await db.execute({
+        sql: `SELECT 1 FROM lifecycle_recipients r JOIN oauth_clients c ON c.client_id = r.client_id
+              WHERE r.client_id = ? AND c.client_type = 'confidential' AND c.first_party = 1 AND c.owner_account_id = 'acct_system' AND c.deleted_at IS NULL`,
+        args: [clientId],
+      })
+    ).rows.length > 0
+  );
 }
 
-/** Strict body check: anything else is a 400. Returns null when invalid. */
-export function parseSubjectStatusBody(v: unknown): SubjectStatusBody | null {
-  if (typeof v !== "object" || v === null || Array.isArray(v)) return null;
-  const o = v as Record<string, unknown>;
-  if (Object.keys(o).some((k) => k !== "subs" && k !== "health")) return null;
-  if (!Array.isArray(o.subs) || o.subs.length > 100 || !o.subs.every((s) => typeof s === "string" && SUB_RE.test(s))) return null;
-  let health: SubjectStatusBody["health"];
-  if (o.health !== undefined) {
-    const h = o.health as Record<string, unknown> | null;
-    if (typeof h !== "object" || h === null || Array.isArray(h) || Object.keys(h).some((k) => k !== "open_jobs" && k !== "oldest_open_job_age_s")) return null;
-    if (!Number.isInteger(h.open_jobs) || !Number.isInteger(h.oldest_open_job_age_s) || (h.open_jobs as number) < 0 || (h.oldest_open_job_age_s as number) < 0) return null;
-    health = { open_jobs: h.open_jobs as number, oldest_open_job_age_s: h.oldest_open_job_age_s as number };
+const inList = (n: number) => Array(n).fill("?").join(",");
+
+/** Everything a receiver may ask in one call. Read-only; throws on a DB error (the handler answers 503, never a partial 200). */
+export async function subjectStatus(db: DbClient, clientId: string, body: SubjectStatusBody): Promise<SubjectStatusResponse> {
+  const gone = await goneSubjects(db, body.subs);
+  const deleted_at: Record<string, number> = {};
+  if (gone.length) {
+    for (const r of (await db.execute({ sql: `SELECT account_id, deleted_at FROM account_tombstones WHERE account_id IN (${inList(gone.length)})`, args: gone })).rows) deleted_at[String(r.account_id)] = Number(r.deleted_at);
   }
-  return { subs: o.subs as string[], health };
+  const revoked_before: Record<string, number> = {};
+  if (body.subs.length) {
+    for (const r of (await db.execute({ sql: `SELECT account_id, revoked_before FROM account_revocations WHERE account_id IN (${inList(body.subs.length)})`, args: body.subs })).rows) revoked_before[String(r.account_id)] = Number(r.revoked_before);
+  }
+  const sessions = body.sessions ?? [];
+  const revoked_sessions = sessions.length
+    ? (await db.execute({ sql: `SELECT session_id FROM rp_session_revocations WHERE client_id = ? AND session_id IN (${inList(sessions.length)})`, args: [clientId, ...sessions] })).rows.map((r) => String(r.session_id))
+    : [];
+  return { gone, deleted_at, revoked_before, revoked_sessions };
 }
 
-export async function isVerifiedRecipient(db: DbClient, clientId: string): Promise<boolean> {
-  return (await db.execute({ sql: "SELECT 1 FROM lifecycle_recipients WHERE client_id = ? AND status = 'verified'", args: [clientId] })).rows.length > 0;
+/** Idempotent: a repeated report of the same session keeps the first `revoked_at`. */
+export async function recordSessionRevocations(db: DbClient, clientId: string, sessions: string[], revokedAt: number): Promise<void> {
+  await db.batch(
+    sessions.map((id) => ({ sql: "INSERT OR IGNORE INTO rp_session_revocations (client_id, session_id, revoked_at) VALUES (?, ?, ?)", args: [clientId, id, revokedAt] })),
+    "write",
+  );
 }
 
 /** The subset of `subs` that no longer exists as an account. */
@@ -371,15 +409,27 @@ export async function goneSubjects(db: DbClient, subs: string[]): Promise<string
   return subs.filter((s) => !present.has(s));
 }
 
-/** Receiver health (open jobs older than 24 h): one alert per recipient per day. */
+/**
+ * Receiver health: one alert per recipient per day for open jobs older than 24 h, and a separate one per day when jobs are
+ * parked or items dead (design §3.2). Counts and categories only (I8).
+ */
 export async function reportReceiverHealth(deps: Deps, env: Env, clientId: string, h: NonNullable<SubjectStatusBody["health"]>): Promise<void> {
-  if (h.oldest_open_job_age_s <= DAY) return;
-  const rl = await checkRateLimit(deps.getDb(), `lcalert:health:${clientId}`, { limit: 1, windowSec: DAY, now: nowOf(deps) });
+  if (h.oldest_open_job_age_s > DAY) {
+    const hours = Math.floor(h.oldest_open_job_age_s / 3600);
+    await dailyAlert(deps, env, `lcalert:health:${clientId}`, `⚠ lifecycle: ${clientId} reports ${h.open_jobs} open cleanup job(s), oldest ${hours}h`, `lifecycle_alert receiver_health ${clientId} n=${h.open_jobs} age_h=${hours}`);
+  }
+  const parked = (h.parked_jobs ?? 0) + (h.dead_items ?? 0);
+  if (parked > 0) {
+    const cats = Object.entries(h.categories ?? {}).filter(([, n]) => n).map(([k, n]) => `${k}=${n}`).join(" ");
+    await dailyAlert(deps, env, `lcalert:parked:${clientId}`, `🚨 lifecycle: ${clientId} reports ${h.parked_jobs ?? 0} parked job(s), ${h.dead_items ?? 0} dead item(s)${cats ? ` (${cats})` : ""}. Requeue per docs/runbooks/lifecycle-events.md`, `lifecycle_alert receiver_parked ${clientId} parked=${h.parked_jobs ?? 0} dead=${h.dead_items ?? 0} ${cats}`);
+  }
+}
+
+async function dailyAlert(deps: Deps, env: Env, bucket: string, text: string, logLine: string): Promise<void> {
+  const rl = await checkRateLimit(deps.getDb(), bucket, { limit: 1, windowSec: DAY, now: nowOf(deps) });
   if (!rl.allowed) return;
-  const hours = Math.floor(h.oldest_open_job_age_s / 3600);
-  const sent = await sendAlert(deps, env, `⚠ lifecycle: ${clientId} reports ${h.open_jobs} open cleanup job(s), oldest ${hours}h`, `lifecycle_alert receiver_health ${clientId} n=${h.open_jobs} age_h=${hours}`);
   // A failed send must not burn the day's slot (the limiter allowed exactly one, so the row is ours to release).
-  if (!sent) await deps.getDb().execute({ sql: "DELETE FROM rate_limits WHERE bucket = ?", args: [`lcalert:health:${clientId}`] });
+  if (!(await sendAlert(deps, env, text, logLine))) await deps.getDb().execute({ sql: "DELETE FROM rate_limits WHERE bucket = ?", args: [bucket] });
 }
 
 // --- audit minimisation (daily cron, spec §6.3) --------------------------------------------------------------------

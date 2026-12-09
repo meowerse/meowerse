@@ -16,6 +16,8 @@ vi.setConfig({ testTimeout: 60_000 });
 // Default (`bun run test`): local in-memory libSQL, no network, no env. Opt-in remote mode runs the SAME scenarios
 // over HTTP against a THROWAWAY libSQL/Turso database through `@libsql/client/web`, exactly as prodDeps (db.ts) does:
 //   DELETE_ACCEPTANCE_REMOTE=1 TMP_TURSO_URL=… TMP_TURSO_TOKEN=… vitest run test/delete-acceptance.e2e.test.ts --testTimeout=900000
+/** Id-only restore witnesses that deliberately outlive the account (tombstone 400 d, checkpoint 8 d). */
+const KEPT: Record<string, true> = { "account_tombstones.account_id": true, "account_revocations.account_id": true };
 // Remote mode DROPS EVERY TABLE in that database before each scenario and after the run. Never point it at production.
 const REMOTE = process.env.DELETE_ACCEPTANCE_REMOTE === "1";
 let remoteClient: DbClient | null = null;
@@ -281,6 +283,8 @@ test("INVENTORY: every account-referencing table is emptied for the deleted acco
   console.log("INVENTORY after", JSON.stringify(after));
   for (const [k, v] of Object.entries(after)) {
     if (k === "audit_log.account_id" || k === "rate_limits.bucket") continue;
+    // Restore witnesses (design 2026-12-09 §2.1): exactly one id-only row each, written ALWAYS, aged out by housekeeping.
+    if (k in KEPT) { expect([k, v]).toEqual([k, 1]); continue; }
     expect([k, v]).toEqual([k, 0]);
   }
   expect(after["rate_limits.bucket"]).toBe(1); // documented: stepup:<id> ages out via housekeeping
@@ -327,7 +331,7 @@ test("TELEGRAM-ONLY: stale session needs Telegram re-auth (no password path), fr
   const d = await s.del(fresh.sess, await s.csrf(fresh.sess), "Carol", st2.body.confirm_token!);
   expect(d.status).toBe(200);
   const after = await s.footprint(carol.id);
-  for (const [k, v] of Object.entries(after)) if (k !== "audit_log.account_id") expect([k, v]).toEqual([k, 0]);
+  for (const [k, v] of Object.entries(after)) if (k !== "audit_log.account_id") expect([k, v]).toEqual([k, k in KEPT ? 1 : 0]);
   expect(await s.n("telegram_links WHERE telegram_id = 777")).toBe(0);
   expect((await s.call("/api/account", { sess: carol.sess })).status).toBe(401);
   expect((await s.refresh(carolOAuth.refresh)).status).toBe(400);
@@ -458,7 +462,7 @@ test("NETWORK FAULT after commit (lost response) → 200 via probe; with probe a
   expect(r2.status).toBe(500);
   w2.s.healProbe();
   const fp = await w2.s.footprint(w2.alice.id);
-  for (const [k, v] of Object.entries(fp)) if (k !== "audit_log.account_id") expect([k, v]).toEqual([k, 0]);
+  for (const [k, v] of Object.entries(fp)) if (k !== "audit_log.account_id") expect([k, v]).toEqual([k, k in KEPT ? 1 : 0]);
   expect((await w2.s.del(w2.alice.sess, c, "alice", st.body.confirm_token!))).toMatchObject({ status: 401, body: { error: "no_session" } });
 });
 

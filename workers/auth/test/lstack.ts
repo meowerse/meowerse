@@ -170,7 +170,7 @@ export async function stack(opts: StackOpts = {}) {
   const verifyOpts = () => ({ issuer: ISS, clientId: RECIPIENT, jwks, now: clock });
 
   return {
-    raw, db, env, deps, keys, call, q, n, account, session, recipient, getCode, tokens, refresh, revoke, introspect, accountCsrf, auditCount, outbox,
+    raw, db, env, deps, keys, call, q, n, account, session, recipient, authorizeUrl, getCode, tokens, refresh, revoke, introspect, accountCsrf, auditCount, outbox,
     sent, state, ctl, waited, ctx, jwks, verifyOpts, rand,
     advance: (s: number) => { clock += s; },
     setClock: (t: number) => { clock = t; },
