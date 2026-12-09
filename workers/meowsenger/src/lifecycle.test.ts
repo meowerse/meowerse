@@ -9,94 +9,40 @@ import { createSession, AccountDeletedError } from "./session";
 import type { Deps } from "./deps";
 import type { DbClient, Env, Row } from "./types";
 import { makeIssuer, logoutReq, eventReq, jti, prng, ISS, CID } from "../test/lifecycleHarness";
+import { makeWorld, SUB, BOB, CAROL, T0 } from "../test/lifecycleWorld";
 
-const SUB = "acct_alice0000001";
-const BOB = "acct_bob000000002";
-const CAROL = "acct_carol0000003";
-const T0 = 1_700_000_000_000;
 
 let issuer: Awaited<ReturnType<typeof makeIssuer>>;
 beforeAll(async () => { issuer = await makeIssuer(); });
 afterEach(() => vi.restoreAllMocks());
 
-/** REAL SQLite behind the DbClient (the engine under D1), seeded from the shipped schema.sql. */
-function world(flags: Partial<Env> = {}) {
-  const sql = new DatabaseSync(":memory:");
-  sql.exec(readFileSync(new URL("../schema.sql", import.meta.url), "utf8"));
-  const w = { now: T0, failBatchAt: 0, batches: 0, doCalls: [] as string[], doFailAt: 0, doSeen: 0, statusBody: { gone: [] as string[] } as unknown, statusHttp: 200, statusCalls: 0 };
-  const db: DbClient = {
-    async all(q, p = []) { return sql.prepare(q).all(...(p as never[])) as Row[]; },
-    async first(q, p = []) { return (sql.prepare(q).get(...(p as never[])) as Row | undefined) ?? undefined; },
-    async run(q, p = []) { return Number(sql.prepare(q).run(...(p as never[])).changes); },
-    async batch(stmts) {
-      if (++w.batches === w.failBatchAt) throw new Error("d1 down");
-      sql.exec("BEGIN");
-      try {
-        const out = stmts.map((s) => Number(sql.prepare(s.sql).run(...((s.params ?? []) as never[])).changes));
-        sql.exec("COMMIT");
-        return out;
-      } catch (e) { sql.exec("ROLLBACK"); throw e; }
-    },
-  };
-  // Fake DO namespaces: record each RPC, optionally throw on the Nth call (fault injection).
-  const ns = (kind: string) => ({
-    idFromName: (n: string) => n,
-    get: (id: string) => new Proxy({}, { get: (_t, m: string) => async (...a: unknown[]) => {
-      if (++w.doSeen === w.doFailAt) throw new Error("do_down");
-      w.doCalls.push(`${kind}.${m}:${id}${m === "eraseUser" ? ":" + JSON.stringify(a[1]) : ""}`);
-      return m === "eraseUser" ? { messages: 0, reactions: 0, dedupe: 0 } : 0;
-    } }),
-  });
-  const env = { OIDC_ISSUER: ISS, OIDC_CLIENT_ID: CID, OIDC_CLIENT_SECRET: "sec", WEB_ORIGIN: "https://meowsenger.test", LIFECYCLE_RECEIVER: "1", CONVERSATION: ns("conv"), USER_INBOX: ns("inbox"), ...flags } as unknown as Env;
-  const fetchFn = (async (url: string | URL | Request, init?: RequestInit) => {
-    const u = String(url);
-    if (u === `${ISS}/jwks`) return new Response(JSON.stringify(issuer.jwks));
-    if (u === `${ISS}/lifecycle/subject-status`) {
-      w.statusCalls++;
-      expect(init?.headers).toMatchObject({ Authorization: "Basic " + btoa(`${CID}:sec`) });
-      return new Response(JSON.stringify(w.statusBody), { status: w.statusHttp });
-    }
-    return new Response("{}", { status: 404 });
-  }) as unknown as typeof fetch;
-  let n = 0;
-  const deps = { getDb: () => db, fetchFn, now: () => w.now, newId: () => `sess${++n}`, auth: () => ({}) as AuthClient } as Deps;
-  const rows = (q: string, ...p: unknown[]) => sql.prepare(q).all(...(p as never[])) as Row[];
-  const seedSession = (id: string, user: string, createdAt: number) =>
-    sql.prepare("INSERT INTO sessions (id, user_id, access_token, access_exp, created_at, expires_at) VALUES (?, ?, '', 0, ?, ?)").run(id, user, createdAt, createdAt + 7 * 86_400_000);
-  const seedUser = (id: string) => sql.prepare("INSERT INTO users (id, username, updated_at) VALUES (?, ?, 1)").run(id, "n_" + id);
-  const seedChat = (id: string, type: string, members: Array<[string, string, number]>, createdBy = "x", lastSender: string | null = null) => {
-    sql.prepare("INSERT INTO chats (id, type, name, created_by, created_at, last_activity, last_sender_id) VALUES (?, ?, 'n', ?, 1, 1, ?)").run(id, type, createdBy, lastSender);
-    for (const [u, role, joined] of members) sql.prepare("INSERT INTO chat_members (chat_id, user_id, role, joined_at) VALUES (?, ?, ?, ?)").run(id, u, role, joined);
-  };
-  const snapshot = () => JSON.stringify(["users", "sessions", "push_subscriptions", "join_requests", "chat_members", "chats", "erased_subjects"].map((t) => rows(`SELECT * FROM ${t} ORDER BY 1, 2`).map((r) => ({ ...r, erased_at: undefined, last_activity: undefined }))));
-  const send = (req: Request) => handle(req, env, deps);
-  const token = (fn: "logout" | "purge", sub: string, o: { toe?: number; jti?: string } = {}) => issuer[fn](sub, Math.floor(w.now / 1000), o);
-  return { sql, db, env, deps, w, rows, seedSession, seedUser, seedChat, snapshot, send, token };
-}
+const world = (flags: Partial<Env> = {}) => makeWorld(issuer, flags);
+type World = ReturnType<typeof world>;
 
-const drain = async (x: ReturnType<typeof world>, runs = 30) => { for (let i = 0; i < runs; i++) await runJobs(x.env, x.deps, 20); };
+/** Each run is 7 h later: a per-chat failure backs off (5 min doubling to 6 h), so a retry needs the clock to move. */
+const drain = async (x: World, runs = 30) => { for (let i = 0; i < runs; i++) { await runJobs(x.env, x.deps, 20); x.w.now += 7 * 3_600_000; } };
 
-describe("blast radius: with every lifecycle flag unset no statement touches the lifecycle tables", () => {
-  it("login callback, local logout, cron and both endpoints run without one lifecycle_* / erased_subjects statement", async () => {
+describe("enforcement is independent of LIFECYCLE_RECEIVER (design 4.1)", () => {
+  it("with every flag unset the receivers are 404, but login, local logout and the cron still guard, report and prune", async () => {
     const x = world();
     const env = { ...x.env, LIFECYCLE_RECEIVER: undefined, LIFECYCLE_RECONCILE: undefined, LIFECYCLE_ORPHAN_CLEANUP: undefined } as Env;
-    const seen: string[] = [];
-    const spy: DbClient = {
-      all: (q, p) => { seen.push(q); return x.db.all(q, p); }, first: (q, p) => { seen.push(q); return x.db.first(q, p); },
-      run: (q, p) => { seen.push(q); return x.db.run(q, p); }, batch: (st) => { seen.push(...st.map((t) => t.sql)); return x.db.batch!(st); },
-    };
     const auth = { async exchangeCode() { return { access_token: "AT", id_token: "ID", expires_in: 60 }; }, async verifyIdToken() { return { sub: SUB }; } } as unknown as AuthClient;
-    const d = { ...x.deps, getDb: () => spy, auth: () => auth, fetchFn: (async () => new Response(JSON.stringify({ sub: SUB, preferred_username: "alice" }))) as unknown as typeof fetch } as Deps;
+    const d = { ...x.deps, auth: () => auth, fetchFn: (async (u: string, i?: RequestInit) => (String(u).includes("/lifecycle/") ? x.deps.fetchFn(u, i) : new Response(JSON.stringify({ sub: SUB, preferred_username: "alice" })))) as unknown as typeof fetch } as Deps;
     const cb = new Request("https://meowsenger.test/auth/callback?code=c&state=st", { headers: { Cookie: "__Host-mw_txn=" + encodeURIComponent(JSON.stringify({ state: "st", nonce: "n", codeVerifier: "v" })) } });
-    expect((await handleCallback(cb, env, d)).status).toBe(302);
-    const cookie = /__Host-mw_session=([^;]+)/.exec((await handleCallback(cb, env, d)).headers.get("Set-Cookie") ?? "")![1]!;
+    const ok = await handleCallback(cb, env, d);
+    expect(ok.status).toBe(302);
+    const cookie = /__Host-mw_session=([^;]+)/.exec(ok.headers.get("Set-Cookie") ?? "")![1]!;
     const out = await handle(new Request("https://meowsenger.test/auth/logout", { method: "POST", headers: { Origin: "https://meowsenger.test", Cookie: `__Host-mw_session=${cookie}` } }), env, d);
     expect(out.status).toBe(200);
-    await scheduledLifecycle(env, d, 12 * 300_000);
+    expect(x.rows("SELECT 1 FROM sessions")).toEqual([]);
+    expect(x.rows("SELECT session_id, sent_at FROM rp_logout_outbox")).toHaveLength(1); // the report is always queued
+    await scheduledLifecycle(env, d, 5 * 300_000);
+    expect(x.auth.calls.sessions).toBe(1); // ...and sent by the always-on part of the cron
     expect((await handle(logoutReq("x"), env, d)).status).toBe(404);
     expect((await handle(eventReq("x"), env, d)).status).toBe(404);
-    expect(seen.length).toBeGreaterThan(3); // the spy really saw the login and logout statements
-    expect(seen.filter((q) => /erased_subjects|lifecycle_/.test(q))).toEqual([]);
+    // no job runner and no health ping while the receiver is off
+    expect(x.w.doCalls).toEqual([]);
+    expect(x.auth.healthSeen).toEqual([]);
   });
 });
 
@@ -182,15 +128,20 @@ describe("logout (one device / sign out everywhere)", () => {
     expect(x.w.doCalls).toEqual([`inbox.closeSessions:inbox:${SUB}`, `conv.revalidateUser:c1`, `conv.revalidateUser:c2`]);
     expect(x.rows("SELECT done_at FROM lifecycle_jobs")[0]!.done_at).not.toBeNull();
   });
-  it("a DO failure leaves the job open and the cron resumes from the saved cursor (the request is still 200)", async () => {
+  it("a DO failure on one chat becomes a per-chat item with backoff; later chats progress; the cron retries it when due", async () => {
     const x = world();
-    x.seedChat("c1", "group", [[SUB, "owner", 1]]); x.seedChat("c2", "group", [[SUB, "owner", 1]]);
+    x.seedChat("c1", "group", [[SUB, "owner", 1]]); x.seedChat("c2", "group", [[SUB, "owner", 1]]); x.seedChat("c3", "group", [[SUB, "owner", 1]]);
     x.w.doFailAt = 3; // inbox ok, c1 ok, c2 throws
     expect((await x.send(logoutReq(await x.token("logout", SUB)))).status).toBe(200);
-    const open = x.rows("SELECT cursor, attempts, done_at FROM lifecycle_jobs")[0]!;
-    expect(open).toMatchObject({ cursor: "c1", attempts: 1, done_at: null });
+    expect(x.rows("SELECT chat_id, op, attempts, category, dead_at FROM lifecycle_job_items")).toEqual([{ chat_id: "c2", op: "revalidate", attempts: 1, category: "do_call", dead_at: null }]);
+    expect(x.w.doCalls).toContain("conv.revalidateUser:c3"); // c3 was not blocked by c2
+    expect(x.rows("SELECT done_at FROM lifecycle_jobs")[0]!.done_at).toBeNull();
+    await scheduledLifecycle(x.env, x.deps, T0); // backoff (5 min) not elapsed: nothing is retried
+    expect(x.w.doCalls.filter((c) => c === "conv.revalidateUser:c2")).toHaveLength(0);
+    x.w.now += 6 * 60_000;
     await scheduledLifecycle(x.env, x.deps, T0);
     expect(x.rows("SELECT done_at FROM lifecycle_jobs")[0]!.done_at).not.toBeNull();
+    expect(x.rows("SELECT 1 FROM lifecycle_job_items")).toEqual([]);
     expect(x.w.doCalls.filter((c) => c === "conv.revalidateUser:c1")).toHaveLength(1); // no redo of finished work
   });
   it("after a purge the logout creates NO revoke job (order independence) but is still a 200", async () => {
@@ -238,19 +189,19 @@ describe("purge", () => {
   it("a purge landing between the login's check and its insert still wins (SQL guard on the session insert)", async () => {
     const x = world();
     await x.send(eventReq(await x.token("purge", SUB)));
-    await expect(createSession(x.db, { id: "raw", userId: SUB, accessExp: 0, now: T0, guardErased: true })).rejects.toBeInstanceOf(AccountDeletedError);
+    await expect(createSession(x.db, { id: "raw", userId: SUB, accessExp: 0, now: T0 })).rejects.toBeInstanceOf(AccountDeletedError);
     expect(x.rows("SELECT 1 FROM sessions")).toEqual([]);
-    // control: without the guard the very same insert succeeds, so the guard is what holds the line
-    await createSession(x.db, { id: "raw", userId: SUB, accessExp: 0, now: T0 });
+    // control: for a sub that is NOT erased the very same insert succeeds, so the guard is what holds the line
+    await createSession(x.db, { id: "raw", userId: BOB, accessExp: 0, now: T0 });
     expect(x.rows("SELECT 1 FROM sessions")).toHaveLength(1);
   });
   it("the callback's upsert guard also refuses to recreate an erased user row", async () => {
     const x = world();
     await x.send(eventReq(await x.token("purge", SUB)));
     const { upsertUser } = await import("./users");
-    await upsertUser(x.db, { sub: SUB, preferred_username: "alice" }, T0, true);
+    await upsertUser(x.db, { sub: SUB, preferred_username: "alice" }, T0);
     expect(x.rows("SELECT 1 FROM users")).toEqual([]);
-    await upsertUser(x.db, { sub: BOB, preferred_username: "bob" }, T0, true);
+    await upsertUser(x.db, { sub: BOB, preferred_username: "bob" }, T0);
     expect(x.rows("SELECT id FROM users").map((r) => r.id)).toEqual([BOB]);
   });
 
@@ -331,7 +282,7 @@ describe("purge", () => {
 });
 
 describe("reconciliation", () => {
-  const seedUsers = (x: ReturnType<typeof world>, ids: string[]) => ids.forEach((i) => x.seedUser(i));
+  const seedUsers = (x: World, ids: string[]) => ids.forEach((i) => x.seedUser(i));
   it("flag off: no fetch, no write", async () => {
     const x = world();
     seedUsers(x, [SUB]);
@@ -343,7 +294,7 @@ describe("reconciliation", () => {
     const log = vi.spyOn(console, "log").mockImplementation(() => {});
     seedUsers(x, [SUB, BOB]); x.w.statusBody = { gone: [SUB] };
     await reconcile(x.env, x.deps);
-    expect(log.mock.calls.flat()).toContain("reconcile_dry checked=2 gone=1 resurrected=0");
+    expect(log.mock.calls.flat()).toContain("reconcile_dry checked=2 gone=1");
     expect(x.rows("SELECT 1 FROM users")).toHaveLength(2);
     expect(x.rows("SELECT 1 FROM erased_subjects")).toEqual([]);
     expect(x.rows("SELECT 1 FROM lifecycle_jobs")).toEqual([]);
@@ -385,15 +336,12 @@ describe("reconciliation", () => {
     await reconcile(x.env, x.deps);
     expect(x.rows("SELECT sub FROM erased_subjects").map((r) => r.sub)).toEqual([SUB]);
   });
-  it("a resurrected users/sessions/membership row of an erased sub is purged again (restore repair)", async () => {
+  it("the historical scan no longer repairs resurrected rows (moved to the restore gate): an erased sub's back rows stay until the gate runs", async () => {
     const x = world({ LIFECYCLE_RECONCILE: "1" });
     await x.send(eventReq(await x.token("purge", SUB)));
-    x.seedUser(SUB); x.seedSession("back", SUB, T0); x.seedChat("c", "group", [[SUB, "member", 1], [BOB, "owner", 1]]); // a restored backup brings them back
+    x.seedUser(SUB); x.seedSession("back", SUB, T0);
     await reconcile(x.env, x.deps);
-    expect(x.rows("SELECT 1 FROM users WHERE id = ?", SUB)).toEqual([]);
-    expect(x.rows("SELECT 1 FROM sessions WHERE user_id = ?", SUB)).toEqual([]);
-    await drain(x, 3);
-    expect(x.rows("SELECT 1 FROM chat_members WHERE user_id = ?", SUB)).toEqual([]);
+    expect(x.rows("SELECT 1 FROM sessions WHERE user_id = ?", SUB)).toHaveLength(1);
   });
   it("restore-from-old-backup cannot regain access: erased_subjects wiped by the restore is rebuilt from Auth's answer", async () => {
     const x = world({ LIFECYCLE_RECONCILE: "1" });
@@ -415,10 +363,14 @@ describe("reconciliation", () => {
     expect(x.rows("SELECT 1 FROM erased_subjects")).toEqual([]);
     expect(x.rows("SELECT 1 FROM lifecycle_jobs")).toEqual([]);
     await scheduledLifecycle(x.env, x.deps, 12 * 300_000);
-    expect(x.w.statusCalls).toBe(1);
+    expect(x.w.statusCalls).toBe(2); // the hourly health ping (receiver on) and the gone scan (reconcile on) are separate calls
+    expect(x.auth.healthSeen).toHaveLength(1);
+    // the cron is split (design 4.2): the gone scan needs only its own flag, the health ping needs the receiver
     const off = world({ LIFECYCLE_RECEIVER: "0", LIFECYCLE_RECONCILE: "1" });
+    seedUsers(off, [SUB]);
     await scheduledLifecycle(off.env, off.deps, 12 * 300_000);
-    expect(off.w.statusCalls).toBe(0);
+    expect(off.w.statusCalls).toBe(1);
+    expect(off.auth.healthSeen).toEqual([]);
   });
 });
 
@@ -451,7 +403,7 @@ describe("fault injection and deterministic replay (seeds 1..50)", () => {
     }
   });
   it("random interleavings of logout, purge and duplicates for one sub end in the same state as 'purge once' (I7)", async () => {
-    const seed = async (x: ReturnType<typeof world>) => {
+    const seed = async (x: World) => {
       x.seedUser(SUB); x.seedUser(BOB); x.seedSession("s", SUB, T0); x.seedChat("g", "group", [[SUB, "owner", 1], [BOB, "member", 2]], SUB);
     };
     const once = world(); await seed(once);

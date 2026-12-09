@@ -1,6 +1,7 @@
 import type { DbClient } from "./types";
 import { getRole } from "./chats";
 import { randomId } from "./security";
+import { insertGuardedMember } from "./erased";
 
 /**
  * Slice 7 — invite codes. One active code per chat, stored on `chats.invite_code`
@@ -120,9 +121,8 @@ export async function joinByInvite(
   if (!row || Number(row.invite_enabled ?? 0) !== 1) return { ok: false, error: "bad_invite" };
   const chatId = String(row.id);
   if ((await getRole(db, chatId, userId)) != null) return { ok: true, chatId, joined: false };
-  await db.run(
-    "INSERT OR IGNORE INTO chat_members (chat_id, user_id, role, unread_count, last_read_at, joined_at) VALUES (?, ?, 'member', 0, NULL, ?)",
-    [chatId, userId, now],
-  );
+  const ins = await insertGuardedMember(db, chatId, userId, now);
+  if (ins === "erased") return { ok: false, error: "account_deleted" };
+  if (ins === "no_chat") return { ok: false, error: "bad_invite" };
   return { ok: true, chatId, joined: true };
 }

@@ -34,7 +34,7 @@ export class AccountDeletedError extends Error {
 /** `i.id` is the raw cookie value; only its hash is stored. OAuth tokens are never persisted. */
 export async function createSession(
   db: DbClient,
-  i: { id: string; userId: string; accessExp: number; now: number; guardErased?: boolean },
+  i: { id: string; userId: string; accessExp: number; now: number },
 ): Promise<Session> {
   const hash = await sha256hex(i.id);
   const s: Session = {
@@ -43,21 +43,13 @@ export async function createSession(
   // Opportunistic prune of expired rows (idx_sessions_expires); no cron needed.
   await db.run("DELETE FROM sessions WHERE expires_at < ?", [i.now]);
   const cols = [s.id, s.userId, s.accessExp, s.createdAt, s.expiresAt];
-  if (i.guardErased) {
-    // D1 serialises writes, so a purge landing between the login's check and this insert still wins: 0 rows.
-    const n = await db.run(
-      `INSERT INTO sessions (id, user_id, access_token, refresh_token, access_exp, created_at, expires_at)
-       SELECT ?, ?, '', NULL, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM erased_subjects WHERE sub = ?)`,
-      [...cols, s.userId],
-    );
-    if (n === 0) throw new AccountDeletedError();
-    return s;
-  }
-  await db.run(
+  // Unconditional (lifecycle I6). D1 serialises writes, so a purge landing between the login's check and this insert still wins: 0 rows.
+  const n = await db.run(
     `INSERT INTO sessions (id, user_id, access_token, refresh_token, access_exp, created_at, expires_at)
-     VALUES (?, ?, '', NULL, ?, ?, ?)`,
-    cols,
+     SELECT ?, ?, '', NULL, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM erased_subjects WHERE sub = ?)`,
+    [...cols, s.userId],
   );
+  if (n === 0) throw new AccountDeletedError();
   return s;
 }
 
@@ -105,6 +97,23 @@ export async function deleteSession(db: DbClient, cookie: string): Promise<void>
   const hash = await sha256hex(cookie);
   await db.run("DELETE FROM sessions WHERE id = ?", [hash]);
   if (!HASH_SHAPE.test(cookie)) await db.run("DELETE FROM sessions WHERE id = ?", [cookie]);
+}
+
+/**
+ * Local sign-out of ONE device, always (lifecycle 4.1): the session delete and the report to Auth's session
+ * revocation list are ONE batch. The outbox row is written only when a session row exists, so unauthenticated
+ * cookie spam cannot grow the table. Auth never sees a plain local logout otherwise (F3).
+ */
+export async function localLogout(db: DbClient, cookie: string, now: number): Promise<void> {
+  if (!cookie) return;
+  const hash = await sha256hex(cookie);
+  const legacy = HASH_SHAPE.test(cookie) ? hash : cookie;
+  const stmts = [
+    { sql: "INSERT OR IGNORE INTO rp_logout_outbox (session_id, revoked_at) SELECT ?, ? WHERE EXISTS (SELECT 1 FROM sessions WHERE id IN (?, ?))", params: [hash, now, hash, legacy] },
+    { sql: "DELETE FROM sessions WHERE id IN (?, ?)", params: [hash, legacy] },
+  ];
+  if (db.batch) await db.batch(stmts);
+  else for (const st of stmts) await db.run(st.sql, st.params);
 }
 
 /** __Host- cookie: httpOnly, Secure, SameSite=Lax, Path=/, no Domain (host-scoped). */
