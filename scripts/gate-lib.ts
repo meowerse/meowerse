@@ -41,8 +41,8 @@ export const STAGES: Stage[] = [
 
 /** Bump when the gate's own semantics change (stages, verdict rules, hash rules): older ledger entries stop being reusable. */
 export const GATE_VERSION = 5;
-/** Exit codes: 0 pass (or reused green), 1 stage failed, 2 usage error, 3 INVALID (tree dirty at start or changed during the run). */
-export const EXIT = { pass: 0, fail: 1, usage: 2, invalid: 3 } as const;
+/** Exit codes: 0 pass (or reused green), 1 stage failed, 2 usage error, 3 INVALID (tree dirty at start or changed during the run), 4 timed out waiting for another gate's lock. */
+export const EXIT = { pass: 0, fail: 1, usage: 2, invalid: 3, lock: 4 } as const;
 
 export type Verdict = "pass" | "fail" | "invalid";
 /** The toolchain a result is only valid for; part of the reuse key. */
@@ -60,8 +60,22 @@ export type Entry = {
   sha?: string;
   ts?: string;
   stages?: StageRecord[];
+  /** Set by --verify-reuse: "unsound" means a fresh run of `verifyStage` failed on a hash that had a recorded green. */
+  verifyReuse?: "verified" | "unsound";
+  verifyStage?: string;
   [k: string]: unknown;
 };
+
+/** Pure: `stage\0hash` keys that a --verify-reuse run proved unsound. Such a hash is never reusable again, and no green that executed or reused it counts as a duplicate. */
+export function unsoundKeys(ledger: Entry[]): Set<string> {
+  const out = new Set<string>();
+  for (const e of ledger) {
+    if (e.verifyReuse !== "unsound") continue;
+    for (const s of e.stages ?? []) if (s.name === e.verifyStage && s.hash) out.add(`${s.name}\0${s.hash}`);
+  }
+  return out;
+}
+const touchesUnsound = (e: Entry, bad: Set<string>) => (e.stages ?? []).some((s) => s.hash && bad.has(`${s.name}\0${s.hash}`));
 
 /** An unresolved Playwright fingerprint proves nothing about the browser, so it never matches (not even another "unresolved"). */
 const pwMatch = (recorded: string | undefined, tc: Toolchain) =>
@@ -70,8 +84,10 @@ const pwMatch = (recorded: string | undefined, tc: Toolchain) =>
 /** Pure: the earlier green full run that makes this run a duplicate, or undefined. A dirty tree never dedupes; gate version, bun, node and playwright must all match. */
 export function findGreen(ledger: Entry[], tree: string, tc: Toolchain, dirty: boolean): Entry | undefined {
   if (dirty) return undefined;
+  const bad = unsoundKeys(ledger);
   return ledger.find(
     (e) =>
+      !touchesUnsound(e, bad) &&
       e.tree === tree &&
       e.gate === tc.gate &&
       e.bun === tc.bun &&
@@ -92,7 +108,7 @@ export function findStageGreen(
   dirty: boolean,
   browser = false,
 ): { entry: Entry; stage: StageRecord } | undefined {
-  if (dirty) return undefined;
+  if (dirty || unsoundKeys(ledger).has(`${stageName}\0${inputHash}`)) return undefined;
   for (let i = ledger.length - 1; i >= 0; i--) {
     const e = ledger[i]!;
     if (e.dirty || !e.full || e.result !== "pass") continue;
@@ -525,6 +541,8 @@ export async function acquireLock(
   writeFileSync(tmp, mine);
   const deadline = Date.now() + (opts.waitMs ?? 1_800_000);
   let announced = false;
+  const dropTmp = () => rmSync(tmp, { force: true });
+  process.on("exit", dropTmp); // a signal while waiting ends in process.exit, which skips the finally below
   try {
     for (;;) {
       try { linkSync(tmp, path); break; } catch (err) { if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err; }
@@ -545,7 +563,8 @@ export async function acquireLock(
       rmSync(aside, { force: true });
     }
   } finally {
-    rmSync(tmp, { force: true });
+    process.off("exit", dropTmp);
+    dropTmp();
   }
   let released = false;
   return () => {

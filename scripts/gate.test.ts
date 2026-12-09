@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   acquireLock,
+  unsoundKeys,
   appendLedger,
   affectedPackages,
   KEYED_ENV,
@@ -137,7 +138,7 @@ test("a green run on a dirty or changed tree is invalid, a failure stays a failu
   expect(verdictOf("pass", true)).toBe("invalid");
   expect(verdictOf("fail", true)).toBe("fail");
   expect(verdictOf("fail", false)).toBe("fail");
-  expect(EXIT).toEqual({ pass: 0, fail: 1, usage: 2, invalid: 3 });
+  expect(EXIT).toEqual({ pass: 0, fail: 1, usage: 2, invalid: 3, lock: 4 });
 });
 
 // Cache / invalidation soundness: mutating package X invalidates X and its transitive dependents,
@@ -504,6 +505,8 @@ function mkFixture(): { dir: string; fx: string; log: string; env: Record<string
       "#!/bin/sh",
       'n=$1',
       'echo "start $n" >> "$GATE_FX_LOG"',
+      // a stage must never start while an earlier (killed) gate's orphan is still running
+      'if [ -e "$GATE_FX_DIR/orphan-$n.pid" ] && kill -0 "$(cat "$GATE_FX_DIR/orphan-$n.pid")" 2>/dev/null; then echo "orphan-alive-at-start $n" >> "$GATE_FX_LOG"; fi',
       'if [ -n "$GATE_FX_SLEEP" ] && [ "$n" = lint ]; then sleep "$GATE_FX_SLEEP"; fi',
       // a hung stage with a grandchild; the grandchild pid is published so the test can prove it is reaped
       'if [ -e "$GATE_FX_DIR/hang-$n" ]; then sleep 600 & echo $! > "$GATE_FX_DIR/orphan-$n.pid"; wait; fi',
@@ -830,7 +833,95 @@ test("--verify-reuse re-executes a reusable stage: agrees when sound, fails loud
     const l = f.ledger().at(-1)!;
     expect(l.result).toBe("fail");
     expect(l.verifyReuse).toBe("unsound");
+    expect(l.verifyStage).toBe("typecheck-selftest");
+
+    // the unsound verdict is acted on: the same tree is no longer a DUPLICATE, and a plain run re-runs (and fails) the stage
+    const again = f.run([]);
+    expect(again.status).not.toBe(EXIT.pass);
+    expect(again.stdout).not.toContain("DUPLICATE");
+    expect(again.stdout).not.toContain("typecheck-selftest: REUSED");
+    // ...and so does every later commit with the same inputs
+    writeFileSync(join(f.dir, "README.md"), "v4\n");
+    git(f.dir, "commit", "-q", "-am", "readme3");
+    const later = f.run([]);
+    expect(later.status).toBe(EXIT.fail);
+    expect(later.stdout).not.toContain("typecheck-selftest: REUSED");
+    // once the stage is green again it passes fresh, still never "REUSED" from the poisoned hash
+    rmSync(join(f.fx, "fail-typecheck-selftest"));
+    writeFileSync(join(f.dir, "README.md"), "v5\n");
+    git(f.dir, "commit", "-q", "-am", "readme4");
+    const fixed = f.run([]);
+    expect(fixed.status).toBe(EXIT.pass);
+    expect(fixed.stdout).not.toContain("typecheck-selftest: REUSED");
   } finally {
     rmFixture(f);
   }
 }, 120_000);
+
+test("unsoundKeys/findGreen/findStageGreen: a hash proven unsound is never reused and poisons the greens that touched it", () => {
+  const good = e({ stages: [{ name: "budget", sec: 1, rc: 0, hash: "H" }], sha: "a" });
+  const reusedIt = e({ stages: [{ name: "budget", sec: 0, rc: 0, hash: "H", reusedFrom: "a" }], sha: "b" });
+  const bad = e({ result: "fail", tree: "T2", verifyReuse: "unsound", verifyStage: "budget", stages: [{ name: "budget", sec: 1, rc: 1, hash: "H" }] });
+  expect(findStageGreen([good], "budget", "H", tc, false)).toBeDefined();
+  expect(findStageGreen([good, bad], "budget", "H", tc, false)).toBeUndefined(); // marker after the green
+  expect(findStageGreen([bad, good], "budget", "H", tc, false)).toBeUndefined(); // order independent
+  expect(findStageGreen([good, bad], "budget", "H2", tc, false)).toBeUndefined(); // (no entry for H2 at all)
+  expect(findStageGreen([good, bad, e({ stages: [{ name: "budget", sec: 1, rc: 0, hash: "G" }] })], "budget", "G", tc, false)).toBeDefined(); // other hashes unaffected
+  expect(findGreen([reusedIt], "T", tc, false)).toBeDefined();
+  expect(findGreen([reusedIt, bad], "T", tc, false)).toBeUndefined(); // green that reused the unsound hash is not a duplicate
+  expect(findGreen([good, bad], "T", tc, false)).toBeUndefined(); // nor one that executed it
+  expect([...unsoundKeys([bad, e({ verifyReuse: "verified", verifyStage: "budget", stages: [{ name: "budget", sec: 1, rc: 0, hash: "Z" }] })])]).toEqual(["budget\0H"]);
+});
+
+test("a gate waiting on a live holder that is then SIGKILLed mid-stage reaps the holder's orphan before running its own stages", async () => {
+  const f = mkFixture();
+  let orphan = 0;
+  let b: ReturnType<typeof Bun.spawn> | undefined;
+  try {
+    writeFileSync(join(f.fx, "hang-lint"), "");
+    const a = Bun.spawn(["bun", GATE, "--only", "lint"], { cwd: f.dir, env: f.env, stdio: ["ignore", "ignore", "ignore"] });
+    const orphanFile = join(f.fx, "orphan-lint.pid");
+    await until(() => existsSync(orphanFile) && existsSync(join(f.dir, ".git", `meowerse-gate-${a.pid}.pids`)));
+    orphan = Number(readFileSync(orphanFile, "utf8"));
+    b = Bun.spawn(["bun", GATE, "--only", "lint"], { cwd: f.dir, env: { ...f.env, MEOWERSE_GATE_LOCK_WAIT_SEC: "60" }, stdout: "pipe", stderr: "pipe" });
+    await until(() => readdirSync(join(f.dir, ".git")).some((n) => n.endsWith(".tmp"))); // B is parked in the lock wait loop
+    await sleepMs(500);
+    rmSync(join(f.fx, "hang-lint")); // B's own stage must not hang
+    a.kill("SIGKILL"); // exact pid; the orphan group outlives it
+    await a.exited;
+    expect(await b.exited).toBe(0);
+    expect(await new Response(b.stderr).text()).toContain("reaped stale stage process group");
+    expect(pidAlive(orphan)).toBe(false);
+    expect(logLines(f)).not.toContain("orphan-alive-at-start lint"); // dead before B's stage started
+    expect(logLines(f).filter((l) => l === "start lint").length).toBe(2);
+  } finally {
+    if (orphan && pidAlive(orphan)) process.kill(orphan, "SIGKILL");
+    rmFixture(f);
+  }
+}, 60_000);
+
+test("lock wait: timeout exits 4 (not a stage failure); a signal while waiting leaves no temp file", async () => {
+  const f = mkFixture();
+  let orphan = 0;
+  try {
+    writeFileSync(join(f.fx, "hang-lint"), "");
+    const a = Bun.spawn(["bun", GATE, "--only", "lint"], { cwd: f.dir, env: f.env, stdio: ["ignore", "ignore", "ignore"] });
+    const orphanFile = join(f.fx, "orphan-lint.pid");
+    await until(() => existsSync(orphanFile));
+    orphan = Number(readFileSync(orphanFile, "utf8"));
+    const r = f.run(["--only", "lint"], { MEOWERSE_GATE_LOCK_WAIT_SEC: "1" });
+    expect(r.status).toBe(EXIT.lock);
+    expect(r.stderr).toContain("timed out waiting for gate lock");
+    expect(f.ledger()).toEqual([]);
+    const b = Bun.spawn(["bun", GATE, "--only", "lint"], { cwd: f.dir, env: { ...f.env, MEOWERSE_GATE_LOCK_WAIT_SEC: "60" }, stdio: ["ignore", "ignore", "ignore"] });
+    await until(() => readdirSync(join(f.dir, ".git")).some((n) => n.endsWith(".tmp")));
+    b.kill("SIGTERM");
+    await b.exited;
+    expect(readdirSync(join(f.dir, ".git")).filter((n) => n.endsWith(".tmp"))).toEqual([]);
+    a.kill("SIGKILL");
+    await a.exited;
+  } finally {
+    if (orphan && pidAlive(orphan)) process.kill(orphan, "SIGKILL");
+    rmFixture(f);
+  }
+}, 60_000);

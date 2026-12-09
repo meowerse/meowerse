@@ -181,10 +181,21 @@ if (import.meta.main) {
   // One gate per candidate at a time (a clean run: its tree; a dirty run: this worktree), so identical runs neither race on
   // dist/.astro nor both miss the dedupe. Different candidates take different locks and run concurrently. A SIGKILLed holder's lock is stale and broken.
   const lockKey = out(["git", "status", "--porcelain"]) !== "" ? `dirty:${root}` : `tree:${out(["git", "rev-parse", "HEAD^{tree}"])}`;
-  const releaseLock = await acquireLock(join(gitCommon, `meowerse-gate-${createHash("sha256").update(lockKey).digest("hex").slice(0, 16)}.lock`), {
-    onWait: (pid) => console.error(`gate: another gate (pid ${pid}) is running this candidate; waiting for it`),
-  });
+  const lockWaitSec = Number(process.env.MEOWERSE_GATE_LOCK_WAIT_SEC) || 1800;
+  let releaseLock: () => void;
+  try {
+    releaseLock = await acquireLock(join(gitCommon, `meowerse-gate-${createHash("sha256").update(lockKey).digest("hex").slice(0, 16)}.lock`), {
+      waitMs: lockWaitSec * 1000,
+      onWait: (pid) => console.error(`gate: another gate (pid ${pid}) is running this candidate; waiting for it`),
+    });
+  } catch (err) {
+    console.error(`gate: ${(err as Error).message}`);
+    process.exit(EXIT.lock);
+  }
   process.on("exit", releaseLock);
+  // the holder we waited on (or a stale lock we broke) may have been SIGKILLed mid-stage: its orphaned stage groups must be gone before we build
+  const lateReaped = await reapStale(gitCommon);
+  if (lateReaped.length) console.error(`gate: reaped stale stage process group(s) left by a dead gate: ${lateReaped.join(", ")}`);
   const ledgerPath = join(gitCommon, "meowerse-gate-ledger.jsonl");
   const ledger: Entry[] = existsSync(ledgerPath) ? parseLedger(readFileSync(ledgerPath, "utf8")) : [];
   const fileCache = new Map<string, Uint8Array | string>();
@@ -238,6 +249,7 @@ if (import.meta.main) {
   let stageResult: "pass" | "fail" = "pass";
   const t0 = Date.now();
   let verifyOutcome: "verified" | "unsound" | undefined;
+  let verifySampleName: string | undefined;
 
   const pre = preflight();
   if (pre) {
@@ -294,7 +306,7 @@ if (import.meta.main) {
       process.exit(EXIT.usage);
     }
     const verifyHit = verifySample ? reusedHits.get(verifySample) : undefined;
-    if (verifySample) reusedHits.delete(verifySample);
+    if (verifySample) { reusedHits.delete(verifySample); verifySampleName = verifySample; }
 
     const rest: Stage[] = selectedStages
       .filter((s) => s.name !== "install")
@@ -396,7 +408,7 @@ if (import.meta.main) {
     result,
     total_sec: Math.round((Date.now() - t0) / 100) / 10,
     stages,
-    ...(verifyOutcome ? { verifyReuse: verifyOutcome } : {}),
+    ...(verifyOutcome ? { verifyReuse: verifyOutcome, verifyStage: verifySampleName } : {}),
   };
   appendLedger(ledgerPath, entry);
   const reusedCount = stages.filter((s) => s.reusedFrom).length;
