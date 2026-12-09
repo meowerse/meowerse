@@ -4,7 +4,31 @@ Auth tells registered relying parties when sessions end (OIDC back-channel logou
 (RISC account-purged). Everything is behind `LIFECYCLE_EVENTS` (wrangler var, default `"0"`). Spec:
 `meowverse-design/2026-11-26-wp3-account-lifecycle-spec.md`.
 
+## Always on (no flag): checkpoint, tombstone, read/report endpoints
+
+Design: `meowverse-design/2026-12-09-lifecycle-completion-design.md` (§2.1, §3, §5). Independent of `LIFECYCLE_EVENTS`:
+
+* **Checkpoint** `account_revocations(account_id, revoked_before)`: written in the SAME batch as every account-wide revocation
+  (password change, sign-out-everywhere / "not me", deletion). `revoked_before` = the event `toe`, monotone (`MAX`). A receiver
+  treats a session created at or before `(revoked_before + 60 s)` as revoked (the 60 s is a deliberate skew allowance: a session
+  minted within 60 s after a revocation is also killed; one minted later stays valid). Pruned after 8 days (a Meowsenger session lives 7).
+* **Tombstone** `account_tombstones`: written on EVERY deletion (it used to need the flag). Kept 400 days.
+* **`POST /lifecycle/subject-status`** (extended, backward compatible) answers `gone`, `deleted_at`, `revoked_before`,
+  `revoked_sessions`; **`POST /lifecycle/session-revocations`** stores a client's locally revoked session ids (idempotent, 204, 8 d).
+  Both authenticate a confidential, first-party, system-owned, live client with a `lifecycle_recipients` row in ANY status
+  (`pending`, `verified` or `disabled`), so disabling a recipient (the rollback below) never disables restore protection. The
+  exact request/response contract is code: `packages/auth-shared/src/lifecycle-status.ts` (+ its test). Rate limits per client per hour:
+  30 default, 120 for `"purpose":"restore"` bodies, 600 for session reports.
+* **Restore protection exists only once the Meowsenger client has a recipient row** (section "Register a recipient").
+
 ## Deploy order (production runs with SKIP_MIGRATIONS=1)
+
+0. **Checkpoint DDL FIRST** (new): `turso db shell <db> < workers/auth/schema-lifecycle-checkpoint.sql` (additive, idempotent, creates
+   `account_revocations` and `rp_session_revocations`). Then the file's STOP CHECK 1: the `sqlite_master` query for
+   `account_revocations`, `rp_session_revocations`, `account_tombstones` must return 3 rows. **If it does not, STOP and do not deploy**:
+   password change, sign-out-everywhere and account deletion write the checkpoint unconditionally and would fail. After the deploy
+   run STOP CHECK 2 (`{"subs":[]}` to `/lifecycle/subject-status` as the Meowsenger client returns 200). Rollback = previous app
+   version; the tables stay.
 
 The new code READS `refresh_tokens.revoked_at` on every refresh, even with the flag off. Apply the one-shot DDL
 BEFORE deploying (the full statement list is the PROD ONE-SHOT comment in `workers/auth/src/db.ts`):
@@ -19,6 +43,9 @@ BEFORE deploying (the full statement list is the PROD ONE-SHOT comment in `worke
    not, stop: every refresh would fail.
 4. Deploy the worker (flag still `"0"`). Cron `*/5 * * * *` is a no-op while the flag is off.
 5. Only the owner flips `LIFECYCLE_EVENTS` to `"1"` (after the Meowsenger receiver ships).
+
+Flag semantics: `LIFECYCLE_EVENTS="0"` stops enqueue, delivery, verification and outbox alerts ONLY. It never stops the checkpoint,
+the tombstone or `/lifecycle/*`. There is no other Auth flag in this change; no default changed.
 
 ## Register a recipient (spec 4.3)
 
@@ -48,17 +75,47 @@ SELECT event_id, attempts, last_status, last_error, next_attempt_at FROM lifecyc
 ```sql
 -- requeue a dead row (new 7-day window)
 UPDATE lifecycle_outbox SET state='pending', attempts=0, next_attempt_at=unixepoch(), deadline_at=unixepoch()+604800, alerted_at=NULL, escalated_at=NULL WHERE event_id='<id>' AND state='dead';
--- stop sending to a recipient
+-- stop sending to a recipient (events only: the recipient can still call /lifecycle/*, by design)
 UPDATE lifecycle_recipients SET status='disabled' WHERE client_id='<client_id>';
 ```
 
 NEVER `DELETE FROM lifecycle_outbox`: a pending or dead row is the only record that a deletion still has to reach a
 recipient. Delivered rows are removed by housekeeping after 30 days; dead rows are kept.
 
+## Auth database restore (Turso PITR) — break-glass merge
+
+A point-in-time restore must not bring back what happened after the restore point R: deleted accounts, revoked sessions and
+tokens, changed passwords, unlinked Telegram, revoked consents, rotated client secrets.
+
+1. **Verify assumption A1 first** (turso CLI): a PITR restore creates a NEW database from a point in time and leaves the source
+   readable. If it does not, see "Residual" below.
+2. Restore into a FORK. Do NOT point the worker at it yet. The source stays untouched and read-only.
+3. Dry run (writes nothing; prints counts per row type, never an account id; exit code is non-zero if any deletion is blocked):
+   ```
+   SOURCE_AUTH_TOKEN=... FORK_AUTH_TOKEN=... bun workers/auth/scripts/restore-merge.ts \
+     --source <source url> --fork <fork url> --since <R, epoch seconds> --counts-out counts.json
+   ```
+   Read the counts. `replay_blocked` > 0 means a deleted account still owns an ACTIVE OAuth client in the source: resolve that
+   (soft-delete the client in the source) and re-run the dry run. A blocked deletion is never skipped silently.
+4. Apply (refuses without the dry-run `counts.json` for the SAME source, fork and R, and when a fresh plan no longer matches it):
+   ```
+   ... restore-merge.ts --source <source url> --fork <fork url> --since <R> --apply --counts counts.json
+   ```
+   Source wins for security state only; the fork stays the data-recovery copy. A replayed deletion runs the exact deletion
+   batch (audit `account.delete_replayed`) and re-enqueues the `purge` event, which receivers handle idempotently. Re-running after
+   a partial apply needs a new dry run; re-running a finished merge changes nothing.
+5. Cut over by changing the worker's DB secrets to the fork. Then restore the Meowsenger side per its section below.
+
+**Residual (owner decision Q1, accepted 2026-12-09):** if the source database is unreadable or destroyed, nothing outside Turso
+records deletions or revocations made after R. They can come back in Auth. The only fallback is Meowsenger's `erased_subjects`
+(deletions only, 90 days, delivered events only), which still refuses erased subjects. Treat a lost source as an incident:
+re-delete known deleted accounts from support records and force a global sign-out.
+
 ## Alerts
 
 `OPS_ALERT_CHAT_ID` (Telegram) receives: undelivered > 24 h (once), dead (escalation repeats daily), receiver health
-reports. Without it alerts are log lines (`lifecycle_alert ...`). No subject ids appear in alert text.
+reports, and (new) once a day when a receiver reports parked jobs / dead items (counts and categories only, `lifecycle_alert receiver_parked`).
+Without it alerts are log lines (`lifecycle_alert ...`). No subject ids appear in alert text.
 
 # Meowsenger receiver (consumer) — operator runbook
 
