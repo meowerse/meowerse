@@ -73,7 +73,10 @@ export async function createOrGetDirect(
     if (!mine) {
       const ins = await insertGuardedMember(db, chatId, me, now);
       if (ins === "erased") throw new UserErasedError();
-      if (ins === "no_chat" && !retried) return createOrGetDirect(db, me, other, now, true); // the chat was wiped meanwhile
+      if (ins === "no_chat") { // the chat was wiped meanwhile: retry once (creates a fresh one), never hand back a deleted id
+        if (!retried) return createOrGetDirect(db, me, other, now, true);
+        throw new UserErasedError();
+      }
     }
     return { id: chatId, created: false };
   }

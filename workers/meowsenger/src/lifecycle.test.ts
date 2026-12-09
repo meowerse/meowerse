@@ -219,6 +219,7 @@ describe("purge", () => {
   it("phases B-D reach the end state: ownership transfer, tombstone vs wipe, summary columns", async () => {
     const x = populated();
     await x.send(eventReq(await x.token("purge", SUB)));
+    await drain(x, 3); // the inline run has a subrequest budget: D1 queries count, so a big purge finishes on the cron
     expect(x.rows("SELECT * FROM chat_members WHERE user_id = ?", SUB)).toEqual([]);
     expect(x.rows("SELECT user_id, role FROM chat_members WHERE chat_id = 'g_owned' ORDER BY user_id")).toEqual([{ user_id: BOB, role: "owner" }, { user_id: CAROL, role: "member" }]);
     expect(x.rows("SELECT id FROM chats ORDER BY id").map((r) => r.id)).toEqual(["dm", "g_owned", "left_room"]);
@@ -234,6 +235,7 @@ describe("purge", () => {
     const x = populated();
     const tok = await x.token("purge", SUB);
     await x.send(eventReq(tok));
+    await drain(x, 3);
     const before = x.snapshot();
     const calls = x.w.doCalls.length;
     await x.send(eventReq(tok)); // duplicate jti
@@ -262,6 +264,7 @@ describe("purge", () => {
   it("an open orphan job does not run while its flag is off (flag flipped back)", async () => {
     const x = populated({ LIFECYCLE_ORPHAN_CLEANUP: "1" });
     await x.send(eventReq(await x.token("purge", SUB)));
+    await drain(x, 3);
     x.sql.exec("UPDATE lifecycle_jobs SET done_at = NULL, cursor = '' WHERE kind = 'orphan'");
     const env = { ...x.env, LIFECYCLE_ORPHAN_CLEANUP: "0" } as Env;
     const n = x.w.doCalls.length;

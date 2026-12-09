@@ -31,13 +31,18 @@ const OUTBOX_TTL_MS = 8 * DAY;
 const OUTBOX_BATCH = 100;
 /** Restore gate: Auth pages per cron run, and the lowered job budget while the gate is closed (see the PR body: subrequest limit). */
 const GATE_PAGES = 6;
-const GATE_JOB_BUDGET = 10;
+const GATE_JOB_BUDGET = 15;
 const GATE_CACHE_MS = 30_000;
 const GATE_SKEW_S = 60;
 const HEX64 = /^[0-9a-f]{64}$/;
-/** DO calls one request / one cron run may spend (free-plan subrequest limits, spec E9). */
-const INLINE_BUDGET = 15;
-const CRON_BUDGET = 20;
+/**
+ * Budget units one request / one cron run may spend, per Workers Free 50 subrequests (spec E9). A unit is one D1 query
+ * (counted by the wrapper in runJobs) or one DO call; the cron also spends about 4 on prune + outbox and up to 14 hourly.
+ */
+const INLINE_BUDGET = 35;
+const CRON_BUDGET = 30;
+/** Budget units a per-chat step may cost (about 5 D1 queries plus its DO call): a step only starts with this much left. */
+const CHAT_COST = 6;
 const RECONCILE_BATCH = 100;
 
 export const receiverOn = (env: Env): boolean => env.LIFECYCLE_RECEIVER === "1";
@@ -180,13 +185,26 @@ type Cat = "do_call" | "d1" | "lease_lost" | "auth_unavailable" | "auth_rejected
 type Op = "revalidate" | "erase" | "wipe" | "orphan";
 /** A step result: done, more to do later, or only dead items remain (the job is parked). */
 type StepResult = boolean | "parked";
-const spend = (c: Ctx): boolean => c.budget.left > 0 && (c.budget.left--, true);
+const spend = (c: Ctx, need = 3): boolean => c.budget.left >= need && (c.budget.left--, true);
+/** Counts every D1 query against the budget (a step starts only when `need` units remain, so it cannot overshoot far). */
+function counted(db: DbClient, b: { left: number }): DbClient {
+  return {
+    all: (q, p) => (b.left--, db.all(q, p)), first: (q, p) => (b.left--, db.first(q, p)), run: (q, p) => (b.left--, db.run(q, p)),
+    batch: (st) => (b.left--, db.batch!(st)),
+  };
+}
 
 /** Failure category carried to the health report. Never the error text (I8). */
 class Tagged extends Error { constructor(readonly cat: Cat) { super(cat); this.name = "Tagged"; } }
 async function tag<T>(cat: Cat, fn: () => Promise<T>): Promise<T> {
-  try { return await fn(); } catch (e) { throw e instanceof Tagged || (e as Error)?.message === "lease_lost" ? e : new Tagged(cat); }
+  try { return await fn(); } catch (e) {
+    if (isLimit(e)) throw new BudgetExhausted();
+    throw e instanceof Tagged || e instanceof BudgetExhausted || (e as Error)?.message === "lease_lost" ? e : new Tagged(cat);
+  }
 }
+/** The runtime refused a subrequest: the run is out of budget, which is NOT a failed attempt (never counts toward parking). */
+class BudgetExhausted extends Error { constructor() { super("budget_exhausted"); } }
+const isLimit = (e: unknown): boolean => /too many subrequests/i.test(String((e as Error)?.message ?? e));
 const catOf = (e: unknown): Cat => (e instanceof Tagged ? e.cat : (e as Error)?.message === "lease_lost" ? "lease_lost" : "other");
 const backoffMs = (attempts: number): number => Math.min(BACKOFF_BASE_MS * 2 ** Math.max(0, attempts - 1), BACKOFF_CAP_MS);
 
@@ -205,7 +223,7 @@ async function claim(c: Ctx, limit: number, onlyId?: string): Promise<Job[]> {
 /** Persist progress; 0 rows = the lease was lost, so stop (another run owns the job now). */
 async function save(c: Ctx, j: Job, phase: string, cursor: string | null): Promise<void> {
   j.phase = phase; j.cursor = cursor;
-  const n = await tag("d1", () => c.db.run("UPDATE lifecycle_jobs SET phase = ?, cursor = ?, updated_at = ? WHERE id = ? AND lease_owner = ?", [phase, cursor, c.deps.now(), j.id, c.owner]));
+  const n = await tag("d1", () => c.db.run("UPDATE lifecycle_jobs SET phase = ?, cursor = ?, attempts = 0, updated_at = ? WHERE id = ? AND lease_owner = ?", [phase, cursor, c.deps.now(), j.id, c.owner]));
   if (n === 0) throw new Error("lease_lost");
 }
 
@@ -227,7 +245,8 @@ async function attempt(c: Ctx, j: Job, op: Op, chatId: string, prev: number, cle
     await runOp(c, j, op, chatId);
     if (clear) await tag("d1", () => c.db.run("DELETE FROM lifecycle_job_items WHERE job_id = ? AND chat_id = ? AND op = ?", [j.id, chatId, op]));
   } catch (e) {
-    if (catOf(e) === "lease_lost") throw e;
+    if (isLimit(e)) throw new BudgetExhausted();
+    if (catOf(e) === "lease_lost" || e instanceof BudgetExhausted) throw e;
     await recordFailure(c, j, op, chatId, prev + 1, catOf(e));
   }
 }
@@ -246,10 +265,10 @@ function runOp(c: Ctx, j: Job, op: Op, chatId: string): Promise<void> {
 /** Visit chats in id order from the cursor, one operation each; a failing chat is parked as an item and the sweep moves on. */
 async function sweep(c: Ctx, j: Job, op: Op, page: (cursor: string, limit: number) => Promise<string[]>): Promise<boolean> {
   for (;;) {
-    const ids = await tag("d1", () => page(j.cursor ?? "", Math.max(1, c.budget.left)));
+    const ids = await tag("d1", () => page(j.cursor ?? "", Math.max(1, Math.floor(c.budget.left / CHAT_COST))));
     if (ids.length === 0) return true;
     for (const id of ids) {
-      if (!spend(c)) return false;
+      if (!spend(c, CHAT_COST)) return false;
       await attempt(c, j, op, id, 0, false);
       await save(c, j, j.phase, id);
     }
@@ -260,9 +279,9 @@ const memberChats = (c: Ctx, sub: string) => async (cur: string, limit: number):
 
 /** Run this job's due items (backoff elapsed). clean = no items left; false = live items wait; "parked" = only dead items remain. */
 async function drain(c: Ctx, j: Job): Promise<StepResult> {
-  const due = await tag("d1", () => c.db.all("SELECT chat_id, op, attempts FROM lifecycle_job_items WHERE job_id = ? AND dead_at IS NULL AND next_attempt_at <= ? ORDER BY next_attempt_at LIMIT ?", [j.id, c.deps.now(), Math.max(1, c.budget.left)]));
+  const due = await tag("d1", () => c.db.all("SELECT chat_id, op, attempts FROM lifecycle_job_items WHERE job_id = ? AND dead_at IS NULL AND next_attempt_at <= ? ORDER BY next_attempt_at LIMIT ?", [j.id, c.deps.now(), Math.max(1, Math.floor(c.budget.left / CHAT_COST))]));
   for (const it of due) {
-    if (!spend(c)) return false;
+    if (!spend(c, CHAT_COST)) return false;
     await attempt(c, j, String(it.op) as Op, String(it.chat_id), Number(it.attempts), true);
   }
   const left = await tag("d1", () => c.db.first("SELECT COUNT(*) AS n, COALESCE(SUM(dead_at IS NULL), 0) AS live FROM lifecycle_job_items WHERE job_id = ?", [j.id]));
@@ -382,25 +401,32 @@ async function finish(c: Ctx, j: Job): Promise<void> {
 }
 
 /** Park a job: it leaves the claim set, is reported by the health ping, and resumes only on an operator requeue (runbook). */
-async function park(c: Ctx, j: Job, cat: Cat): Promise<void> {
+async function park(c: Ctx, j: Job): Promise<void> {
+  const dead = await c.db.first("SELECT category FROM lifecycle_job_items WHERE job_id = ? AND dead_at IS NOT NULL ORDER BY dead_at LIMIT 1", [j.id]);
+  const cat = String(dead?.category ?? "other");
   await c.db.run("UPDATE lifecycle_jobs SET parked_at = ?, last_error = ?, lease_owner = NULL, lease_until = NULL, updated_at = ? WHERE id = ? AND lease_owner = ?", [c.deps.now(), cat, c.deps.now(), j.id, c.owner]);
   console.log(`lifecycle_job_parked kind=${j.kind} phase=${j.phase} category=${cat}`);
 }
 
 /** Claim up to 3 jobs (or exactly `onlyId`) and advance each within the DO-call budget. Never throws for one bad job. */
 export async function runJobs(env: Env, deps: Deps, budget: number, onlyId?: string): Promise<void> {
-  const c: Ctx = { env, db: deps.getDb(), deps, budget: { left: budget }, owner: randomId("own_"), orphan: { rooms: 0, rows: 0 } };
+  const b = { left: budget };
+  const c: Ctx = { env, db: counted(deps.getDb(), b), deps, budget: b, owner: randomId("own_"), orphan: { rooms: 0, rows: 0 } };
   for (const j of await claim(c, 3, onlyId)) {
     try {
       const r = j.kind === "revoke" ? await stepRevoke(c, j) : j.kind === "purge" ? await stepPurge(c, j) : j.kind === "orphan" ? await stepOrphan(c, j) : await stepReapply(c, j);
       if (r === true) await finish(c, j);
-      else if (r === "parked") await park(c, j, "other");
+      else if (r === "parked") await park(c, j);
       else await c.db.run("UPDATE lifecycle_jobs SET lease_owner = NULL, lease_until = NULL WHERE id = ? AND lease_owner = ?", [j.id, c.owner]);
     } catch (e) {
       // A job-level error (D1 down, the job's own DO call) backs off through lease_until; claim already skips it until then.
       const attempts = j.attempts + 1;
       const cat = catOf(e);
       if (cat === "lease_lost") continue;
+      if (e instanceof BudgetExhausted) { // out of subrequests: release the lease, no attempt counted
+        await deps.getDb().run("UPDATE lifecycle_jobs SET lease_owner = NULL, lease_until = NULL WHERE id = ? AND lease_owner = ?", [j.id, c.owner]).catch(() => {});
+        break;
+      }
       const dead = attempts >= MAX_ATTEMPTS;
       await c.db.run(
         "UPDATE lifecycle_jobs SET attempts = ?, last_error = ?, lease_owner = NULL, lease_until = ?, parked_at = ? WHERE id = ? AND lease_owner = ?",
@@ -462,7 +488,7 @@ export async function reportHealth(env: Env, deps: Deps): Promise<void> {
   const open = await db.first("SELECT COUNT(*) AS n, MIN(created_at) AS oldest FROM lifecycle_jobs WHERE done_at IS NULL AND parked_at IS NULL");
   const parked = Number((await db.first("SELECT COUNT(*) AS n FROM lifecycle_jobs WHERE done_at IS NULL AND parked_at IS NOT NULL"))?.n ?? 0);
   const cats: Record<string, number> = {};
-  const rows = await db.all("SELECT category AS c, COUNT(*) AS n FROM lifecycle_job_items WHERE dead_at IS NOT NULL GROUP BY category UNION ALL SELECT last_error AS c, COUNT(*) AS n FROM lifecycle_jobs WHERE done_at IS NULL AND parked_at IS NOT NULL GROUP BY last_error");
+  const rows = await db.all("SELECT category AS c, COUNT(*) AS n FROM lifecycle_job_items WHERE dead_at IS NOT NULL GROUP BY category UNION ALL SELECT last_error AS c, COUNT(*) AS n FROM lifecycle_jobs WHERE done_at IS NULL AND parked_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM lifecycle_job_items i WHERE i.job_id = lifecycle_jobs.id AND i.dead_at IS NOT NULL) GROUP BY last_error");
   let dead = 0;
   for (const r of rows) {
     const k = ["do_call", "d1", "lease_lost", "auth_unavailable", "auth_rejected"].includes(String(r.c)) ? String(r.c) : "other";
@@ -502,7 +528,7 @@ export async function sendLogoutOutbox(env: Env, deps: Deps): Promise<void> {
 // ---------------------------------------------------------------------------------------------------------------
 // Restore gate (design 6)
 
-interface GateState { phase: "S" | "P" | "E" | "done"; cursor: string; restored_to: number; armed_at?: number; checked: number; sessions_deleted: number; push_deleted: number; repurged_subs: number; denied_subs: number; failures: number }
+interface GateState { phase: "S" | "P" | "U" | "E" | "done"; cursor: string; restored_to: number; armed_at?: number; checked: number; sessions_deleted: number; push_deleted: number; repurged_subs: number; denied_subs: number; failures: number }
 const gateKey = (id: string): string => "restore_gate:" + id;
 const gateCache = new WeakMap<object, { id: string; until: number }>();
 
@@ -544,7 +570,7 @@ async function gateAsk(env: Env, deps: Deps, subs: string[], sessions: string[])
 }
 
 /**
- * One cron run of the gate: arm check, then up to GATE_PAGES pages of S (sessions), P (push), E (erased resurrection).
+ * One cron run of the gate: arm check, then up to GATE_PAGES pages of S (sessions), P (push), U (users), E (erased resurrection).
  * Each page's deletes and the new state row commit in ONE batch, so progress and effect cannot diverge.
  */
 export async function restoreGateStep(env: Env, deps: Deps, hourly: boolean): Promise<void> {
@@ -556,7 +582,7 @@ export async function restoreGateStep(env: Env, deps: Deps, hourly: boolean): Pr
   let st: GateState;
   try {
     st = JSON.parse(String(row.v)) as GateState;
-    if (!["S", "P", "E", "done"].includes(st.phase) || typeof st.restored_to !== "number" || typeof st.cursor !== "string") throw new Error("bad");
+    if (!["S", "P", "U", "E", "done"].includes(st.phase) || typeof st.restored_to !== "number" || typeof st.cursor !== "string") throw new Error("bad");
     for (const k of ["checked", "sessions_deleted", "push_deleted", "repurged_subs", "denied_subs", "failures"] as const) st[k] = Number(st[k] ?? 0);
   } catch { console.log("restore_gate_bad_state"); return; }
   const now = deps.now();
@@ -581,19 +607,29 @@ export async function restoreGateStep(env: Env, deps: Deps, hourly: boolean): Pr
       const subs = [...new Set(rows.map((r) => String(r.user_id)).filter((s) => SUB_RE.test(s)))];
       const ids = rows.map((r) => String(r.id));
       const a = await gateAsk(env, deps, subs, ids.filter((s) => HEX64.test(s)));
-      if (!a) { st.failures++; return; }
+      if (!a) { st.failures++; await db.run(stateStmt().sql, stateStmt().params); return; }
       const dead = rows.filter((r) => kill({ user: String(r.user_id), created: Number(r.created_at), id: String(r.id) }, a)).map((r) => String(r.id));
       st.checked += rows.length; st.sessions_deleted += dead.length; st.cursor = ids[ids.length - 1]!;
       await db.batch!([...goneStmts(a), ...dead.map((d) => ({ sql: "DELETE FROM sessions WHERE id = ?", params: [d] })), stateStmt()]);
     } else if (st.phase === "P") {
       const rows = await db.all("SELECT endpoint, user_id, created_at FROM push_subscriptions WHERE endpoint > ? ORDER BY endpoint LIMIT 100", [st.cursor]);
-      if (rows.length === 0) { st.phase = "E"; st.cursor = ""; await db.run(stateStmt().sql, stateStmt().params); continue; }
+      if (rows.length === 0) { st.phase = "U"; st.cursor = ""; await db.run(stateStmt().sql, stateStmt().params); continue; }
       const subs = [...new Set(rows.map((r) => String(r.user_id)).filter((s) => SUB_RE.test(s)))];
       const a = await gateAsk(env, deps, subs, []);
-      if (!a) { st.failures++; return; }
+      if (!a) { st.failures++; await db.run(stateStmt().sql, stateStmt().params); return; }
       const dead = rows.filter((r) => kill({ user: String(r.user_id), created: Number(r.created_at) }, a)).map((r) => String(r.endpoint));
       st.push_deleted += dead.length; st.cursor = String(rows[rows.length - 1]!.endpoint);
       await db.batch!([...goneStmts(a), ...dead.map((d) => ({ sql: "DELETE FROM push_subscriptions WHERE endpoint = ?", params: [d] })), stateStmt()]);
+    } else if (st.phase === "U") {
+      // U: the restored `users` table itself. An account deleted after R can have a user row and memberships but no session
+      // or push row, so S and P never name it, and E needs erased_subjects (rolled back). Ask Auth about every user by id.
+      const rows = await db.all("SELECT id FROM users WHERE id > ? ORDER BY id LIMIT 100", [st.cursor]);
+      if (rows.length === 0) { st.phase = "E"; st.cursor = ""; await db.run(stateStmt().sql, stateStmt().params); continue; }
+      const subs = rows.map((r) => String(r.id)).filter((x) => SUB_RE.test(x));
+      const a = subs.length ? await gateAsk(env, deps, subs, []) : { gone: new Set<string>(), deletedAt: {}, revokedBefore: {}, revokedSessions: new Set<string>() };
+      if (!a) { st.failures++; await db.run(stateStmt().sql, stateStmt().params); return; }
+      st.checked += rows.length; st.cursor = String(rows[rows.length - 1]!.id);
+      await db.batch!([...goneStmts(a), stateStmt()]);
     } else {
       // E: an already-approved erasure that reappeared in the restored data is purged again (moved here from reconcile()).
       const back = await db.all(

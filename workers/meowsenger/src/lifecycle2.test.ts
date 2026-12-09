@@ -327,13 +327,14 @@ describe("J1 / J2: per-chat items, backoff, parking", () => {
     expect(x.rows("SELECT attempts, category, dead_at IS NOT NULL AS dead FROM lifecycle_job_items")).toEqual([{ attempts: 14, category: "do_call", dead: 1 }]);
     const job = x.rows("SELECT id, parked_at, done_at FROM lifecycle_jobs")[0]!;
     expect(job.parked_at).not.toBeNull(); expect(job.done_at).toBeNull();
-    expect(logged(l)).toContain("lifecycle_job_parked kind=purge phase=D category=other");
+    expect(logged(l)).toContain("lifecycle_job_parked kind=purge phase=D category=do_call");
     const doCalls = x.w.doCalls.length;
     await runJobs(x.env, x.deps, 20);
     expect(x.w.doCalls.length).toBe(doCalls); // parked: out of the claim set
     // hourly health to Auth
     await scheduledLifecycle(x.env, x.deps, HOUR);
-    expect(x.auth.healthSeen.at(-1)).toMatchObject({ open_jobs: 0, parked_jobs: 1, dead_items: 1, categories: { do_call: 1 } });
+    expect(x.auth.healthSeen.at(-1)).toMatchObject({ open_jobs: 0, parked_jobs: 1, dead_items: 1 });
+    expect(x.auth.healthSeen.at(-1)!.categories).toEqual({ do_call: 1 }); // the parked job is not counted a second time;
     expect(JSON.stringify(x.auth.healthSeen)).not.toMatch(/acct_/);
     // operator requeue (runbook), the DO has recovered
     x.w.doFail = undefined;
@@ -517,7 +518,7 @@ describe("R6 / O1: historical deletions are denied, never content-purged by the 
     x.auth.gone.add(H); // historical (pre-WP3): no tombstone at Auth
     x.env.LIFECYCLE_RESTORE_GATE = "rg_f"; arm(x, "rg_f", T0);
     for (let i = 0; i < 3; i++) await cron(x);
-    expect(gateRow(x, "rg_f")).toMatchObject({ phase: "done", denied_subs: 1, repurged_subs: 0 });
+    expect(gateRow(x, "rg_f")).toMatchObject({ phase: "done", denied_subs: 2, repurged_subs: 0 }); // counted per page that names it (sessions phase, users phase)
     expect(x.rows("SELECT id FROM sessions").map((r) => r.id)).toEqual(["u1"]);
     expect(x.rows("SELECT 1 FROM push_subscriptions")).toEqual([]);
     expect(x.rows("SELECT 1 FROM erased_subjects")).toEqual([]);
@@ -595,6 +596,102 @@ describe("misc guards", () => {
     x.env.LIFECYCLE_RESTORE_GATE = "rg_k"; arm(x, "rg_k", T0);
     await cron(x);
     expect(x.rows("SELECT id FROM sessions")).toEqual([{ id: "c1" }]);
-    expect(gateRow(x, "rg_k")).toMatchObject({ phase: "done", checked: 1, sessions_deleted: 0 });
+    expect(gateRow(x, "rg_k")).toMatchObject({ phase: "done", checked: 2, sessions_deleted: 0 });
+  });
+});
+
+describe("review fixes", () => {
+  it("R1 variant: an account deleted after R with users + membership rows but NO session or push row is re-purged by the users phase", async () => {
+    const x = world({ LIFECYCLE_RECONCILE: "0" });
+    x.seedUser(W); x.seedUser(BOB); // restored data: W's rows are back, nothing in sessions or push_subscriptions
+    x.seedChat("room", "group", [[W, "owner", 1], [BOB, "member", 2]], W);
+    x.auth.deleteAccount(W, S(T0) + 100); // deleted AFTER the restore point
+    x.env.LIFECYCLE_RESTORE_GATE = "rg_u"; arm(x, "rg_u", T0);
+    for (let i = 0; i < 4 && gateRow(x, "rg_u").phase !== "done"; i++) await cron(x);
+    expect(gateRow(x, "rg_u")).toMatchObject({ phase: "done", repurged_subs: 1 });
+    expect(x.rows("SELECT sub FROM erased_subjects")).toEqual([{ sub: W }]);
+    expect(x.rows("SELECT 1 FROM users WHERE id = ?", W)).toEqual([]); // the username no longer resolves
+    expect(x.rows("SELECT 1 FROM chat_members WHERE user_id = ?", W)).toEqual([]); // the purge job ran
+    expect(await addMember(x.db, "room", BOB, W, T0)).toEqual({ ok: false, error: "user_not_found" });
+    expect(x.rows("SELECT 1 FROM users WHERE id = ?", BOB)).toHaveLength(1); // the live user is untouched
+    expect(await apiStatus(x, await x.login(BOB, "bb"))).toBe(200);
+  });
+  it("the users phase pages by id (250 users = 3 pages) and counts Auth calls against the gate bucket", async () => {
+    const x = world();
+    for (let i = 0; i < 250; i++) x.seedUser(`acct_u${String(i).padStart(11, "0")}`);
+    x.env.LIFECYCLE_RESTORE_GATE = "rg_v"; arm(x, "rg_v", T0);
+    await cron(x); await cron(x); // empty S and P, 3 user pages and the empty page that ends U use the 6 pages of run one
+    expect(gateRow(x, "rg_v")).toMatchObject({ phase: "done", checked: 250 });
+    expect(x.auth.calls.restore).toBe(3);
+  });
+  it("persists the gate's failure counter when Auth is unavailable", async () => {
+    logs();
+    const x = world();
+    x.seedUser(U); x.seedSession("s", U, T0);
+    x.env.LIFECYCLE_RESTORE_GATE = "rg_w"; arm(x, "rg_w", T0);
+    x.auth.mode = "down";
+    await cron(x); await cron(x);
+    expect(gateRow(x, "rg_w")).toMatchObject({ phase: "S", failures: 2 });
+  });
+  it("budget: a purge of 40 chats never spends more than 50 units (D1 queries + DO calls) in one run and still completes", async () => {
+    const x = world();
+    x.seedUser(U); x.seedUser(BOB);
+    for (let i = 0; i < 40; i++) x.seedChat(`c${String(i).padStart(2, "0")}`, "group", [[U, "owner", 1], [BOB, "member", 2]], U);
+    let q = 0;
+    const base = x.db;
+    x.deps.getDb = () => ({ all: (a, b) => (q++, base.all(a, b)), first: (a, b) => (q++, base.first(a, b)), run: (a, b) => (q++, base.run(a, b)), batch: (s) => (q++, base.batch!(s)) });
+    x.sql.prepare("INSERT INTO erased_subjects VALUES (?, ?, 'event')").run(U, T0);
+    x.sql.prepare("INSERT INTO lifecycle_jobs (id, kind, sub, phase, created_at, updated_at) VALUES ('p', 'purge', ?, 'A2', 1, 1)").run(U);
+    const peak: number[] = [];
+    for (let i = 0; i < 30 && x.rows("SELECT 1 FROM lifecycle_jobs WHERE done_at IS NULL").length; i++) {
+      q = 0; const d0 = x.w.doCalls.length;
+      await scheduledLifecycle(x.env, x.deps, 1);
+      peak.push(q + (x.w.doCalls.length - d0));
+      x.w.now += 6 * 60_000;
+    }
+    expect(Math.max(...peak)).toBeLessThanOrEqual(50);
+    expect(peak.length).toBeGreaterThan(2); // it really needed several runs
+    expect(x.rows("SELECT 1 FROM chat_members WHERE user_id = ?", U)).toEqual([]);
+    expect(x.rows("SELECT done_at FROM lifecycle_jobs WHERE id = 'p'")[0]!.done_at).not.toBeNull();
+  });
+  it("budget exhaustion ('Too many subrequests') is not a failed attempt: no item, no attempt counted, the job resumes", async () => {
+    const x = world();
+    x.seedUser(U); x.seedUser(BOB);
+    for (const c of ["c1", "c2"]) x.seedChat(c, "group", [[U, "owner", 1], [BOB, "member", 2]], U);
+    let thrown = 0;
+    const real = x.deps.getDb();
+    x.deps.getDb = () => ({ ...real, batch: async (st) => { if (thrown++ === 0 && st.some((s) => s.sql.includes("DELETE FROM chat_members"))) throw new Error("Too many subrequests by single Worker invocation."); return real.batch!(st); } });
+    await purge(x, U);
+    expect(x.rows("SELECT 1 FROM lifecycle_job_items")).toEqual([]);
+    expect(x.rows("SELECT attempts, parked_at FROM lifecycle_jobs")).toEqual([{ attempts: 0, parked_at: null }]);
+    await runJobs(x.env, x.deps, 30);
+    expect(x.rows("SELECT done_at FROM lifecycle_jobs")[0]!.done_at).not.toBeNull();
+  });
+  it("a limit error from a DO call is the same: not an attempt", async () => {
+    const x = world();
+    x.seedUser(U); x.seedUser(BOB); x.seedChat("c1", "group", [[U, "owner", 1], [BOB, "member", 2]], U);
+    const orig = x.w.doFail;
+    let n = 0;
+    const real = x.deps.getDb();
+    x.env.CONVERSATION = { idFromName: (i: string) => i, get: () => ({ eraseUser: async () => { if (n++ === 0) throw new Error("Too many subrequests"); return { messages: 0, reactions: 0, dedupe: 0 }; }, revalidateUser: async () => 0 }) } as never;
+    x.deps.getDb = () => real;
+    await purge(x, U);
+    expect(x.rows("SELECT 1 FROM lifecycle_job_items")).toEqual([]);
+    await runJobs(x.env, x.deps, 30);
+    expect(x.rows("SELECT done_at FROM lifecycle_jobs")[0]!.done_at).not.toBeNull();
+    expect(orig).toBeUndefined();
+  });
+  it("job-level attempts are reset when the job makes progress", async () => {
+    const x = world();
+    x.seedUser(U); x.seedChat("c1", "group", [[U, "owner", 1], [BOB, "member", 2]], U);
+    x.sql.prepare("INSERT INTO lifecycle_jobs (id, kind, sub, phase, attempts, created_at, updated_at) VALUES ('rv', 'revoke', ?, 'A', 7, 1, 1)").run(U);
+    await runJobs(x.env, x.deps, 30);
+    expect(x.rows("SELECT attempts, done_at IS NOT NULL AS d FROM lifecycle_jobs WHERE id = 'rv'")).toEqual([{ attempts: 0, d: 1 }]);
+  });
+  it("a DM reopen whose chat keeps vanishing never returns a deleted chat id", async () => {
+    const x = world();
+    x.seedUser(U); x.seedUser(BOB);
+    const ghost: DbClient = { ...x.db, first: async (q, p) => (q.includes("direct_key") ? { id: "ghost" } : x.db.first(q, p)) };
+    await expect(createOrGetDirect(ghost, U, BOB, T0)).rejects.toBeInstanceOf(UserErasedError);
   });
 });

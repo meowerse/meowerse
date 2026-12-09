@@ -84,8 +84,13 @@ lifecycle schema, all of it is manual:
 3. On its own: `wrangler d1 execute meowsenger --remote --file schema-lifecycle-2-alter.sql` (`ALTER TABLE lifecycle_jobs ADD COLUMN parked_at`). "duplicate column name" on a re-run is harmless.
 4. VERIFY: `PRAGMA table_info(lifecycle_jobs);` lists `parked_at`, and `SELECT name FROM sqlite_master WHERE name IN ('erased_subjects','rp_logout_outbox','lifecycle_job_items');` returns 3 rows. Otherwise STOP.
 5. Deploy with every flag at its current value and the gate var empty. Sign-in works; `POST /auth/logout` writes one `rp_logout_outbox` row, which the 5-minute cron sends to Auth.
-6. Auth must already run the matching Auth PR (checkpoint tables, `/lifecycle/session-revocations`, extended `/lifecycle/subject-status`). Until it does, the cron logs `rp_logout_report_failed <status>` and keeps the rows for 8 days.
-7. Owner turns `LIFECYCLE_RECEIVER` to `"1"`, registers the recipient in Auth (section above), then `LIFECYCLE_RECONCILE="dry"`.
+6. Auth must already run the matching Auth PR (checkpoint tables, `/lifecycle/session-revocations`, extended `/lifecycle/subject-status`).
+   **Register the Meowsenger recipient row at Auth NOW, as `pending`, independent of `LIFECYCLE_RECEIVER`** (SQL in "Register a recipient"
+   above). Auth's check for `session-revocations` and `subject-status` needs a recipient row in ANY status. Without it the logout
+   report answers 401 (the cron logs `rp_logout_report_failed 401` and keeps the rows for 8 days) and the restore gate gets
+   `auth_rejected` and stays closed. A `pending` row is safe early: Auth delivers events only to `verified` recipients, and verification
+   runs only while Auth `LIFECYCLE_EVENTS="1"`.
+7. Owner turns `LIFECYCLE_RECEIVER` to `"1"` (the endpoints must answer before Auth can verify the recipient), then `LIFECYCLE_RECONCILE="dry"`.
 8. Owner flips `LIFECYCLE_RECONCILE="1"` after reading the `reconcile_dry checked=<n> gone=<m>` counts, and `LIFECYCLE_ORPHAN_CLEANUP` last (`dry` first).
 
 **Rollback.** An app rollback restores the previous version; the schema stays (old code ignores unknown tables and columns).
@@ -111,7 +116,7 @@ reported local logouts).
    INSERT INTO lifecycle_state (k, v) VALUES ('restore_gate:rg_202612091200',
      '{"phase":"S","cursor":"","restored_to":<R in ms>,"checked":0,"sessions_deleted":0,"push_deleted":0,"repurged_subs":0,"denied_subs":0,"failures":0}');
    ```
-4. The 5-minute cron walks sessions (S), push subscriptions (P) and resurrected erasures (E), at most 6 Auth calls of 100 per run.
+4. The 5-minute cron walks sessions (S), push subscriptions (P), the `users` table (U: an account deleted after R can come back with a user row and memberships but no session or push row) and resurrected erasures (E), at most 6 Auth calls of 100 per run.
    A session is deleted when its account is gone at Auth, was created at or before `revoked_before + 60 s`, or was reported
    logged out. A sub deleted AFTER R (tombstone `deleted_at * 1000 > R`) is fully re-purged even with `LIFECYCLE_RECONCILE="0"`
    (`repurged_subs`). A gone sub with no tombstone, or one at or before R, is only denied (`denied_subs`): content purge of
