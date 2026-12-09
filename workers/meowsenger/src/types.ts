@@ -22,6 +22,7 @@ export interface Env {
   LIFECYCLE_RECEIVER?: string;        // "1" = serve the back-channel logout + security-event endpoints, guard login, run the job cron
   LIFECYCLE_RECONCILE?: string;       // "0" (default) | "dry" (count only) | "1" (purge accounts Auth reports gone)
   LIFECYCLE_ORPHAN_CLEANUP?: string;  // "0" (default) | "dry" | "1": DESTRUCTIVE tombstoning in rooms a purged account left earlier
+  LIFECYCLE_RESTORE_GATE?: string;    // "" (default) | a FRESH gate id per restore ("rg_<yyyymmddhhmm>"): authenticated traffic gets 503 until reconciled against Auth
   WRITE_LIMIT?: { limit(opts: { key: string }): Promise<{ success: boolean }> };
 }
 

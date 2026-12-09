@@ -50,6 +50,7 @@ import {
 import { addMember, removeMember, promote, demote, leave, reconcileOwnership } from "./members";
 import { getOrCreateInvite, refreshInvite, revokeInvite, resolveInvite, joinByInvite } from "./invites";
 import { getAllowAutoGroupAdd, setAllowAutoGroupAdd, userIdsByNames, isReleasedUsername } from "./users";
+import { UserErasedError } from "./erased";
 import { savePushSubscription, deletePushSubscription, isAllowedPushEndpoint } from "./push";
 import { MAX_MESSAGE_BODY as MAX_BODY } from "@meowerse/ts-shared";
 
@@ -137,7 +138,11 @@ export async function handleCreateChat(
   const otherId = await userIdByName(db, uname);
   if (!otherId) return json({ error: "user_not_found" }, 404, cors, { "Cache-Control": "no-store" });
   if (otherId === me) return json({ error: "cannot_dm_self" }, 400, cors, { "Cache-Control": "no-store" });
-  const r = await createOrGetDirect(db, me, otherId, now);
+  let r: { id: string; created: boolean };
+  try { r = await createOrGetDirect(db, me, otherId, now); } catch (e) {
+    if (e instanceof UserErasedError) return json({ error: "user_not_found" }, 404, cors, { "Cache-Control": "no-store" });
+    throw e;
+  }
   return json({ chatId: r.id, created: r.created }, 200, cors, { "Cache-Control": "no-store" });
 }
 
@@ -172,7 +177,7 @@ async function handleCreateGroup(
     memberIds.push(uid);
   }
   const r = await createGroup(db, { name, creatorId: me, memberIds, visibility: body.visibility, slug: body.slug ?? null, type }, now);
-  if ("error" in r) return json({ error: r.error }, 400, cors, { "Cache-Control": "no-store" });
+  if ("error" in r) return json({ error: r.error }, r.error === "user_not_found" ? 404 : 400, cors, { "Cache-Control": "no-store" });
   return json({ chatId: r.id, created: true }, 200, cors, { "Cache-Control": "no-store" });
 }
 
@@ -269,6 +274,7 @@ export async function handlePushSubscribe(req: Request, db: DbClient, now: numbe
   // Ownership is never transferred: an endpoint held by another account is refused.
   if (r === "owned") return json({ error: "endpoint_owned" }, 409, cors, NS);
   if (r === "not_subscribed") return json({ error: "not_subscribed" }, 404, cors, NS);
+  if (r === "gone") return json({ error: "unauthorized" }, 401, cors, NS);
   return json({ ok: true }, 200, cors, NS);
 }
 
@@ -427,7 +433,7 @@ const NS = { "Cache-Control": "no-store" };
  * already-member, not-promotable, …) → 400.
  */
 function statusForMemberError(error: string): number {
-  if (error === "target_not_member") return 404;
+  if (error === "target_not_member" || error === "user_not_found") return 404;
   if (error === "not_member" || error === "forbidden" || error === "cannot_remove_owner" || error === "cannot_remove_admin") {
     return 403;
   }
@@ -689,7 +695,7 @@ export async function handleJoin(
   const me = await callerId(req, db, now);
   if (!me) return json({ error: "unauthorized" }, 401, cors, NS);
   const r = await joinPublic(db, chatId, me, now);
-  if (!r.ok) return json({ error: r.error }, 403, cors, NS);
+  if (!r.ok) return json({ error: r.error }, r.error === "account_deleted" ? 401 : 403, cors, NS);
   return json({ ok: true, joined: r.joined }, 200, cors, NS);
 }
 
@@ -702,7 +708,7 @@ export async function handleJoin(
  */
 function statusForInviteError(error: string): number {
   if (error === "not_member" || error === "forbidden") return 403;
-  if (error === "not_found" || error === "request_not_found") return 404;
+  if (error === "not_found" || error === "request_not_found" || error === "user_not_found") return 404;
   return 400;
 }
 
@@ -779,7 +785,7 @@ export async function handleAcceptInvite(
   const me = await callerId(req, db, now);
   if (!me) return json({ error: "unauthorized" }, 401, cors, NS);
   const r = await joinByInvite(db, code, me, now);
-  if (!r.ok) return json({ error: r.error }, 404, cors, NS);
+  if (!r.ok) return json({ error: r.error }, r.error === "account_deleted" ? 401 : 404, cors, NS);
   return json({ ok: true, chatId: r.chatId, joined: r.joined }, 200, cors, NS);
 }
 
@@ -794,7 +800,7 @@ export async function handleRequestJoin(
   const me = await callerId(req, db, now);
   if (!me) return json({ error: "unauthorized" }, 401, cors, NS);
   const r = await requestJoin(db, chatId, me, now);
-  if (!r.ok) return json({ error: r.error }, statusForInviteError(r.error), cors, NS);
+  if (!r.ok) return json({ error: r.error }, r.error === "account_deleted" ? 401 : statusForInviteError(r.error), cors, NS);
   return json({ ok: true, status: r.status }, 200, cors, NS);
 }
 

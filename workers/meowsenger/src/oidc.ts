@@ -1,6 +1,6 @@
 import type { AuthClient } from "@meowerse/auth";
 import { createSession, sessionCookie, clearCookie, TXN_COOKIE, AccountDeletedError } from "./session";
-import { receiverOn } from "./lifecycle";
+import { isErased } from "./erased";
 import type { Env } from "./types";
 import type { Deps } from "./deps";
 import { readCookies } from "./security";
@@ -142,13 +142,13 @@ export async function handleCallback(req: Request, env: Env, deps: Deps): Promis
     const db = deps.getDb();
     // Lifecycle (I6): an erased account never gets a user row or a session again. The SQL guards close the race
     // with a purge landing mid-login; this early read just avoids the userinfo-backed writes.
-    const guard = receiverOn(env);
-    if (guard && (await db.first("SELECT 1 AS ok FROM erased_subjects WHERE sub = ?", [sub]))) return bad("account_deleted", req);
-    await upsertUser(db, { ...info, sub, verified: info.verified ?? claims.verified === true }, now, guard);
+    // Unconditional: independent of LIFECYCLE_RECEIVER, so a receiver rollback never re-admits an erased account.
+    if (await isErased(db, sub)) return bad("account_deleted", req);
+    await upsertUser(db, { ...info, sub, verified: info.verified ?? claims.verified === true }, now);
     const id = deps.newId();
     await createSession(db, {
       id, userId: sub,
-      accessExp: now + (tok.expires_in ?? 0) * 1000, now, guardErased: guard,
+      accessExp: now + (tok.expires_in ?? 0) * 1000, now,
     });
 
     return redirectClearingTxn(`${env.WEB_ORIGIN}/app`, [sessionCookie(id)]);
