@@ -7,7 +7,7 @@ import { corsHeaders, json, NO_STORE, originPermitted, retryAfter } from "./secu
 import { type Deps, prodDeps } from "./deps";
 import { handleLogin, handleCallback } from "./oidc";
 import { handleSession, handleLogout } from "./api";
-import { handleBackchannelLogout, handleSecurityEvents, receiverOn, scheduledLifecycle } from "./lifecycle";
+import { handleBackchannelLogout, handleSecurityEvents, receiverOn, restoreGateOpen, scheduledLifecycle } from "./lifecycle";
 import {
   callerSession,
   callerSessionRole,
@@ -124,6 +124,12 @@ export async function handle(req: Request, env: Env, deps: Deps): Promise<Respon
         ...cors,
       },
     });
+  }
+
+  // Restore gate (design 6): while LIFECYCLE_RESTORE_GATE is set and not reconciled, everything but /health (and the
+  // server-to-server receivers and /.well-known above, static assets served before the worker) answers 503, login included.
+  if (env.LIFECYCLE_RESTORE_GATE && !(path === "/health") && !(await restoreGateOpen(env, deps))) {
+    return json({ error: "restore_reconciling" }, 503, cors, { "Retry-After": "60", "Cache-Control": NO_STORE });
   }
 
   // CSRF / cross-site WebSocket hijack guard: every state-changing method and both WS
@@ -292,7 +298,7 @@ async function handleInboxWs(req: Request, env: Env, deps: Deps): Promise<Respon
 }
 
 export default {
-  /** 5-minute cron (wrangler triggers): lifecycle jobs + hourly reconcile. A no-op while LIFECYCLE_RECEIVER is off. */
+  /** 5-minute cron (wrangler triggers): prune, logout report, restore gate always; jobs + health with LIFECYCLE_RECEIVER; hourly reconcile with its flag. */
   async scheduled(event: ScheduledController, env: Env): Promise<void> {
     await scheduledLifecycle(env, prodDeps(env), event.scheduledTime);
   },

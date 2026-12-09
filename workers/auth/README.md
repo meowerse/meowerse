@@ -23,7 +23,8 @@ the `ASSETS` binding). Design spec:
 | GET | `/logout` | server-side session revoke |
 | POST | `/token/revoke` · `/token/introspect` | RFC 7009 / 7662 (503 + Retry-After when the store is unavailable) |
 | POST | `/api/account/sessions/revoke-all` | sign out everywhere else (session + csrf; rate limited 5/h) |
-| POST | `/lifecycle/subject-status` | reconciliation for verified lifecycle recipients (Basic auth) |
+| POST | `/lifecycle/subject-status` | gone subs, tombstone time, revocation checkpoint and reported RP-session revocations for lifecycle recipients in any status (Basic auth) |
+| POST | `/lifecycle/session-revocations` | a lifecycle client reports its locally revoked session ids (Basic auth, 204) |
 
 ## Secrets (set once, never committed)
 

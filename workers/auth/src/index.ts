@@ -64,7 +64,8 @@ import { checkRateLimit } from "./ratelimit";
 import { turnstileGate } from "./turnstile";
 import { recordAudit, truncIp, uaHash } from "./audit";
 import { scheduledHousekeeping } from "./housekeeping";
-import { lifecycleEnabled, drainOutbox, scheduledLifecycle, parseSubjectStatusBody, isVerifiedRecipient, goneSubjects, reportReceiverHealth } from "./lifecycle";
+import { parseSessionRevocationsRequest, STATUS_RATE_LIMIT } from "@meowerse/auth-shared";
+import { lifecycleEnabled, drainOutbox, scheduledLifecycle, parseSubjectStatusBody, isLifecycleClient, subjectStatus, recordSessionRevocations, reportReceiverHealth } from "./lifecycle";
 
 /** The 5-minute cron that drains the lifecycle outbox (wrangler.jsonc `triggers.crons`); any other cron is the daily sweep. */
 export const LIFECYCLE_CRON = "*/5 * * * *";
@@ -1137,29 +1138,55 @@ async function handleIntrospect(req: Request, env: Env, deps: Deps, cors: Record
 }
 
 /**
- * POST /lifecycle/subject-status (spec §9.1): a verified lifecycle recipient (confidential client, HTTP Basic) asks which of
- * up to 100 account ids no longer exist, so it can repair a restored backup. Read-only; works regardless of LIFECYCLE_EVENTS.
- * The optional `health` block feeds the receiver-stuck alert.
+ * The two lifecycle read/report endpoints (design §3.1): HTTP Basic, confidential, first-party, system-owned, live client with a
+ * `lifecycle_recipients` row in ANY status. Independent of LIFECYCLE_EVENTS, so the documented rollback (disable the
+ * recipient, or flag off) never disables restore protection. `run` is called with the authenticated client id.
  */
-async function handleSubjectStatus(req: Request, env: Env, deps: Deps, cors: Record<string, string>): Promise<Response> {
+async function lifecycleClientCall(
+  req: Request, deps: Deps, cors: Record<string, string>,
+  run: (db: DbClient, clientId: string, body: unknown, noStore: Record<string, string>) => Promise<Response>,
+): Promise<Response> {
   const noStore = { ...cors, "Cache-Control": "no-store" };
-  const denied = () => json({ error: "invalid_client" }, 401, { ...noStore, "WWW-Authenticate": "Basic" });
-  if (!(req.headers.get("Authorization") ?? "").startsWith("Basic ")) return denied();
+  if (!(req.headers.get("Authorization") ?? "").startsWith("Basic ")) return json({ error: "invalid_client" }, 401, { ...noStore, "WWW-Authenticate": "Basic" });
   const db = deps.getDb();
   const { clientId, clientSecret } = parseClientAuth(req, {});
   try {
     const ca = await authenticateClient(db, clientId, clientSecret);
-    if (!ca.ok || ca.clientType !== "confidential" || !(await isVerifiedRecipient(db, clientId))) return denied();
-    if (!(await checkRateLimit(db, `lcstatus:${clientId}`, { limit: 30, windowSec: 3600, now: now(deps) })).allowed) return tooMany("rate_limited", 3600, noStore);
-    const body = parseSubjectStatusBody(await req.json().catch(() => null));
-    if (!body) return json({ error: "invalid_request" }, 400, noStore);
-    const gone = await goneSubjects(db, body.subs);
-    if (body.health) await reportReceiverHealth(deps, env, clientId, body.health);
-    return json({ gone }, 200, noStore);
+    if (!ca.ok || ca.clientType !== "confidential" || !(await isLifecycleClient(db, clientId))) return json({ error: "invalid_client" }, 401, { ...noStore, "WWW-Authenticate": "Basic" });
+    return await run(db, clientId, await req.json().catch(() => null), noStore);
   } catch {
-    console.error("subject_status_failed");
+    console.error("lifecycle_client_call_failed");
     return json({ error: "temporarily_unavailable" }, 503, noStore);
   }
+}
+
+/**
+ * POST /lifecycle/subject-status (spec §9.1, design §3.2): which of up to 100 account ids are gone (+ tombstone time), their
+ * account-wide revocation checkpoint, and which RP session ids this client reported revoked. Read-only. The optional `health`
+ * block feeds the receiver-stuck alert. `purpose:"restore"` uses its own, larger rate-limit bucket.
+ */
+function handleSubjectStatus(req: Request, env: Env, deps: Deps, cors: Record<string, string>): Promise<Response> {
+  return lifecycleClientCall(req, deps, cors, async (db, clientId, raw, noStore) => {
+    const body = parseSubjectStatusBody(raw);
+    if (!body) return json({ error: "invalid_request" }, 400, noStore);
+    const restore = body.purpose === "restore";
+    const rl = await checkRateLimit(db, `${restore ? "lcgate" : "lcstatus"}:${clientId}`, { limit: restore ? STATUS_RATE_LIMIT.restore : STATUS_RATE_LIMIT.default, windowSec: 3600, now: now(deps) });
+    if (!rl.allowed) return tooMany("rate_limited", 3600, noStore);
+    const res = await subjectStatus(db, clientId, body);
+    if (body.health) await reportReceiverHealth(deps, env, clientId, body.health);
+    return json(res, 200, noStore);
+  });
+}
+
+/** POST /lifecycle/session-revocations (design §3.3): a client reports its own locally revoked session ids. Idempotent; 204. */
+function handleSessionRevocations(req: Request, deps: Deps, cors: Record<string, string>): Promise<Response> {
+  return lifecycleClientCall(req, deps, cors, async (db, clientId, raw, noStore) => {
+    const body = parseSessionRevocationsRequest(raw, now(deps));
+    if (!body) return json({ error: "invalid_request" }, 400, noStore);
+    if (!(await checkRateLimit(db, `lcsessrev:${clientId}`, { limit: STATUS_RATE_LIMIT.sessionRevocations, windowSec: 3600, now: now(deps) })).allowed) return tooMany("rate_limited", 3600, noStore);
+    await recordSessionRevocations(db, clientId, body.sessions, body.revoked_at);
+    return new Response(null, { status: 204, headers: noStore });
+  });
 }
 
 function splitList(v: string | undefined): string[] {
@@ -1523,6 +1550,7 @@ export async function handle(req: Request, env: Env, deps: Deps, ctx?: Execution
   if (pathname === "/token/revoke" && m === "POST") return handleRevoke(req, env, d, cors);
   if (pathname === "/token/introspect" && m === "POST") return handleIntrospect(req, env, d, cors);
   if (pathname === "/lifecycle/subject-status" && m === "POST") return handleSubjectStatus(req, env, d, cors);
+  if (pathname === "/lifecycle/session-revocations" && m === "POST") return handleSessionRevocations(req, d, cors);
   if (pathname === "/tg/start" && m === "POST") return handleTgStart(req, env, d, cors, ctx);
   if (pathname === "/internal/tg/confirm" && m === "POST") return handleTgConfirm(req, env, d, cors);
   if (pathname === "/internal/tg/describe" && m === "POST") return handleTgDescribe(req, env, d, cors);

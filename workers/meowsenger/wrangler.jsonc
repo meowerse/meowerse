@@ -18,12 +18,14 @@
   // and shadow API routes — the mistake that briefly broke the auth IdP).
   "assets": { "directory": "../../apps/meowsenger-web/dist", "binding": "ASSETS" },
   // Account-lifecycle consumer: a 5-minute cron advances revoke/purge jobs and reconciles hourly. It is a no-op
-  // until LIFECYCLE_RECEIVER=1 (all three lifecycle flags below default OFF).
+  // until LIFECYCLE_RECEIVER=1 for the job runner (prune, the logout report to Auth and the restore gate always run;
+  // enforcement never depends on a flag). LIFECYCLE_RESTORE_GATE is "" except during a D1 restore (runbook).
   "triggers": { "crons": ["*/5 * * * *"] },
   "vars": {
     "LIFECYCLE_RECEIVER": "0",
     "LIFECYCLE_RECONCILE": "0",
     "LIFECYCLE_ORPHAN_CLEANUP": "0",
+    "LIFECYCLE_RESTORE_GATE": "",
     "OIDC_ISSUER": "https://auth.alxnko.dev",
     "OIDC_CLIENT_ID": "mw_3r2h7kHnfV_tOLGTTND4Yw",
     "OIDC_REDIRECT_URI": "https://meowsenger.alxnko.dev/auth/callback",

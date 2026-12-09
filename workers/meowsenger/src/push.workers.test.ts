@@ -10,6 +10,7 @@ const EP = "https://fcm.googleapis.com/fcm/send/race";
 
 beforeAll(async () => {
   await DB.exec("CREATE TABLE IF NOT EXISTS push_subscriptions (endpoint TEXT PRIMARY KEY, user_id TEXT NOT NULL, p256dh TEXT, auth TEXT, created_at INTEGER NOT NULL)");
+  await DB.exec("CREATE TABLE IF NOT EXISTS erased_subjects (sub TEXT PRIMARY KEY, erased_at INTEGER NOT NULL, source TEXT NOT NULL)");
 });
 beforeEach(async () => { await DB.exec("DELETE FROM push_subscriptions"); });
 

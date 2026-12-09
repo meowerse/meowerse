@@ -58,7 +58,8 @@
     "ACCOUNT_DELETE_ENABLED": "1",
     // Account lifecycle events (WP3, src/lifecycle.ts): back-channel logout + account-purged events to verified recipients.
     // "0" = OFF (no enqueue, no drain, no outbox alerts). Only the owner-approved enable PR flips it, after the prod one-shot DDL
-    // in src/db.ts and the receiver is deployed.
+    // in src/db.ts and the receiver is deployed. OFF stops event delivery ONLY: the revocation checkpoint, the deletion tombstone
+    // and the /lifecycle/* read/report endpoints are always on (design 2026-12-09), so rolling this back never weakens restore protection.
     "LIFECYCLE_EVENTS": "0",
     // Hosts a lifecycle recipient URI may point at (https only). A URI elsewhere is never fetched (SSRF guard).
     "LIFECYCLE_RECIPIENT_HOSTS": "meowsenger.alxnko.dev",

@@ -1,3 +1,4 @@
+import { REVOCATION_RETENTION_S } from "@meowerse/auth-shared";
 import type { Deps } from "./db";
 import type { DbClient } from "./types";
 import { TICKET_CLAIM_GRACE, TICKET_TTL } from "./telegram";
@@ -32,7 +33,7 @@ export interface HousekeepingResult {
 }
 
 /** Tables added after the manual prod migration baseline; pruning them is skipped silently while absent. */
-const OPTIONAL_TABLES = new Set(["account_delete_confirmations", "login_ticket_ctx", "lifecycle_outbox", "lifecycle_recipients", "account_tombstones"]);
+const OPTIONAL_TABLES = new Set(["account_delete_confirmations", "login_ticket_ctx", "lifecycle_outbox", "lifecycle_recipients", "account_tombstones", "account_revocations", "rp_session_revocations"]);
 
 interface Target {
   /** Result/failure key (a table may have more than one target). */
@@ -107,6 +108,9 @@ function targets(now: number): Target[] {
     },
     // Deletion tombstones outlive the 365-day audit rows by 35 days.
     { key: "account_tombstones", table: "account_tombstones", where: "deleted_at < ?", args: [now - 400 * 86400] },
+    // Restore checkpoints (design §2.1): a Meowsenger session lives 7 d, so after 8 d no session they could kill is left.
+    { key: "account_revocations", table: "account_revocations", where: "revoked_before < ?", args: [now - REVOCATION_RETENTION_S] },
+    { key: "rp_session_revocations", table: "rp_session_revocations", where: "revoked_at < ?", args: [now - REVOCATION_RETENTION_S] },
   ];
 }
 

@@ -2,6 +2,7 @@ import type { DbClient } from "./types";
 import { getRole, getRoles } from "./chats";
 import { getAllowAutoGroupAdd } from "./users";
 import { getOrCreateInvite } from "./invites";
+import { insertGuardedMember } from "./erased";
 
 /**
  * Member management for group chats. EVERY function here re-derives the actor's
@@ -55,10 +56,10 @@ export async function addMember(
     if (!inv.ok) return { ok: false, error: inv.error };
     return { ok: true, invited: true, inviteCode: inv.code };
   }
-  await db.run(
-    "INSERT OR IGNORE INTO chat_members (chat_id, user_id, role, unread_count, last_read_at, joined_at) VALUES (?, ?, 'member', 0, NULL, ?)",
-    [chatId, targetUserId, now],
-  );
+  // Guarded in the statement itself: an erased target (or a chat deleted meanwhile) is never inserted.
+  const ins = await insertGuardedMember(db, chatId, targetUserId, now);
+  if (ins === "erased") return { ok: false, error: "user_not_found" };
+  if (ins === "no_chat") return { ok: false, error: "not_found" };
   return { ok: true };
 }
 

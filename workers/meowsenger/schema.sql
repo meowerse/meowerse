@@ -106,9 +106,20 @@ CREATE TABLE IF NOT EXISTS lifecycle_jobs (
   sub TEXT, chat_id TEXT, toe INTEGER,                   -- toe in ms (revoke only)
   phase TEXT NOT NULL DEFAULT 'A', cursor TEXT,
   attempts INTEGER NOT NULL DEFAULT 0, lease_owner TEXT, lease_until INTEGER,
-  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, done_at INTEGER, last_error TEXT);
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, done_at INTEGER, last_error TEXT,
+  parked_at INTEGER);                                    -- parked_at: lifecycle-2 (see schema-lifecycle-2.sql)
 CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_open_purge ON lifecycle_jobs(sub) WHERE kind = 'purge' AND done_at IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_open_orphan ON lifecycle_jobs(sub) WHERE kind = 'orphan' AND done_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_jobs_open ON lifecycle_jobs(done_at, updated_at);
 CREATE TABLE IF NOT EXISTS lifecycle_state (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+-- Lifecycle completion (design 2026-12-09): see schema-lifecycle-2.sql (one-shot for an already-provisioned D1).
+CREATE TABLE IF NOT EXISTS rp_logout_outbox (
+  session_id TEXT PRIMARY KEY, revoked_at INTEGER NOT NULL, sent_at INTEGER, attempts INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS idx_rp_logout_due ON rp_logout_outbox(sent_at, revoked_at);
+CREATE TABLE IF NOT EXISTS lifecycle_job_items (
+  job_id TEXT NOT NULL, chat_id TEXT NOT NULL,
+  op TEXT NOT NULL CHECK (op IN ('revalidate','erase','wipe','orphan','reapply')),
+  attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at INTEGER NOT NULL, category TEXT, dead_at INTEGER,
+  PRIMARY KEY (job_id, chat_id, op));
+CREATE INDEX IF NOT EXISTS idx_job_items_due ON lifecycle_job_items(dead_at, next_attempt_at);

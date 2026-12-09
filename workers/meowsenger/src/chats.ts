@@ -1,6 +1,7 @@
 import { slugify } from "@meowerse/ts-shared";
 import type { DbClient, Row } from "./types";
 import { getSession, sha256hex, toSession, type Session } from "./session";
+import { erasedGuard, insertGuardedMember, isErased, isGuardAbort, UserErasedError } from "./erased";
 
 /** A chat member as surfaced to the member drawer (JOIN chat_members × users). */
 export interface MemberView {
@@ -70,10 +71,12 @@ export async function createOrGetDirect(
     const chatId = String(existing.id);
     const mine = await db.first("SELECT 1 AS ok FROM chat_members WHERE chat_id = ? AND user_id = ?", [chatId, me]);
     if (!mine) {
-      await db.run(
-        "INSERT OR IGNORE INTO chat_members (chat_id, user_id, role, unread_count, last_read_at, joined_at) VALUES (?, ?, 'member', 0, NULL, ?)",
-        [chatId, me, now],
-      );
+      const ins = await insertGuardedMember(db, chatId, me, now);
+      if (ins === "erased") throw new UserErasedError();
+      if (ins === "no_chat") { // the chat was wiped meanwhile: retry once (creates a fresh one), never hand back a deleted id
+        if (!retried) return createOrGetDirect(db, me, other, now, true);
+        throw new UserErasedError();
+      }
     }
     return { id: chatId, created: false };
   }
@@ -81,6 +84,7 @@ export async function createOrGetDirect(
   // The chat row and BOTH members land in ONE atomic batch (a plain sequence if the client
   // has no batch), so a failure cannot leave a memberless chat squatting on the direct_key.
   const stmts = [
+    ...erasedGuard([me, other]),
     {
       sql: "INSERT INTO chats (id, type, name, created_by, created_at, last_activity, direct_key) VALUES (?, 'direct', NULL, ?, ?, ?, ?)",
       params: [id, me, now, now, key],
@@ -96,6 +100,7 @@ export async function createOrGetDirect(
   } catch (e) {
     // A concurrent createOrGetDirect won the UNIQUE(direct_key) race: converge on its chat
     // (at most once, and only for a unique-constraint error; anything else propagates).
+    if (isGuardAbort(e)) throw new UserErasedError();
     if (retried || !isUnique(e)) throw e;
     return createOrGetDirect(db, me, other, now, true);
   }
@@ -327,6 +332,7 @@ export async function createGroup(
   // The chat row goes in the SAME batch (first statement) as its members, so a failed batch
   // leaves no memberless chat holding the slug.
   const stmts: { sql: string; params: unknown[] }[] = [
+    ...erasedGuard(rows.map(([, uid]) => uid)),
     {
       sql: "INSERT INTO chats (id, type, name, created_by, created_at, last_activity, direct_key, visibility, slug) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)",
       params: [id, type, name, input.creatorId, now, now, visibility, slug],
@@ -347,6 +353,7 @@ export async function createGroup(
     else for (const st of stmts) await db.run(st.sql, st.params);
   } catch (e) {
     // Lost a slug race between slugAvailable() and the insert: report it as taken.
+    if (isGuardAbort(e)) return { error: "user_not_found" };
     if (slug && isUnique(e) && /slug/i.test(String((e as Error)?.message ?? e))) return { error: "slug_taken" };
     throw e;
   }
@@ -537,16 +544,15 @@ export async function joinPublic(
   chatId: string,
   userId: string,
   now: number,
-): Promise<{ ok: true; joined: boolean } | { ok: false; error: "must_request" }> {
+): Promise<{ ok: true; joined: boolean } | { ok: false; error: "must_request" | "account_deleted" }> {
   const chat = await db.first("SELECT visibility FROM chats WHERE id = ?", [chatId]);
   // Unknown or non-public → refuse identically (don't leak which). Slice 7 turns
   // this into a join-request; for now a private chat can only be joined by invite.
   if (!chat || String(chat.visibility) !== "public") return { ok: false, error: "must_request" };
   if ((await getRole(db, chatId, userId)) != null) return { ok: true, joined: false };
-  await db.run(
-    "INSERT OR IGNORE INTO chat_members (chat_id, user_id, role, unread_count, last_read_at, joined_at) VALUES (?, ?, 'member', 0, NULL, ?)",
-    [chatId, userId, now],
-  );
+  const ins = await insertGuardedMember(db, chatId, userId, now);
+  if (ins === "erased") return { ok: false, error: "account_deleted" };
+  if (ins === "no_chat") return { ok: false, error: "must_request" };
   return { ok: true, joined: true };
 }
 
@@ -605,10 +611,12 @@ export async function requestJoin(
     }
     return { ok: true, status: "pending" };
   }
-  await db.run(
-    "INSERT INTO join_requests (id, chat_id, user_id, status, created_at) VALUES (?, ?, ?, 'pending', ?)",
-    [crypto.randomUUID(), chatId, userId, now],
+  const n = await db.run(
+    `INSERT INTO join_requests (id, chat_id, user_id, status, created_at)
+     SELECT ?, ?, ?, 'pending', ? WHERE NOT EXISTS (SELECT 1 FROM erased_subjects WHERE sub = ?) AND EXISTS (SELECT 1 FROM chats WHERE id = ?)`,
+    [crypto.randomUUID(), chatId, userId, now, userId, chatId],
   );
+  if (n === 0) return { ok: false, error: (await isErased(db, userId)) ? "account_deleted" : "not_found" };
   return { ok: true, status: "pending" };
 }
 
@@ -668,10 +676,9 @@ export async function approveRequest(
   const targetId = String(req.user_id);
   // Add exactly once — skip the INSERT if they're already a member (idempotent).
   if ((await getRole(db, chatId, targetId)) == null) {
-    await db.run(
-      "INSERT OR IGNORE INTO chat_members (chat_id, user_id, role, unread_count, last_read_at, joined_at) VALUES (?, ?, 'member', 0, NULL, ?)",
-      [chatId, targetId, now],
-    );
+    const ins = await insertGuardedMember(db, chatId, targetId, now);
+    if (ins === "erased") return { ok: false, error: "user_not_found" };
+    if (ins === "no_chat") return { ok: false, error: "not_found" };
   }
   await db.run("UPDATE join_requests SET status = 'approved' WHERE id = ?", [requestId]);
   return { ok: true, userId: targetId };

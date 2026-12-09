@@ -10,6 +10,7 @@
 // private key as JWK) + VAPID_SUBJECT (a mailto:/https contact, required by the spec).
 
 import type { DbClient, Env, Row } from "./types";
+import { isErased } from "./erased";
 
 const enc = new TextEncoder();
 
@@ -154,7 +155,7 @@ export function pushHostFamily(endpoint: string): string {
   return "other";
 }
 
-export type SaveResult = "ok" | "owned" | "not_subscribed";
+export type SaveResult = "ok" | "owned" | "not_subscribed" | "gone";
 
 /** Register / refresh the caller's push subscription WITHOUT ever changing ownership.
  *  - mode "enable" (explicit user tap): insert, or refresh the keys of the caller's own
@@ -191,14 +192,14 @@ export async function savePushSubscription(
   } else {
     await db.run(
       `INSERT INTO push_subscriptions (endpoint, user_id, p256dh, auth, created_at)
-       VALUES (?, ?, ?, ?, ?)
+       SELECT ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM erased_subjects WHERE sub = ?)
        ON CONFLICT(endpoint) DO UPDATE SET p256dh = excluded.p256dh, auth = excluded.auth, created_at = excluded.created_at
        WHERE push_subscriptions.user_id = excluded.user_id`,
-      [sub.endpoint, userId, sub.p256dh ?? null, sub.auth ?? null, now],
+      [sub.endpoint, userId, sub.p256dh ?? null, sub.auth ?? null, now, userId],
     );
   }
   const row = await db.first("SELECT user_id FROM push_subscriptions WHERE endpoint = ?", [sub.endpoint]);
-  if (!row) return "not_subscribed";
+  if (!row) return mode === "enable" && (await isErased(db, userId)) ? "gone" : "not_subscribed";
   if (String(row.user_id) !== userId) return "owned";
   await db.run(
     `DELETE FROM push_subscriptions WHERE user_id = ? AND endpoint NOT IN (

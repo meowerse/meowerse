@@ -22,21 +22,28 @@ async function world() {
 
 test("subject-status: exact gone list; empty subs -> []; present accounts never listed", async () => {
   const s = await world();
-  expect(await (await status(s, { subs: [A, G, B] })).json()).toEqual({ gone: [G] });
-  expect(await (await status(s, { subs: [] })).json()).toEqual({ gone: [] });
+  expect(await (await status(s, { subs: [A, G, B] })).json()).toEqual({ gone: [G], deleted_at: {}, revoked_before: {}, revoked_sessions: [] });
+  expect(await (await status(s, { subs: [] })).json()).toEqual({ gone: [], deleted_at: {}, revoked_before: {}, revoked_sessions: [] });
   const r = await status(s, { subs: [A] });
   expect(r.headers.get("Cache-Control")).toBe("no-store");
 });
 
-test("subject-status: public client, wrong secret, non-recipient, pending recipient, no auth, non-Basic -> 401", async () => {
+test("subject-status: public client, wrong secret, non-recipient, no auth, non-Basic -> 401; pending/disabled recipients are accepted (A5)", async () => {
   const s = await world();
   expect((await status(s, { subs: [A] }, null)).status).toBe(401);
   expect((await status(s, { subs: [A] }, [RECIPIENT, "wrong"])).status).toBe(401);
   const bearer = await s.call("/lifecycle/subject-status", { method: "POST", rawBody: "{}", cookie: "" });
   expect(bearer.status).toBe(401);
-  await s.raw.execute("UPDATE lifecycle_recipients SET status = 'pending'");
-  expect((await status(s, { subs: [A] })).status).toBe(401);
-  await s.raw.execute("UPDATE lifecycle_recipients SET status = 'verified'");
+  // Disabling event delivery (the documented rollback) must not disable restore protection.
+  for (const st of ["pending", "disabled", "verified"]) {
+    await s.raw.execute({ sql: "UPDATE lifecycle_recipients SET status = ?", args: [st] });
+    expect((await status(s, { subs: [A] })).status, st).toBe(200);
+  }
+  for (const mut of ["UPDATE oauth_clients SET first_party = 0", "UPDATE oauth_clients SET owner_account_id = 'acct_alice0001'", "UPDATE oauth_clients SET deleted_at = datetime('now')"]) {
+    await s.raw.execute(mut);
+    expect((await status(s, { subs: [A] })).status, mut).toBe(401);
+    await s.raw.execute({ sql: "UPDATE oauth_clients SET first_party = 1, owner_account_id = 'acct_system', deleted_at = NULL WHERE client_id = ?", args: [RECIPIENT] });
+  }
   await s.raw.execute({ sql: "UPDATE oauth_clients SET client_type = 'public' WHERE client_id = ?", args: [RECIPIENT] });
   expect((await status(s, { subs: [A] })).status).toBe(401);
   await s.raw.execute({ sql: "UPDATE oauth_clients SET client_type = 'confidential' WHERE client_id = ?", args: [RECIPIENT] });
@@ -139,7 +146,7 @@ test("every table deleteAccount names exists in the production schema, and a rec
   await s.account(A, { username: "alice" });
   await s.raw.execute({ sql: "INSERT INTO recovery_codes (account_id, code_hash) VALUES (?, 'h')", args: [A] });
   await deleteAccount(s.db, A, undefined, await seedDeleteConfirmation(s.db, A, T0), { now: T0 });
-  const missing = [...named].filter((t) => !["select", "sqlite_master"].includes(t) && !created.has(t));
+  const missing = [...named].filter((t) => !["select", "sqlite_master", "set"].includes(t) && !created.has(t));
   expect(missing).toEqual([]);
   expect(named.has("recovery_codes")).toBe(true);
   expect(await s.n("recovery_codes WHERE account_id = ?", [A])).toBe(0);
