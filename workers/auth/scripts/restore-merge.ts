@@ -16,6 +16,11 @@
  * SAME counts (so the owner read exactly what is about to be written). Exit code is non-zero when any deletion could not be
  * replayed (`replay_blocked`). Re-running after a partial apply needs a new dry-run (the plan is computed from live state).
  *
+ * FREEZE THE SOURCE: it must take no writes from the final dry-run until the cut-over (maintenance mode or Turso read-only),
+ * otherwise changes made in between are missed. The script refuses (`fork_newer_than_source`) when the fork holds rows newer
+ * than the source's newest: swapped --source/--fork, or a fork that already took traffic (a re-run after cut-over would
+ * otherwise revoke every session minted since). It also refuses a `--since` earlier than the fork's newest session login.
+ *
  * Coverage: `COVERAGE` classifies EVERY table in `SCHEMA`; test/restore-merge.test.ts fails when a table with a
  * credential-like column is missing from it (a new credential table must be added here, or its omission justified).
  */
@@ -59,7 +64,7 @@ export const COVERAGE: Record<string, "replay" | `ignore:${string}`> = {
 
 export const COUNT_KEYS = [
   "account_delete_replayed", "account_delete_replayed_untombstoned", "replay_blocked", "owned_clients_soft_deleted",
-  "account_revocations", "accounts", "password_credentials", "telegram_links", "recovery_codes", "sessions", "access_tokens", "refresh_tokens",
+  "account_revocations", "account_checkpoints_copied", "account_tombstones", "accounts_absent_in_fork", "accounts", "password_credentials", "telegram_links", "recovery_codes", "sessions", "access_tokens", "refresh_tokens",
   "oauth_codes", "login_requests", "login_tickets", "login_ticket_ctx", "account_delete_confirmations",
   "oauth_clients", "oauth_client_secrets", "oauth_client_redirect_uris", "consents", "management_tokens",
   "rp_session_revocations", "lifecycle_outbox",
@@ -105,8 +110,24 @@ export interface Plan {
   deletes: { accountId: string; at: number; unblock: Stmt[] }[];
 }
 
+/** Newest non-merge audit row and newest session login of a database (merge-written audit rows are excluded so a finished merge does not trip the guard). */
+async function newest(db: DbClient): Promise<{ audit: number; login: number }> {
+  const a = await db.execute("SELECT COALESCE(MAX(id), 0) AS m FROM audit_log WHERE event NOT IN ('restore.merge', 'account.delete_replayed')");
+  const l = await db.execute("SELECT COALESCE(MAX(auth_time), 0) AS m FROM sessions");
+  return { audit: Number(a.rows[0]?.m ?? 0), login: Number(l.rows[0]?.m ?? 0) };
+}
+
+/** Refuse a fork that is newer than the source (swapped args, or live traffic since cut-over) or a `since` before the fork's data. */
+async function assertDirection(src: DbClient, fork: DbClient, since: number): Promise<void> {
+  const [sn, fn] = [await newest(src), await newest(fork)];
+  if (fn.audit > sn.audit || fn.login > sn.login) throw new Error("fork_newer_than_source: swapped --source/--fork, or the fork already took traffic; nothing was changed");
+  if (fn.login > since + 60) throw new Error("since_is_before_fork_data: the fork holds a login newer than --since; check the restore point");
+}
+
 export async function buildPlan(sourceDb: DbClient, forkDb: DbClient, since: number): Promise<Plan> {
   const src = readOnly(sourceDb);
+  await assertDirection(src, forkDb, since);
+  // shortcut: whole tables are loaded into memory (Auth is small; break-glass tool), upgrade to keyed/paged reads if Auth outgrows ~1e6 rows per table.
   const names = Object.entries(COVERAGE).filter(([, v]) => v === "replay").map(([k]) => k);
   const S: Record<string, Row[]> = {};
   const F: Record<string, Row[]> = {};
@@ -172,6 +193,20 @@ export async function buildPlan(sourceDb: DbClient, forkDb: DbClient, since: num
   }
   const skip = (id: unknown) => D.has(String(id)); // the deletion batch already removes that account's rows
   const skipTok = (id: unknown) => D.has(String(id)) || R2.has(String(id));
+
+  // 2a. Witnesses the fork lacks for accounts it does not have (created after R, then deleted in the source): copy them so
+  // the restored fork still reports those subs as deleted (D accounts get theirs from the deletion batch).
+  const fTombAll = new Set(F.account_tombstones!.map((r) => String(r.account_id)));
+  for (const [id, at] of sTomb) {
+    if (!fTombAll.has(id) && !D.has(id)) add("account_tombstones", { sql: "INSERT OR IGNORE INTO account_tombstones (account_id, deleted_at, minimised_at) VALUES (?, ?, ?)", args: [id, at, S.account_tombstones!.find((r) => String(r.account_id) === id)?.minimised_at ?? null] });
+  }
+  for (const r of S.account_revocations!) {
+    const id = String(r.account_id);
+    if (!fAcct.has(id) && !fRb.has(id)) add("account_checkpoints_copied", { sql: "INSERT OR IGNORE INTO account_revocations (account_id, revoked_before) VALUES (?, ?)", args: [id, r.revoked_before] });
+  }
+  // Informational: accounts that exist only in the source (post-R signups). They are NOT recreated; if Meowsenger's
+  // LIFECYCLE_RECONCILE were on it would purge them as "gone" against the restored fork (runbook).
+  for (const id of sAcct) if (!fAcct.has(id)) counts.accounts_absent_in_fork++;
 
   // 2b. Identity epoch / token version / verified flag (an unlink bumps identity_epoch so armed silent grants cannot fire).
   const sAc = indexBy(S.accounts!, (r) => String(r.id));

@@ -67,6 +67,10 @@ async function afterR(s: Stack, sess: Awaited<ReturnType<typeof twoDbs>>["sess"]
   await s.raw.execute({ sql: "UPDATE oauth_client_secrets SET not_after = datetime('now', '-1 minute') WHERE client_id = ?", args: [REST] });
   await s.raw.execute({ sql: "INSERT INTO oauth_client_secrets (client_id, secret_phc) VALUES (?, ?)", args: [REST, await hashPassword("new-client-secret", CHEAP)] });
   await s.raw.execute({ sql: "INSERT INTO rp_session_revocations (client_id, session_id, revoked_at) VALUES (?, ?, ?)", args: [RECIPIENT, "a".repeat(64), T0 + 103] });
+  // A signup after R that stays (source-only account) and one that signs up after R and is then deleted (its tombstone must reach the fork).
+  await s.account("acct_signup0001", { username: "signup" });
+  await s.account("acct_late000001", { username: "late" });
+  await deleteAccount(s.db, "acct_late000001", undefined, await seedDeleteConfirmation(s.db, "acct_late000001", T0 + 104));
   // B: gone in the source, but its owned client was never soft-deleted there.
   for (const t of ["password_credentials", "sessions"]) await s.raw.execute({ sql: `DELETE FROM ${t} WHERE account_id = ?`, args: [B] });
   await s.raw.execute({ sql: "DELETE FROM accounts WHERE id = ?", args: [B] });
@@ -85,6 +89,7 @@ test("R5 restore merge: dry-run counts, refusal without the counts file, then ev
   expect(dry.counts).toMatchObject({
     account_delete_replayed: 1, replay_blocked: 1, account_revocations: 2 /* Y revoke-all + Z password change */, password_credentials: 1, accounts: 1, telegram_links: 1,
     consents: 1, oauth_client_secrets: 2 /* old not_after + new INSERT */, rp_session_revocations: 1, sessions: 1,
+    account_tombstones: 1, account_checkpoints_copied: 1, accounts_absent_in_fork: 1,
   });
   // A dry run writes nothing.
   expect(JSON.stringify((await fork.execute("SELECT * FROM accounts ORDER BY id")).rows)).toBe(before);
@@ -130,10 +135,15 @@ test("R5 restore merge: dry-run counts, refusal without the counts file, then ev
   expect(await n("SELECT 1 FROM rp_session_revocations WHERE session_id = ?", ["a".repeat(64)])).toBe(1);
   expect(await n("SELECT 1 FROM accounts WHERE id = ?", [B])).toBe(1);
   expect(await n("SELECT 1 FROM audit_log WHERE event = 'restore.merge'")).toBe(1);
+  // Created after R and deleted in the source: the fork now reports it deleted too (tombstone + checkpoint), and still has no account row.
+  expect(await n("SELECT 1 FROM account_tombstones WHERE account_id = 'acct_late000001'")).toBe(1);
+  expect(await n("SELECT 1 FROM account_revocations WHERE account_id = 'acct_late000001'")).toBe(1);
+  expect(await n("SELECT 1 FROM accounts WHERE id = 'acct_late000001'")).toBe(0);
+  expect(await n("SELECT 1 FROM accounts WHERE id = 'acct_signup0001'")).toBe(0); // post-R signups are reported, never recreated
 
   // Idempotent: a fresh plan against the merged fork has nothing left to do except the still-blocked deletion.
   const again = await buildPlan(s.raw, fork, R);
-  expect(Object.entries(again.counts).filter(([k, v]) => v && k !== "replay_blocked")).toEqual([]);
+  expect(Object.entries(again.counts).filter(([k, v]) => v && k !== "replay_blocked" && k !== "accounts_absent_in_fork")).toEqual([]);
 });
 
 test("R5 blocked deletion resolved: once the source soft-deleted the owned client, the deletion replays (exit 0)", async () => {
@@ -220,4 +230,23 @@ test("coverage: every table in SCHEMA is classified, and every table with a cred
     }
   }
   expect(Object.keys(COVERAGE).filter((t) => !tables.includes(t))).toEqual([]);
+});
+
+test("direction guard: swapped --source/--fork, a fork that took traffic after cut-over, and a --since before the fork's data are all refused (nothing written)", async () => {
+  const { s, fork, R, sess } = await twoDbs();
+  await afterR(s, sess);
+  await expect(buildPlan(fork, s.raw, R)).rejects.toThrow(/fork_newer_than_source/); // swapped
+  await expect(run({ source: fork, fork: s.raw, since: R, ...labels })).rejects.toThrow(/fork_newer_than_source/);
+  await expect(buildPlan(s.raw, fork, T0 - 1000)).rejects.toThrow(/since_is_before_fork_data/);
+  // Cut-over happened: the fork takes a login newer than anything in the source. A re-run must NOT revoke it.
+  await fork.execute({ sql: "INSERT INTO sessions (id_hash, account_id, auth_time, csrf_token, idle_expires_at, absolute_expires_at) VALUES ('live_after_cutover', ?, ?, 'c', ?, ?)", args: [Y, T0 + 5000, T0 + 99999, T0 + 99999] });
+  await expect(buildPlan(s.raw, fork, R)).rejects.toThrow(/fork_newer_than_source/);
+  expect((await fork.execute("SELECT revoked_at FROM sessions WHERE id_hash = 'live_after_cutover'")).rows[0]?.revoked_at).toBeNull();
+  // A fork that took a new audit row (any event) is refused the same way; the merge's own audit rows are not.
+  const f2 = await twoDbs();
+  await afterR(f2.s, f2.sess);
+  await f2.fork.execute("INSERT INTO audit_log (event) VALUES ('restore.merge')");
+  await buildPlan(f2.s.raw, f2.fork, f2.R);
+  for (let i = 0; i < 400; i++) await f2.fork.execute("INSERT INTO audit_log (event) VALUES ('password.change')");
+  await expect(buildPlan(f2.s.raw, f2.fork, f2.R)).rejects.toThrow(/fork_newer_than_source/);
 });

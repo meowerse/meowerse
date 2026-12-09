@@ -230,3 +230,16 @@ test("retention: account_revocations and rp_session_revocations are pruned stric
 });
 
 // ---- P1 planted defect: the checkpoint write behind LIFECYCLE_EVENTS must turn A1 red (see PR body for the pasted run) ----------------
+
+// ---- STOP CHECK 2 probe: one valid sub + one session touches ALL THREE tables, so a missing table is a 503 (an empty `subs` cannot detect it) ----
+
+test("STOP CHECK 2: the probe {one sub, one 64-hex session} is 200 with the tables and 503 when ANY of the three is missing; {subs:[]} cannot tell", async () => {
+  const probe = { subs: ["acct_probe00001"], sessions: [SID("0")] };
+  for (const t of ["account_tombstones", "account_revocations", "rp_session_revocations"]) {
+    const s = await world();
+    expect((await status(s, probe)).status).toBe(200);
+    await s.raw.execute(`DROP TABLE ${t}`);
+    expect((await status(s, probe)).status, t).toBe(503);
+    expect((await status(s, { subs: [] })).status, `empty subs with ${t} missing`).toBe(200); // why the old check was useless
+  }
+});

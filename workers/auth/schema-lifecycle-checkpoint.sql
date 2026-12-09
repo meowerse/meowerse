@@ -26,6 +26,9 @@ CREATE INDEX IF NOT EXISTS idx_rp_sess_rev_at ON rp_session_revocations(revoked_
 --   SELECT name FROM sqlite_master WHERE name IN ('account_revocations','rp_session_revocations','account_tombstones');   -- expect 3 rows
 --   Fewer than 3: STOP. Do not deploy: password change and sign-out-everywhere would fail (their batches write the checkpoint
 --   unconditionally) and so would account deletion.
--- STOP CHECK 2 (after the deploy, flags unchanged): POST /lifecycle/subject-status with {"subs":[]} as the Meowsenger client
---   returns 200 (needs a lifecycle_recipients row, any status). 503 means a table is missing: roll the app back, re-run this file.
+-- STOP CHECK 2 (after the deploy, flags unchanged): POST /lifecycle/subject-status as the Meowsenger client (Basic auth; needs a
+--   lifecycle_recipients row, any status) with the PROBE body
+--     {"subs":["acct_probe00001"],"sessions":["0000000000000000000000000000000000000000000000000000000000000000"]}
+--   200 = all three tables answer. 503 = a table is missing: roll the app back, re-run this file. ({"subs":[]} is NOT a valid check:
+--   it touches none of the new tables and answers 200 even when they are missing.)
 -- Rollback of the app deploy = previous version. The tables stay (old code ignores them).

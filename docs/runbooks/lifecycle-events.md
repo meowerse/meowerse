@@ -27,7 +27,7 @@ Design: `meowverse-design/2026-12-09-lifecycle-completion-design.md` (§2.1, §3
    `account_revocations` and `rp_session_revocations`). Then the file's STOP CHECK 1: the `sqlite_master` query for
    `account_revocations`, `rp_session_revocations`, `account_tombstones` must return 3 rows. **If it does not, STOP and do not deploy**:
    password change, sign-out-everywhere and account deletion write the checkpoint unconditionally and would fail. After the deploy
-   run STOP CHECK 2 (`{"subs":[]}` to `/lifecycle/subject-status` as the Meowsenger client returns 200). Rollback = previous app
+   run STOP CHECK 2: POST the PROBE body `{"subs":["acct_probe00001"],"sessions":["<64 zeros>"]}` (exact text in the SQL file) to `/lifecycle/subject-status` as the Meowsenger client; it must return 200. (`{"subs":[]}` touches none of the new tables and cannot detect a missing one.) Rollback = previous app
    version; the tables stay.
 
 The new code READS `refresh_tokens.revoked_at` on every refresh, even with the flag off. Apply the one-shot DDL
@@ -90,26 +90,41 @@ tokens, changed passwords, unlinked Telegram, revoked consents, rotated client s
 1. **Verify assumption A1 first** (turso CLI): a PITR restore creates a NEW database from a point in time and leaves the source
    readable. If it does not, see "Residual" below.
 2. Restore into a FORK. Do NOT point the worker at it yet. The source stays untouched and read-only.
-3. Dry run (writes nothing; prints counts per row type, never an account id; exit code is non-zero if any deletion is blocked):
+3. **Freeze the source** (maintenance mode, or Turso read-only) before the FINAL dry run and keep it frozen until cut-over. Anything the
+   source records between the final dry run and the cut-over is otherwise missed. Also keep Meowsenger `LIFECYCLE_RECONCILE` at
+   `"0"` or `"dry"` for the whole Auth restore: accounts created after R exist only in the source and vanish from the fork, and
+   Meowsenger would read them as "gone" and mass-purge them.
+4. Dry run (writes nothing; prints counts per row type, never an account id; exit code is non-zero if any deletion is blocked):
    ```
    SOURCE_AUTH_TOKEN=... FORK_AUTH_TOKEN=... bun workers/auth/scripts/restore-merge.ts \
      --source <source url> --fork <fork url> --since <R, epoch seconds> --counts-out counts.json
    ```
-   Read the counts. `replay_blocked` > 0 means a deleted account still owns an ACTIVE OAuth client in the source: resolve that
-   (soft-delete the client in the source) and re-run the dry run. A blocked deletion is never skipped silently.
-4. Apply (refuses without the dry-run `counts.json` for the SAME source, fork and R, and when a fresh plan no longer matches it):
+   Read the counts.
+   * `replay_blocked` > 0: a deleted account still owns an ACTIVE OAuth client in the source. Resolve that (soft-delete the client in
+     the source) and re-run the dry run. A blocked deletion is never skipped silently.
+   * `accounts_absent_in_fork` = accounts that exist only in the source (signed up after R). They are NOT recreated: those people
+     must sign up again (or restore their rows by hand). Tell the owner the number before cut-over.
+   * `account_tombstones` / `account_checkpoints_copied`: accounts created after R and deleted since; the fork learns they are deleted.
+   * The script refuses (`fork_newer_than_source`, nothing written) when the fork holds a login or audit row newer than the source's
+     newest: swapped `--source`/`--fork`, or a fork that already took traffic. It refuses `since_is_before_fork_data` when the fork holds
+     a login later than `--since + 60 s` (wrong restore point).
+5. Apply (refuses without the dry-run `counts.json` for the SAME source, fork and R, and when a fresh plan no longer matches it):
    ```
    ... restore-merge.ts --source <source url> --fork <fork url> --since <R> --apply --counts counts.json
    ```
    Source wins for security state only; the fork stays the data-recovery copy. A replayed deletion runs the exact deletion
-   batch (audit `account.delete_replayed`) and re-enqueues the `purge` event, which receivers handle idempotently. Re-running after
-   a partial apply needs a new dry run; re-running a finished merge changes nothing.
-5. Cut over by changing the worker's DB secrets to the fork. Then restore the Meowsenger side per its section below.
+   batch (audit `account.delete_replayed`) and re-enqueues the `purge` event, which receivers handle idempotently. A partial apply needs
+   a new dry run. Re-running against the merged fork BEFORE cut-over changes nothing (the plan is empty apart from the informational
+   `accounts_absent_in_fork`).
+6. Cut over by changing the worker's DB secrets to the fork. **Never run the merge again after cut-over**: the fork then holds newer
+   logins than the frozen source and the script refuses; do not work around that (a re-run would sign everyone out). Then restore the
+   Meowsenger side per its section below.
 
-**Residual (owner decision Q1, accepted 2026-12-09):** if the source database is unreadable or destroyed, nothing outside Turso
-records deletions or revocations made after R. They can come back in Auth. The only fallback is Meowsenger's `erased_subjects`
-(deletions only, 90 days, delivered events only), which still refuses erased subjects. Treat a lost source as an incident:
-re-delete known deleted accounts from support records and force a global sign-out.
+**Residual (PROPOSED DEFAULT, pending owner confirmation; not an owner decision):** if the source database is unreadable or destroyed,
+nothing outside Turso records deletions or revocations made after R. They can come back in Auth. The only fallback is Meowsenger's
+`erased_subjects` (deletions only, 90 days, delivered events only), which still refuses erased subjects. The alternative is an
+out-of-band ledger bound to Auth. Until the owner confirms, treat a lost source as an incident: re-delete known deleted accounts
+from support records and force a global sign-out.
 
 ## Alerts
 
