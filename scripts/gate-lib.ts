@@ -1,6 +1,6 @@
 // Pure parts of scripts/gate.ts (separate so bun test coverage sees a fully covered file).
 import { spawn } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, fstatSync, linkSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 export type Stage = {
@@ -40,9 +40,9 @@ export const STAGES: Stage[] = [
 ];
 
 /** Bump when the gate's own semantics change (stages, verdict rules, hash rules): older ledger entries stop being reusable. */
-export const GATE_VERSION = 4;
-/** Exit codes: 0 pass (or reused green), 1 stage failed, 2 usage error, 3 INVALID (tree dirty at start or changed during the run). */
-export const EXIT = { pass: 0, fail: 1, usage: 2, invalid: 3 } as const;
+export const GATE_VERSION = 5;
+/** Exit codes: 0 pass (or reused green), 1 stage failed, 2 usage error, 3 INVALID (tree dirty at start or changed during the run), 4 timed out waiting for another gate's lock. */
+export const EXIT = { pass: 0, fail: 1, usage: 2, invalid: 3, lock: 4 } as const;
 
 export type Verdict = "pass" | "fail" | "invalid";
 /** The toolchain a result is only valid for; part of the reuse key. */
@@ -60,8 +60,22 @@ export type Entry = {
   sha?: string;
   ts?: string;
   stages?: StageRecord[];
+  /** Set by --verify-reuse: "unsound" means a fresh run of `verifyStage` failed on a hash that had a recorded green. */
+  verifyReuse?: "verified" | "unsound";
+  verifyStage?: string;
   [k: string]: unknown;
 };
+
+/** Pure: `stage\0hash` keys that a --verify-reuse run proved unsound. Such a hash is never reusable again, and no green that executed or reused it counts as a duplicate. */
+export function unsoundKeys(ledger: Entry[]): Set<string> {
+  const out = new Set<string>();
+  for (const e of ledger) {
+    if (e.verifyReuse !== "unsound") continue;
+    for (const s of e.stages ?? []) if (s.name === e.verifyStage && s.hash) out.add(`${s.name}\0${s.hash}`);
+  }
+  return out;
+}
+const touchesUnsound = (e: Entry, bad: Set<string>) => (e.stages ?? []).some((s) => s.hash && bad.has(`${s.name}\0${s.hash}`));
 
 /** An unresolved Playwright fingerprint proves nothing about the browser, so it never matches (not even another "unresolved"). */
 const pwMatch = (recorded: string | undefined, tc: Toolchain) =>
@@ -70,8 +84,10 @@ const pwMatch = (recorded: string | undefined, tc: Toolchain) =>
 /** Pure: the earlier green full run that makes this run a duplicate, or undefined. A dirty tree never dedupes; gate version, bun, node and playwright must all match. */
 export function findGreen(ledger: Entry[], tree: string, tc: Toolchain, dirty: boolean): Entry | undefined {
   if (dirty) return undefined;
+  const bad = unsoundKeys(ledger);
   return ledger.find(
     (e) =>
+      !touchesUnsound(e, bad) &&
       e.tree === tree &&
       e.gate === tc.gate &&
       e.bun === tc.bun &&
@@ -92,7 +108,7 @@ export function findStageGreen(
   dirty: boolean,
   browser = false,
 ): { entry: Entry; stage: StageRecord } | undefined {
-  if (dirty) return undefined;
+  if (dirty || unsoundKeys(ledger).has(`${stageName}\0${inputHash}`)) return undefined;
   for (let i = ledger.length - 1; i >= 0; i--) {
     const e = ledger[i]!;
     if (e.dirty || !e.full || e.result !== "pass") continue;
@@ -135,7 +151,20 @@ export function parseLedger(text: string): Entry[] {
 export type WorkspacePkg = { name: string; dir: string; deps: string[] };
 
 /** Root files whose change can affect every workspace/stage. */
-export const GLOBAL_INPUTS = ["tsconfig.base.json", "bunfig.toml", "package.json", "bun.lock", "turbo.json"] as const;
+export const GLOBAL_INPUTS = [
+  "tsconfig.base.json",
+  "bunfig.toml",
+  "package.json",
+  "bun.lock",
+  "turbo.json",
+  // runtime/toolchain pins and package-manager config that can change what an identical source tree does
+  ".npmrc",
+  ".nvmrc",
+  ".node-version",
+  ".bun-version",
+  ".tool-versions",
+  "mise.toml",
+] as const;
 const GLOBAL_SET = new Set<string>([...GLOBAL_INPUTS, "scripts/gate.ts", "scripts/gate-lib.ts"]);
 
 /**
@@ -266,8 +295,11 @@ export function stageInputFiles(
   const addPkgClosure = (pkgName: string) => {
     addGlobals();
     const dirs = [...transitiveDeps(pkgName, graph)].map((n) => graph.get(n)?.dir).filter((d): d is string => !!d);
+    const pkgs = transitiveDeps(pkgName, graph);
     for (const f of allFiles) {
       if (dirs.some((d) => f === d || f.startsWith(`${d}/`))) set.add(f);
+      // audited cross-package files the closure's tests read (same table that drives affectedPackages)
+      else if (EXTRA_FILE_TO_PKGS.some((r) => pkgs.has(r.pkg) && (f === r.prefix || f.startsWith(`${r.prefix}/`)))) set.add(f);
     }
   };
 
@@ -292,10 +324,17 @@ export function stageInputFiles(
 
 /** Pure: optional gitignored dotenv files that could influence a stage's build/runtime output. */
 export function stageDotenvFiles(stageName: string): string[] {
-  if (stageName === "budget" || stageName === "e2e-web") return [".env", "apps/web/.env"];
-  if (stageName === "e2e-auth-web") return [".env", "apps/auth-web/.env"];
-  return [];
+  const app = stageName === "budget" || stageName === "e2e-web" ? "apps/web" : stageName === "e2e-auth-web" ? "apps/auth-web" : undefined;
+  if (!app) return [];
+  // Vite/Astro load .env, .env.local, .env.[mode], .env.[mode].local from the app (and the repo root for wrangler/bun)
+  const names = [".env", ".env.local", ...["development", "production", "test"].flatMap((m) => [`.env.${m}`, `.env.${m}.local`])];
+  return ["", `${app}/`].flatMap((d) => names.map((n) => d + n));
 }
+
+/** Env vars that can change a stage's verdict and so belong to its reuse key (gate-assigned E2E_*, TURBO_*, MEOWERSE_* are deliberately not keyed: they are derived or never reach a reusable verdict). */
+export const KEYED_ENV = (k: string) =>
+  ["CI", "NODE_ENV", "NODE_OPTIONS", "TZ", "LANG", "LC_ALL", "BROWSERSLIST"].includes(k) ||
+  ["PUBLIC_", "VITE_", "ASTRO_", "PLAYWRIGHT_"].some((p) => k.startsWith(p));
 
 /** Pure: deterministic SHA-256 content hash over a stage's inputs, dotenv files, relevant env vars, and toolchain. */
 export function computeStageHash(
@@ -306,13 +345,13 @@ export function computeStageHash(
   tc: Toolchain,
   env: Record<string, string | undefined>,
   browser = false,
+  cmd: string[] = [],
+  platform = `${process.platform}-${process.arch}`,
 ): string {
   const h = new Bun.CryptoHasher("sha256");
-  h.update(`stage:${stageName}\0gate:${tc.gate}\0bun:${tc.bun}\0node:${tc.node}\0`);
+  h.update(`stage:${stageName}\0gate:${tc.gate}\0bun:${tc.bun}\0node:${tc.node}\0platform:${platform}\0cmd:${JSON.stringify(cmd)}\0`);
   if (browser) h.update(`playwright:${tc.playwright ?? ""}\0`);
-  const envKeys = Object.keys(env)
-    .filter((k) => k === "CI" || k === "NODE_ENV" || k.startsWith("PUBLIC_"))
-    .sort();
+  const envKeys = Object.keys(env).filter(KEYED_ENV).sort();
   for (const k of envKeys) h.update(`env:${k}=${env[k] ?? ""}\0`);
   for (const f of [...files].sort()) {
     h.update(`f:${f}\0`);
@@ -405,7 +444,8 @@ const groupAlive = (pid: number) => {
 function procStart(pid: number): string | undefined {
   try {
     const st = readFileSync(`/proc/${pid}/stat`, "utf8");
-    return st.slice(st.lastIndexOf(")") + 2).split(" ")[19];
+    const f = st.slice(st.lastIndexOf(")") + 2).split(" ");
+    return f[0] === "Z" || f[0] === "X" ? undefined : f[19]; // a zombie is dead for identity purposes
   } catch { return undefined; }
 }
 /** SIGTERM the whole group, SIGKILL after `graceMs` if anything is left, then wait (bounded) until the group is gone. */
@@ -427,6 +467,22 @@ export async function interrupt(graceMs = 3000): Promise<void> {
 }
 
 type Pidfile = { gate: number; gateStart?: string; groups: { pgid: number; start?: string }[] };
+/**
+ * Is the process that recorded (pid, start) still the same process? Conservative on purpose: anything we cannot
+ * disprove counts as alive, so an unverifiable identity (no /proc, start time not recorded) never leads to signalling or stealing from a live owner.
+ */
+function ownerAlive(pid: number, start?: string): boolean {
+  const cur = procStart(pid);
+  if (cur !== undefined) return start === undefined || cur === start;
+  if (existsSync("/proc/self/stat")) return false; // /proc works and has no such live process
+  try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === "EPERM"; }
+}
+/** Write `body` to `path` via a same-dir temp file + rename, so a concurrent reader never sees a truncated file. */
+function writeAtomic(path: string, body: string): void {
+  const tmp = `${path}.tmp`;
+  writeFileSync(tmp, body);
+  renameSync(tmp, path);
+}
 const writePidfile = () => {
   if (!pidfile) return;
   try {
@@ -436,7 +492,7 @@ const writePidfile = () => {
       gateStart: procStart(process.pid),
       groups: [...activeGroups].map((pgid) => ({ pgid, start: procStart(pgid) })),
     };
-    writeFileSync(pidfile, JSON.stringify(body));
+    writeAtomic(pidfile, JSON.stringify(body));
   } catch { /* best effort */ }
 };
 /** Directory-scoped pidfile of this gate's stage groups (one file per gate pid; removed when no stage runs). */
@@ -446,24 +502,100 @@ export function setPidfileDir(dir: string): void {
 /** At gate start: reap stage groups left behind by a gate that died without cleanup (SIGKILL, power loss). Returns reaped pgids. */
 export async function reapStale(dir: string, graceMs = 3000): Promise<number[]> {
   const reaped: number[] = [];
-  for (const f of readdirSync(dir).filter((n) => /^meowerse-gate-\d+\.pids$/.test(n))) {
+  for (const f of readdirSync(dir).filter((n) => /^meowerse-gate-\d+\.pids(\.tmp)?$/.test(n))) {
     const path = join(dir, f);
+    const namePid = Number(/\d+/.exec(f)![0]);
     try {
       const rec = JSON.parse(readFileSync(path, "utf8")) as Pidfile;
-      const gateAlive = rec.gate !== process.pid && procStart(rec.gate) !== undefined && procStart(rec.gate) === rec.gateStart;
-      if (gateAlive) continue; // another live gate owns it
+      if (rec.gate !== process.pid && ownerAlive(rec.gate, rec.gateStart)) continue; // another live gate owns it
       for (const g of rec.groups) {
         const cur = procStart(g.pgid);
-        // a pgid cannot be reallocated while members live; if the leader is still present its start time must match
+        // identity check: the recorded leader start time must still match. A group id cannot be reallocated while any
+        // member lives, so "leader gone, group alive" is still our orphan; "leader present with another start time" is a reused pid.
         if (groupAlive(g.pgid) && (cur === undefined || cur === g.start)) {
           await reapGroup(g.pgid, graceMs);
           reaped.push(g.pgid);
         }
       }
-    } catch { /* unreadable pidfile */ }
+    } catch {
+      // unreadable: never delete the file of a gate that may still be alive (a torn read must not unregister live stages)
+      if (namePid !== process.pid && ownerAlive(namePid)) continue;
+    }
     rmSync(path, { force: true });
   }
   return reaped;
+}
+
+/**
+ * Exclusive advisory lock (`link(2)` of a fully written file: atomic, never observed half-written). The holder records
+ * pid + /proc start time; a lock whose holder is gone (SIGKILL, power loss) is stale and is broken by the next
+ * caller. Returns an idempotent release. Residual: two waiters breaking the same stale lock in the same instant
+ * can both end up holding it; that degrades to two concurrent runs (each still valid on its own), never a false verdict.
+ */
+export async function acquireLock(
+  path: string,
+  opts: { waitMs?: number; pollMs?: number; onWait?: (holderPid: number) => void } = {},
+): Promise<() => void> {
+  const mine = JSON.stringify({ pid: process.pid, start: procStart(process.pid) });
+  const tmp = `${path}.${process.pid}.tmp`;
+  writeFileSync(tmp, mine);
+  const deadline = Date.now() + (opts.waitMs ?? 1_800_000);
+  let announced = false;
+  const dropTmp = () => rmSync(tmp, { force: true });
+  process.on("exit", dropTmp); // a signal while waiting ends in process.exit, which skips the finally below
+  try {
+    for (;;) {
+      try { linkSync(tmp, path); break; } catch (err) { if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err; }
+      let raw: string;
+      try { raw = readFileSync(path, "utf8"); } catch { continue; } // released meanwhile
+      let h: { pid: number; start?: string } | undefined;
+      try { h = JSON.parse(raw); } catch { /* corrupt: stale */ }
+      if (h && ownerAlive(h.pid, h.start)) {
+        if (!announced) { announced = true; opts.onWait?.(h.pid); }
+        if (Date.now() > deadline) throw new Error(`timed out waiting for gate lock held by pid ${h.pid}`);
+        await sleep(opts.pollMs ?? 250);
+        continue;
+      }
+      // stale: rename aside so exactly one breaker wins, then check we took the stale lock and not a fresh one
+      const aside = `${path}.stale.${process.pid}`;
+      try { renameSync(path, aside); } catch { continue; }
+      if (readFileSync(aside, "utf8") !== raw) { try { linkSync(aside, path); } catch { /* someone else holds now */ } }
+      rmSync(aside, { force: true });
+    }
+  } finally {
+    process.off("exit", dropTmp);
+    dropTmp();
+  }
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    try { if (readFileSync(path, "utf8") === mine) rmSync(path, { force: true }); } catch { /* already gone */ }
+  };
+}
+
+/** Append one ledger line. If a previous writer died mid-line (no trailing newline) start on a fresh line so the new entry is never glued onto the torn one. */
+export function appendLedger(path: string, entry: unknown): void {
+  let prefix = "";
+  try {
+    const fd = openSync(path, "r");
+    try {
+      const size = fstatSync(fd).size;
+      const last = Buffer.alloc(1);
+      if (size > 0 && readSync(fd, last, 0, 1, size - 1) === 1 && last[0] !== 10) prefix = "\n";
+    } finally { closeSync(fd); }
+  } catch { /* no ledger yet */ }
+  appendFileSync(path, prefix + JSON.stringify(entry) + "\n");
+}
+
+/** Pure: which reusable stage `--verify-reuse[=stage]` re-executes: the named one, else the first (in stage order) that has a reuse hit. */
+export function pickReuseSample(order: string[], hits: Set<string>, want?: string): string | undefined {
+  return want ? (hits.has(want) ? want : undefined) : order.find((n) => hits.has(n));
+}
+
+/** Pure: a reused green verdict is sound only if a fresh execution of the same stage on the same inputs also passes. */
+export function reuseSound(freshRc: number): boolean {
+  return freshRc === 0;
 }
 
 /** Run one stage in its own process group; on abort the whole group (grandchildren included) is reaped before returning. Refuses to start once interrupted; an interrupted stage never reports rc 0. */
