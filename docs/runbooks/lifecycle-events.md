@@ -132,8 +132,8 @@ authenticated access is restored. If the source is unreadable or destroyed:
 1. Restore the fork. Do NOT reopen access yet.
 2. Global invalidation by hand-run SQL on the fork: every `sessions.revoked_at = now`; delete all `refresh_tokens`; revoke all
    `access_tokens`; delete `oauth_codes`, `login_requests`, `login_tickets`, `login_ticket_ctx`, `account_delete_confirmations`;
-   revoke all `management_tokens`; delete all `oauth_client_secrets` (system clients are re-provisioned by the owner, third-party
-   owners rotate via the dashboard).
+   revoke all `management_tokens`; delete all `oauth_client_secrets` (**PROPOSED, pending the owner decision OQ3 (not decided)**: fail closed; system clients re-provisioned
+   by the owner, third-party owners rotate via the dashboard; the alternative leaves secrets rotated in the uncertain window valid).
 3. Re-delete the accounts known to be deleted since R, from support records and from Meowsenger `erased_subjects`.
 4. Disable the password of every account with a known password change since R.
 5. Cut Auth over to the fork, re-provision the Meowsenger client secret (`wrangler secret put OIDC_CLIENT_SECRET`), then arm the

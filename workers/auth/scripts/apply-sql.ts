@@ -16,7 +16,7 @@ import { createClient } from "@libsql/client";
 
 export interface WriteDb { execute(q: string | { sql: string; args?: unknown[] }): Promise<{ rows: Record<string, unknown>[]; rowsAffected: number }> }
 
-/** Strips `--` comments (outside single-quoted strings) and splits on `;`. */
+/** Strips `--` comments (outside single-quoted strings) and splits on `;`. shortcut: no slash-star block comment handling, a statement containing one is refused by isAdditive or fails loudly; upgrade if a DDL file needs them. */
 export function splitStatements(text: string): string[] {
   const out: string[] = [];
   let cur = "", q = false;
@@ -40,10 +40,14 @@ export const isAdditive = (stmt: string) => ALLOWED.some((r) => r.test(stmt));
 export async function applySql(db: WriteDb, text: string, apply: boolean, out: (l: string) => void): Promise<number> {
   const stmts = splitStatements(text);
   const refused = stmts.filter((s) => !isAdditive(s));
-  if (refused.length) { out(`refused ${refused.length} non-additive statement(s); nothing was run`); return 1; }
+  if (refused.length) { for (const r of refused) out(`refused: ${r.replace(/\s+/g, " ").slice(0, 100)}`); out(`${refused.length} non-additive statement(s); nothing was run`); return 1; }
   const wp3 = (await db.execute("SELECT name FROM sqlite_master WHERE name IN ('lifecycle_recipients','lifecycle_outbox','account_tombstones')")).rows.length;
   if (wp3 !== 3) { out(`STOP CHECK 0 failed: ${wp3}/3 WP3 tables exist; apply the WP3 one-shot first`); return 1; }
-  if (!apply) { out(`dry run: ${stmts.length} additive statement(s) would run; re-run with --apply`); return 0; }
+  if (!apply) {
+    for (const s of stmts) out(`would run: ${s.replace(/\s+/g, " ").slice(0, 100)}`);
+    out(`dry run: ${stmts.length} additive statement(s); re-run with --apply`);
+    return 0;
+  }
   let ok = 0, dup = 0;
   for (const [i, s] of stmts.entries()) {
     try { await db.execute(s); ok++; } catch (e) {

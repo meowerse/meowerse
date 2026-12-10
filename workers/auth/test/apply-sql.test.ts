@@ -34,6 +34,7 @@ test("a file with one forbidden statement runs NOTHING", async () => {
   const db = await pre();
   const r = await run((o) => applySql(db as unknown as WriteDb, "CREATE TABLE IF NOT EXISTS z1 (a);\nDROP TABLE accounts;", true, o));
   expect(r.code).toBe(1);
+  expect(r.text).toContain("refused: DROP TABLE accounts");
   expect(await tables(db as unknown as WriteDb)).not.toContain("z1");
 });
 
@@ -50,6 +51,8 @@ test("the shipped checkpoint file: dry run writes nothing; --apply creates the t
   const w = db as unknown as WriteDb;
   const dry = await run((o) => main([CHECKPOINT], w, o));
   expect(dry.code).toBe(0);
+  expect(dry.text).toContain("would run: CREATE TABLE IF NOT EXISTS account_revocations");
+  expect(dry.text).toContain("dry run: 4 additive statement(s)");
   expect(await tables(w)).not.toContain("account_revocations");
   const a = await run((o) => main([CHECKPOINT, "--apply"], w, o));
   expect(a.text).toBe("applied 4 statement(s), 0 already present");

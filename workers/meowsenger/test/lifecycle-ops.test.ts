@@ -1,6 +1,10 @@
 import { test, expect } from "vitest";
 import { DatabaseSync } from "node:sqlite";
-import { readFileSync } from "node:fs";
+import { readFileSync, mkdtempSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { main, d1Args, JOB_ID, type D1 } from "../scripts/lifecycle-ops";
 
 const SCHEMA_SQL = readFileSync(new URL("../schema.sql", import.meta.url), "utf8");
@@ -71,6 +75,32 @@ test("counts: pending / parked / completed / outbox, no subject ids", () => {
     "outbox=total:2 unsent:1",
   ].join("\n"));
   expect(r.text).not.toContain("acct_secretsub01");
+});
+
+test("counts: A4 state (schema-lifecycle.sql applied, the ALTER not yet) prints erased_subjects and exits 0", () => {
+  const ddl = readFileSync(new URL("../schema-lifecycle.sql", import.meta.url), "utf8");
+  const t = remote({ ddl: SCHEMA_SQL.slice(0, 0) + "CREATE TABLE users (id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, display_name TEXT, avatar_url TEXT, verified INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL); CREATE TABLE sessions (id TEXT PRIMARY KEY, user_id TEXT);" + ddl });
+  const r = go(["counts"], t.d1);
+  expect(r.code).toBe(0);
+  expect(r.text).toContain("pending_jobs=absent");
+  expect(r.text).toContain("parked_jobs=absent");
+  expect(r.text).toContain("erased_subjects=0");
+  expect(r.text).toContain("dead_items=absent");
+  expect(r.text).toContain("outbox=absent");
+});
+
+test("preflight-meowsenger.sh: schema differs (1) and wrangler/network failure (2) are distinguished; 0 passes", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pf-"));
+  const run = (code: number) => {
+    const f = join(dir, `ops${code}.sh`);
+    writeFileSync(f, `#!/bin/sh\nexit ${code}\n`, { mode: 0o755 });
+    return spawnSync("bash", [fileURLToPath(new URL("../../../infra/cloudflare/preflight-meowsenger.sh", import.meta.url))], { env: { ...process.env, LIFECYCLE_OPS: f }, encoding: "utf8" });
+  };
+  expect(run(0).status).toBe(0);
+  const diff = run(1);
+  expect([diff.status, diff.stderr]).toEqual([1, expect.stringContaining("schema differs")]);
+  const net = run(2);
+  expect([net.status, net.stderr]).toEqual([1, expect.stringContaining("NOT a schema verdict")]);
 });
 
 test("counts: an absent table is reported, not a crash (A4 accepts absent erased_subjects)", () => {

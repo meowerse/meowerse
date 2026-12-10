@@ -59,7 +59,18 @@
         "$TURBO_DEFAULT$",
         "../../packages/auth-sdk/src/**",
         "../../infra/cloudflare/preflight-auth.sh",
+        "../../infra/cloudflare/preflight-meowsenger.sh",
+        "../../scripts/schema-diff.ts",
         "../../.github/workflows/deploy.yml"
+      ],
+      "outputs": ["coverage/**"]
+    },
+    "@meowerse/meowsenger-worker#test": {
+      "dependsOn": ["^build"],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "../../infra/cloudflare/preflight-meowsenger.sh",
+        "../../scripts/schema-diff.ts"
       ],
       "outputs": ["coverage/**"]
     },

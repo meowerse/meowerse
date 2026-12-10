@@ -28,9 +28,9 @@ export const realD1: D1 = (sql) => {
 };
 
 const n = (rows: Record<string, unknown>[], k = "n") => Number(rows[0]?.[k] ?? 0);
-/** A missing table is reported as `absent` (A4 accepts that), any other failure propagates. */
+/** A missing table or column (A4 state: lifecycle DDL applied, the ALTER not yet) is reported as `absent`; any other failure propagates. */
 function orAbsent<T>(f: () => T): T | "absent" {
-  try { return f(); } catch (e) { if (/no such table/i.test(String(e))) return "absent"; throw e; }
+  try { return f(); } catch (e) { if (/no such (table|column)/i.test(String(e))) return "absent"; throw e; }
 }
 
 export function schema(d1: D1, out: (l: string) => void, allow: string[], wranglerJsonc = readFileSync(`${dir}wrangler.jsonc`, "utf8"), schemaSql = readFileSync(`${dir}schema.sql`, "utf8")): number {
@@ -90,5 +90,5 @@ export function main(argv: string[], d1: D1, out: (l: string) => void): number {
 }
 
 if (import.meta.main) {
-  try { process.exit(main(process.argv.slice(2), realD1, console.log)); } catch (e) { console.error(e instanceof Error ? e.message.split("\n")[0] : "failed"); process.exit(1); }
+  try { process.exit(main(process.argv.slice(2), realD1, console.log)); } catch (e) { console.error(e instanceof Error ? e.message.split("\n")[0] : "failed"); process.exit(2); }
 }
