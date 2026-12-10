@@ -201,6 +201,22 @@ reported local logouts).
    var (the deploy is the audit trail); sessions of accounts deleted after R are then valid again until reconciled by hand.
 7. A restored Conversation DO still needs the `reapply` job per chat (below).
 
+## Restore gate: logout-report drain proof (C3, 2026-12-10)
+
+A local logout is reported to Auth right after it happens (inline, off the response path; the `rp_logout_outbox` row is the durable
+retry, the cron resends). A D1 restore can still roll back an unsent row, which would bring that session back. So the gate's session
+phase (S) now **signs out every restored session by default** (it still asks Auth about each page, so gone subs are classified and
+re-purged as before). The precise per-session rules apply only when the arming row carries a valid proof:
+
+1. The gate deploy (step 1 above) is live: it closes `/auth/logout`, so the outbox can only shrink.
+2. `SELECT COUNT(*), SUM(sent_at IS NULL) AS unsent FROM rp_logout_outbox;` shows `unsent = 0` (rows older than 8 days are pruned and never count).
+3. Note that read time in epoch ms as `<D>`. Then restore (step 2).
+4. Arm with `"drained_at":<D>` added to the arming JSON (step 3).
+
+`drained_at` is honoured only if it is a number with `R <= drained_at <= now + 60 s`; absent, non-numeric, before R or in the future
+(clock skew) counts as no proof. If D1 or Auth was unreadable at step 2, omit it: every Meowsenger session ends and users sign in again
+through their Auth SSO session. The done line ends with `mode=precise` or `mode=all`.
+
 ## Requeue a parked job
 
 A chat that keeps failing is retried with backoff (5 min doubling to a 6 h cap, 14 attempts, about 2 days), then its item is dead and
