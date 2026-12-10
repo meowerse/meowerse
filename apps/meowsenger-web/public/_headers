@@ -40,6 +40,8 @@
   X-Robots-Tag: noindex
 /404*
   X-Robots-Tag: noindex
+/maintenance*
+  X-Robots-Tag: noindex
 
 # Service worker + its imported identity-gate script: always revalidate so a fix
 # reaches browsers promptly (importScripts'd files use the HTTP cache by default).

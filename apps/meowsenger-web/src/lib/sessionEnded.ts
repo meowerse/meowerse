@@ -19,12 +19,15 @@ export function setSnapshotSource(fn: (() => EndedSnapshot) | null): void { sour
 
 export function getEndedSnapshot(): EndedSnapshot | null { return snapshot; }
 
+/** Capture the mounted composer's draft now (no chat view mounted: keep the draft already held, never replace it with nothing). */
+export function captureSnapshot(): void {
+  try { snapshot = source ? source() : snapshot; } catch { snapshot = null; }
+}
+
 export function notifySessionEnded(): void {
   if (ended) return;
   ended = true;
-  // No chat view mounted (e.g. ended again while the banner shows): keep the draft we
-  // already hold instead of replacing it with nothing.
-  try { snapshot = source ? source() : snapshot; } catch { snapshot = null; }
+  captureSnapshot();
   for (const l of [...listeners]) l();
 }
 

@@ -18,5 +18,5 @@ export const PAGES = {
     "/terms/": "Meowsenger terms of use in short, with a link to the full meowerse terms.",
   },
   unlisted: {},
-  private: ["/app/", "/join/", "/404"],
+  private: ["/app/", "/join/", "/maintenance/", "/404"],
 } as const satisfies SeoPages;

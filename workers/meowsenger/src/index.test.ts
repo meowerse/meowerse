@@ -371,3 +371,51 @@ describe("default fetch export", () => {
     expect(await res.json()).toEqual({ ok: true });
   });
 });
+
+describe("restore gate: maintenance page", () => {
+  const PAGE = "<html><body><h1>maintenance</h1></body></html>";
+  const assets = (status = 200) => ({ fetch: async (r: Request | URL) => {
+    const u = r instanceof URL ? r : new URL(r.url);
+    return u.pathname === "/maintenance/" && status === 200
+      ? new Response(PAGE, { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "public, max-age=3600" } })
+      : new Response("nf", { status: 404 });
+  } });
+  const gated = (open: boolean, a: unknown = assets()) => ({
+    env: { ...env, LIFECYCLE_RESTORE_GATE: "rg1", ASSETS: a } as unknown as Env,
+    deps: { now: () => 1, getDb: () => ({ first: async () => (open ? { v: '{"phase":"done"}' } : undefined) }) } as never,
+  });
+  const nav = (p: string, accept = "text/html,application/xhtml+xml") => new Request(`https://meowsenger.alxnko.dev${p}`, { headers: { Accept: accept } });
+
+  it("closed gate + html navigation: the 503 maintenance page, never cached or indexed", async () => {
+    const g = gated(false);
+    for (const p of ["/auth/login", "/auth/callback"]) {
+      const r = await handle(nav(p), g.env, g.deps);
+      expect(r.status, p).toBe(503);
+      expect(await r.text()).toBe(PAGE);
+      expect(r.headers.get("Retry-After")).toBe("60");
+      expect(r.headers.get("Cache-Control")).toBe("no-store");
+      expect(r.headers.get("X-Robots-Tag")).toBe("noindex");
+      expect(r.headers.get("Content-Type")).toContain("text/html");
+    }
+  });
+  it("closed gate: API reads and non-GET keep the JSON body the SPA matches on; a missing page falls back to JSON", async () => {
+    const g = gated(false);
+    const j = await handle(nav("/api/session", "application/json"), g.env, g.deps);
+    expect(j.status).toBe(503);
+    expect(await j.json()).toEqual({ error: "restore_reconciling" });
+    const post = await handle(new Request("https://meowsenger.alxnko.dev/auth/login", { method: "POST", headers: { Accept: "text/html" } }), g.env, g.deps);
+    expect(await post.json()).toEqual({ error: "restore_reconciling" });
+    const g2 = gated(false, assets(404));
+    expect(await (await handle(nav("/auth/login"), g2.env, g2.deps)).json()).toEqual({ error: "restore_reconciling" });
+  });
+  it("/health stays 200 while closed; an OPEN gate or no gate never serves the page", async () => {
+    const g = gated(false);
+    expect((await handle(nav("/health"), g.env, g.deps)).status).toBe(200);
+    const open = gated(true);
+    const r = await handle(nav("/nope"), open.env, open.deps);
+    expect(r.status).toBe(404);
+    expect(await r.text()).not.toContain("maintenance");
+    const none = { ...open.env, LIFECYCLE_RESTORE_GATE: undefined } as Env;
+    expect((await handle(nav("/nope"), none, open.deps)).status).toBe(404);
+  });
+});

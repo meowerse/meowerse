@@ -46,6 +46,7 @@ vi.mock("./Chat", () => ({
 }));
 
 import AppShell from "./AppShell";
+import { clearMaintenance, hasMaintenance, notifyMaintenance as notifyMaintenanceForTest } from "../lib/maintenance";
 import { getEndedSnapshot, notifySessionEnded, resetSessionEnded, setSnapshotSource } from "../lib/sessionEnded";
 
 const authed = { ok: true, status: 200, data: { authenticated: true, user: { id: "u1" } } };
@@ -62,6 +63,7 @@ beforeEach(() => {
   H.chatsResult = { ok: true, status: 200, data: [{ id: "chat-of-u1" }] };
   replace.mockClear();
   resetSessionEnded();
+  clearMaintenance();
   Object.defineProperty(window, "location", { value: { ...window.location, replace }, configurable: true });
 });
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); setSnapshotSource(null); setVisibility("visible"); });
@@ -483,5 +485,129 @@ describe("AppShell", () => {
       await restore(false);
       expect(H.calls).toBe(1);
     });
+  });
+
+describe("AppShell maintenance (restore gate closed)", () => {
+  const gate503 = { ok: false, error: { kind: "http", status: 503, body: { error: "restore_reconciling" }, retryAfterMs: 60_000 } };
+
+  it("boot 503 restore_reconciling shows the maintenance state (no redirect, no ended banner, no promise of duration or 'nothing lost')", async () => {
+    H.results = [gate503];
+    render(<AppShell base="" />);
+    const h = await screen.findByRole("heading", { name: /temporarily unavailable/ });
+    await waitFor(() => expect(document.activeElement).toBe(h));
+    const text = screen.getByRole("status").textContent ?? "";
+    expect(text).toMatch(/checks again by itself/);
+    expect(text).toMatch(/may need to be redone/);
+    expect(text).not.toMatch(/nothing (was )?lost|no data|minutes|hours|back (in|by|at)/i);
+    expect(replace).not.toHaveBeenCalled();
+    expect(screen.queryByText(/your session ended/)).toBeNull();
+    expect(screen.queryByTestId("chat")).toBeNull();
+  });
+
+  it("any OTHER 503 stays 'unreachable' (planted defect: mapping every 503 to maintenance turns this red)", async () => {
+    H.results = [{ ok: false, error: { kind: "http", status: 503, body: { error: "something_else" } } }];
+    render(<AppShell base="" />);
+    await screen.findByText(/can't reach meowsenger/);
+    expect(screen.queryByRole("heading", { name: /temporarily unavailable/ })).toBeNull();
+  });
+
+  it("the signal while in the app unmounts Chat and hands the draft back (copy), memory only", async () => {
+    render(<AppShell base="" />);
+    await screen.findByTestId("chat");
+    setSnapshotSource(() => ({ draft: "my unsent words", pendingSend: false }));
+    H.results = [gate503];
+    act(() => { notifyMaintenanceForTest(); });
+    await screen.findByRole("heading", { name: /temporarily unavailable/ });
+    expect(screen.queryByTestId("chat")).toBeNull();
+    expect((screen.getByLabelText(/your unsent message/) as HTMLTextAreaElement).value).toBe("my unsent words");
+    expect(getEndedSnapshot()?.draft).toBe("my unsent words");
+  });
+
+  it("polls getSession no sooner than 30s (and at the Retry-After floor), then recovers into the app on 200 authenticated", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    H.results = [gate503, gate503, authed];
+    render(<AppShell base="" />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(H.calls).toBe(1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(59_000); });
+    expect(H.calls).toBe(1); // Retry-After 60s is the floor
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+    expect(H.calls).toBe(2);
+    expect(screen.getByRole("heading", { name: /temporarily unavailable/ })).toBeTruthy(); // still 503: stays in maintenance
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(screen.getByTestId("chat")).toBeTruthy();
+    expect(hasMaintenance()).toBe(false);
+  });
+
+  it("a hidden tab does not poll", async () => {
+    vi.useFakeTimers();
+    H.results = [gate503];
+    render(<AppShell base="" />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    setVisibility("hidden");
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    const after = H.calls; // the timer scheduled while visible may fire once; its reschedule must not (hidden)
+    await act(async () => { await vi.advanceTimersByTimeAsync(600_000); });
+    expect(H.calls).toBeLessThanOrEqual(after + 1);
+  });
+
+  it.each([
+    ["401", { ok: false, error: { kind: "unauthorized", status: 401 } }],
+    ["200 signed out", { ok: true, status: 200, data: { authenticated: false } }],
+  ])("recovery with %s lands on the existing ended banner (never a redirect)", async (_n, next) => {
+    vi.useFakeTimers();
+    H.results = [gate503, next];
+    render(<AppShell base="" />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(80_000); });
+    expect(screen.getByText(/your session ended/)).toBeTruthy();
+    expect(replace).not.toHaveBeenCalled();
+  });
+
+  it("recovery with an unsent draft keeps it on screen until the user continues", async () => {
+    vi.useFakeTimers();
+    render(<AppShell base="" />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(screen.getByTestId("chat")).toBeTruthy();
+    setSnapshotSource(() => ({ draft: "keep me", pendingSend: false }));
+    H.results = [authed];
+    H.calls = 0;
+    act(() => { notifyMaintenanceForTest(); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(80_000); });
+    expect(screen.getByRole("heading", { name: /meowsenger is back/ })).toBeTruthy();
+    expect((screen.getByLabelText(/your unsent message/) as HTMLTextAreaElement).value).toBe("keep me");
+    fireEvent.click(screen.getByRole("button", { name: "continue" }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(screen.getByTestId("chat")).toBeTruthy();
+  });
+});
+
+  it("ended raised first, then a 503 moved us to maintenance: a 401 poll still ends in the ended banner", async () => {
+    vi.useFakeTimers();
+    render(<AppShell base="" />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    H.results = [{ ok: false, error: { kind: "unauthorized", status: 401 } }];
+    H.calls = 0;
+    act(() => { notifySessionEnded(); });
+    act(() => { notifyMaintenanceForTest(); });
+    expect(screen.getByRole("heading", { name: /temporarily unavailable/ })).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(80_000); });
+    expect(screen.getByText(/your session ended/)).toBeTruthy();
+  });
+
+  it("a DIFFERENT account on recovery never sees the previous user's draft; it re-boots as them", async () => {
+    vi.useFakeTimers();
+    render(<AppShell base="" />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    setSnapshotSource(() => ({ draft: "u1 private words", pendingSend: false }));
+    H.results = [{ ok: true, status: 200, data: { authenticated: true, user: { id: "u2" } } }];
+    H.calls = 0;
+    act(() => { notifyMaintenanceForTest(); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(80_000); });
+    expect(screen.getByTestId("chat").getAttribute("data-user")).toBe("u2");
+    expect(screen.queryByText(/u1 private words/)).toBeNull();
+    expect(screen.queryByLabelText(/your unsent message/)).toBeNull();
+    expect(getEndedSnapshot()).toBeNull();
   });
 });
