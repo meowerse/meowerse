@@ -2,5 +2,5 @@
   // Tests run in node (vitest node pool) or workerd; node:* imports need @types/node.
   "extends": "../../tsconfig.base.json",
   "compilerOptions": { "types": ["@cloudflare/workers-types", "node"], "noEmit": true },
-  "include": ["src", "test", "scripts/restore-merge.ts"]
+  "include": ["src", "test", "scripts/restore-merge.ts", "scripts/schema-preflight.ts", "scripts/apply-sql.ts"]
 }

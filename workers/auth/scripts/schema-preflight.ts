@@ -1,0 +1,163 @@
+/**
+ * Activation preflight for Auth (design 2026-12-10 section 5, C1). READ-ONLY: the database handle is wrapped so any statement
+ * that is not a single SELECT throws before it is sent. Connection comes from the environment and is never printed:
+ * DATABASE_URL, DATABASE_AUTH_TOKEN (the same names the Worker secrets use; whether they name the SAME database the live
+ * Worker uses is proven by `--account`, see runbook phase 0.7).
+ *
+ *   bun workers/auth/scripts/schema-preflight.ts [--expect-missing a,b,t.c]   every SCHEMA table/column/index vs prod, + Meowsenger client
+ *   bun workers/auth/scripts/schema-preflight.ts --deploy-check                diff only; exit 1 on ANY difference (deploy-auth.sh)
+ *   ... --probe                       the exact SELECTs POST /lifecycle/subject-status runs against the three checkpoint tables
+ *   ... --account <id> [--require-session]   counts for one test identity (sessions created <10 min, revocation rows, tombstones)
+ *   ... --rp-revocations <client_id>  count of rp_session_revocations for a client
+ *   ... --post-deploy <issuer>        openid-configuration 200 and unauthenticated session-revocations answers 401 invalid_client
+ *   ... --versions | --flags | --secrets   deployed versions, wrangler.jsonc flags on HEAD, Worker secret NAMES (no database needed)
+ */
+import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { createClient } from "@libsql/client";
+import { SCHEMA } from "../src/db";
+import { schemaDiff, schemaOf } from "../../../scripts/schema-diff";
+
+export const MEOWSENGER_CLIENT = "mw_3r2h7kHnfV_tOLGTTND4Yw";
+const PROBE_SUB = "acct_probe00001";
+const PROBE_SESSION = "0".repeat(64);
+const root = new URL("../../../", import.meta.url).pathname;
+
+export interface ReadDb { execute(q: string | { sql: string; args?: unknown[] }): Promise<{ rows: Record<string, unknown>[] }> }
+
+/** Only a single SELECT passes. Everything else (writes, PRAGMA, multi-statement) throws before reaching the database. */
+export function readOnly(db: ReadDb): ReadDb {
+  return {
+    execute(q) {
+      const sql = typeof q === "string" ? q : q.sql;
+      if (!/^\s*select\b/i.test(sql) || sql.replace(/;\s*$/, "").includes(";")) throw new Error("preflight_read_only: refused a non-SELECT statement");
+      return db.execute(q);
+    },
+  };
+}
+
+async function remoteSchema(db: ReadDb) {
+  const rows = (await db.execute("SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL AND type IN ('table','index') AND name NOT LIKE 'sqlite_%'")).rows;
+  return schemaOf(rows.map((r) => String(r.sql)));
+}
+
+export async function authSchemaDiff(db: ReadDb): Promise<string[]> {
+  return schemaDiff(schemaOf(SCHEMA), await remoteSchema(db));
+}
+
+async function count(db: ReadDb, sql: string, args: unknown[] = []): Promise<number> {
+  return Number((await db.execute({ sql, args })).rows[0]?.n ?? 0);
+}
+
+export function wranglerVar(file: string, name: string): string | undefined {
+  return new RegExp(`"${name}"\\s*:\\s*"([^"]*)"`).exec(readFileSync(file, "utf8"))?.[1];
+}
+
+const FLAGS: [string, string, string, string][] = [
+  ["auth", "workers/auth/wrangler.jsonc", "LIFECYCLE_EVENTS", "0"],
+  ["meowsenger", "workers/meowsenger/wrangler.jsonc", "LIFECYCLE_RECEIVER", "0"],
+  ["meowsenger", "workers/meowsenger/wrangler.jsonc", "LIFECYCLE_RECONCILE", "0"],
+  ["meowsenger", "workers/meowsenger/wrangler.jsonc", "LIFECYCLE_ORPHAN_CLEANUP", "0"],
+  ["meowsenger", "workers/meowsenger/wrangler.jsonc", "LIFECYCLE_RESTORE_GATE", ""],
+];
+const SECRETS: [string, string][] = [["auth", "STATE_SECRET"], ["meowsenger", "OIDC_CLIENT_SECRET"]];
+
+export type Wrangler = (worker: "auth" | "meowsenger", args: string[]) => string;
+export const realWrangler: Wrangler = (worker, args) => {
+  const r = spawnSync("bunx", ["wrangler", ...args], { cwd: `${root}workers/${worker}`, encoding: "utf8" });
+  if (r.status !== 0) throw new Error(`wrangler ${args[0]} failed for ${worker}`); // stderr may echo config: not printed
+  return r.stdout;
+};
+
+export interface Deps { db?: ReadDb; fetch: typeof fetch; wrangler: Wrangler; out: (l: string) => void; rootDir: string }
+
+const flagVal = (a: string[], f: string) => (a.includes(f) ? a[a.indexOf(f) + 1] : undefined);
+
+export async function run(argv: string[], d: Deps): Promise<number> {
+  const { out } = d;
+  let bad = 0;
+  const fail = (l: string) => { bad++; out(l); };
+  const expect = flagVal(argv, "--expect-missing");
+  const account = flagVal(argv, "--account");
+  const rpClient = flagVal(argv, "--rp-revocations");
+  const issuer = flagVal(argv, "--post-deploy");
+  const dbSide = argv.includes("--probe") || !!account || !!rpClient;
+  const noDb = !!issuer || ["--versions", "--flags", "--secrets"].some((f) => argv.includes(f));
+  const needDb = dbSide || !noDb;
+
+  if (issuer) {
+    const cfg = await d.fetch(`${issuer}/.well-known/openid-configuration`);
+    out(`openid_configuration status=${cfg.status}`);
+    if (cfg.status !== 200) bad++;
+    const r = await d.fetch(`${issuer}/lifecycle/session-revocations`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+    const err = ((await r.json().catch(() => ({}))) as { error?: string }).error;
+    out(`session_revocations_unauthenticated status=${r.status} error=${err}`);
+    if (r.status !== 401 || err !== "invalid_client") bad++;
+  }
+  if (argv.includes("--flags")) {
+    for (const [w, file, name, want] of FLAGS) {
+      const got = wranglerVar(`${d.rootDir}${file}`, name);
+      (got === want ? out : fail)(`flag ${w}.${name}=${got === undefined ? "<missing>" : JSON.stringify(got)} ${got === want ? "ok" : `DIFFERS (want ${JSON.stringify(want)})`}`);
+    }
+  }
+  if (argv.includes("--secrets")) {
+    for (const [w, name] of SECRETS) {
+      const listed = new RegExp(`"name"\\s*:\\s*"${name}"`).test(d.wrangler(w as "auth", ["secret", "list"]));
+      (listed ? out : fail)(`secret ${w}.${name} ${listed ? "present" : "MISSING"}`);
+    }
+  }
+  if (argv.includes("--versions")) {
+    for (const w of ["auth", "meowsenger"] as const) {
+      const list = JSON.parse(d.wrangler(w, ["deployments", "list", "--json"])) as { id: string; created_on: string; versions?: { version_id: string }[] }[];
+      for (const x of [...list].sort((a, b) => b.created_on.localeCompare(a.created_on)).slice(0, 3)) {
+        out(`${w} deployment=${x.id.slice(0, 8)} version=${(x.versions?.[0]?.version_id ?? "?").slice(0, 8)} at=${x.created_on}`);
+      }
+    }
+  }
+  if (needDb) {
+    if (!d.db) throw new Error("preflight_no_db: set DATABASE_URL and DATABASE_AUTH_TOKEN");
+    const db = d.db;
+    if (argv.includes("--probe")) {
+      const probes: [string, unknown[]][] = [
+        ["SELECT account_id, deleted_at FROM account_tombstones WHERE account_id IN (?)", [PROBE_SUB]],
+        ["SELECT account_id, revoked_before FROM account_revocations WHERE account_id IN (?)", [PROBE_SUB]],
+        ["SELECT session_id FROM rp_session_revocations WHERE client_id = ? AND session_id IN (?)", [MEOWSENGER_CLIENT, PROBE_SESSION]],
+      ];
+      for (const [sql, args] of probes) {
+        try { await db.execute({ sql, args }); out(`probe ok ${sql.split(" FROM ")[1]?.split(" ")[0]}`); } catch { fail(`probe FAILED ${sql.split(" FROM ")[1]?.split(" ")[0]}`); }
+      }
+    }
+    if (account) {
+      const s = await count(db, "SELECT COUNT(*) AS n FROM sessions WHERE account_id = ? AND created_at >= datetime('now','-10 minutes')", [account]);
+      out(`sessions_last10m=${s} account_revocations=${await count(db, "SELECT COUNT(*) AS n FROM account_revocations WHERE account_id = ?", [account])} tombstones=${await count(db, "SELECT COUNT(*) AS n FROM account_tombstones WHERE account_id = ?", [account])}`);
+      if (argv.includes("--require-session") && s === 0) fail("no_fresh_session: DATABASE_URL is not the database the live Worker writes. STOP.");
+    }
+    if (rpClient) out(`rp_session_revocations=${await count(db, "SELECT COUNT(*) AS n FROM rp_session_revocations WHERE client_id = ?", [rpClient])}`);
+    if (!dbSide) {
+      const diff = await authSchemaDiff(db);
+      const want = expect ? expect.split(",").filter(Boolean).sort() : [];
+      out(`schema_diff=${diff.length ? diff.join(",") : "none"}`);
+      if (JSON.stringify(diff) !== JSON.stringify(want)) fail(expect ? `schema_diff_unexpected expected=${want.join(",")}` : "schema_differs");
+      if (!argv.includes("--deploy-check")) {
+        const client = flagVal(argv, "--client") ?? MEOWSENGER_CLIENT;
+        const c = (await db.execute({ sql: "SELECT client_type, first_party, owner_account_id, deleted_at FROM oauth_clients WHERE client_id = ?", args: [client] })).rows[0];
+        const ok = !!c && c.client_type === "confidential" && Number(c.first_party) === 1 && c.owner_account_id === "acct_system" && c.deleted_at == null;
+        const rec = (await db.execute({ sql: "SELECT status FROM lifecycle_recipients WHERE client_id = ?", args: [client] }).catch(() => ({ rows: [] as Record<string, unknown>[] }))).rows[0];
+        const hostsVar = wranglerVar(`${d.rootDir}workers/auth/wrangler.jsonc`, "LIFECYCLE_RECIPIENT_HOSTS") ?? "";
+        const hostOk = hostsVar.split(",").map((h) => h.trim()).includes("meowsenger.alxnko.dev");
+        out(`client=${ok ? "eligible" : "NOT_ELIGIBLE"} recipient=${rec ? String(rec.status) : "none"} recipient_hosts_ok=${hostOk}`);
+        if (!ok || !hostOk) bad++;
+      }
+    }
+  }
+  return bad ? 1 : 0;
+}
+
+if (import.meta.main) {
+  const url = process.env.DATABASE_URL;
+  const db = url ? readOnly(createClient({ url, authToken: process.env.DATABASE_AUTH_TOKEN }) as unknown as ReadDb) : undefined;
+  run(process.argv.slice(2), { db, fetch, wrangler: realWrangler, out: console.log, rootDir: root }).then(
+    (c) => process.exit(c),
+    (e) => { console.error(e instanceof Error ? e.message.split("\n")[0] : "preflight_failed"); process.exit(1); },
+  );
+}
