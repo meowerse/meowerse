@@ -183,6 +183,22 @@
         "wrangler": "4.116.0",
       },
     },
+    "workers/lifecycle-int": {
+      "name": "@meowerse/lifecycle-int",
+      "version": "0.0.0",
+      "dependencies": {
+        "@libsql/client": "^0.17.4",
+        "@meowerse/auth": "workspace:*",
+        "@meowerse/auth-shared": "workspace:*",
+      },
+      "devDependencies": {
+        "@cloudflare/workers-types": "^4.20260702.1",
+        "@meowerse/auth-worker": "workspace:*",
+        "@meowerse/meowsenger-worker": "workspace:*",
+        "@types/node": "^26.6.6",
+        "vitest": "^5.1.1",
+      },
+    },
     "workers/meowsenger": {
       "name": "@meowerse/meowsenger-worker",
       "version": "0.0.0",
@@ -529,6 +545,8 @@
     "@meowerse/auth-worker": ["@meowerse/auth-worker@workspace:workers/auth"],
 
     "@meowerse/edge-worker": ["@meowerse/edge-worker@workspace:workers/edge"],
+
+    "@meowerse/lifecycle-int": ["@meowerse/lifecycle-int@workspace:workers/lifecycle-int"],
 
     "@meowerse/meowsenger-web": ["@meowerse/meowsenger-web@workspace:apps/meowsenger-web"],
 

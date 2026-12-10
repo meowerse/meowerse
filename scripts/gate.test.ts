@@ -154,7 +154,7 @@ test("mutating a file in package X invalidates X and its dependents, not unrelat
   // 1. Mutating packages/ts-shared affects ts-shared + api-worker + meowsenger-worker, NOT web/auth-web/ui.
   const tsAff = affectedPackages(["packages/ts-shared/src/index.ts"], graph);
   expect(tsAff.all).toBe(false);
-  expect(tsAff.affected).toEqual(["@meowerse/api-worker", "@meowerse/meowsenger-worker", "@meowerse/ts-shared"]);
+  expect(tsAff.affected).toEqual(["@meowerse/api-worker", "@meowerse/lifecycle-int", "@meowerse/meowsenger-worker", "@meowerse/ts-shared"]);
 
   // 2. Mutating packages/ui affects ui + all 3 Astro apps + auth-worker + meowsenger-worker, NOT api-worker/auth-bot/edge.
   const uiAff = affectedPackages(["packages/ui/src/lib/theme.ts"], graph);
@@ -162,6 +162,7 @@ test("mutating a file in package X invalidates X and its dependents, not unrelat
   expect(uiAff.affected).toEqual([
     "@meowerse/auth-web",
     "@meowerse/auth-worker",
+    "@meowerse/lifecycle-int",
     "@meowerse/meowsenger-web",
     "@meowerse/meowsenger-worker",
     "@meowerse/ui",
