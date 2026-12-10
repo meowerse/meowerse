@@ -1,0 +1,25 @@
+---
+import Layout from "../layouts/Layout.astro";
+---
+<Layout title="unavailable · meowsenger">
+  <div class="mw-stack" style="text-align:center; align-items:center;">
+    <div role="status" aria-live="polite">
+    <h1 id="mw-maint-h" tabindex="-1" style="font-family: var(--font-display);">meowsenger is temporarily unavailable</h1>
+    <p>we're restoring it from a backup and re-checking every sign-in before it reopens. this page checks again by itself.</p>
+    <p class="mw-muted">changes made shortly before the outage, like new chats or members, may need to be redone, and you may need to sign in again.</p>
+    </div>
+    <p><a href="/">back home</a></p>
+  </div>
+  <script is:inline>
+    // Re-check after the worker's Retry-After (60 s) plus jitter, only while visible; reload shows the app once the gate opens.
+    (function () {
+      document.getElementById("mw-maint-h").focus();
+      var t;
+      // /auth/callback carries a one-time code that is stale by now: go home instead of replaying it.
+      // Served in place of /auth/* during the gate, so a reload re-asks the gate; opened directly it is just the static page.
+      function arm() { clearTimeout(t); if (location.pathname.indexOf("/maintenance") !== 0 && document.visibilityState === "visible") t = setTimeout(function () { if (location.pathname === "/auth/callback") location.replace("/"); else location.reload(); }, 60000 + Math.random() * 15000); }
+      document.addEventListener("visibilitychange", function () { if (document.visibilityState === "visible") arm(); else clearTimeout(t); });
+      arm();
+    })();
+  </script>
+</Layout>
