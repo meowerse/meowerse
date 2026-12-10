@@ -4,6 +4,10 @@ Auth tells registered relying parties when sessions end (OIDC back-channel logou
 (RISC account-purged). Everything is behind `LIFECYCLE_EVENTS` (wrangler var, default `"0"`). Spec:
 `meowverse-design/2026-11-26-wp3-account-lifecycle-spec.md`.
 
+**Taking this to production (ordered phases, STOP checks, rollback, owner/agent split): [lifecycle-activation.md](lifecycle-activation.md).**
+Operator tools: `workers/auth/scripts/schema-preflight.ts` (read-only prod schema/identity/post-deploy checks), `workers/auth/scripts/apply-sql.ts`
+(owner-run additive DDL + `--register-recipient`, dry run unless `--apply`), `workers/meowsenger/scripts/lifecycle-ops.ts` (counts, requeue, schema).
+
 ## Always on (no flag): checkpoint, tombstone, read/report endpoints
 
 Design: `meowverse-design/2026-12-09-lifecycle-completion-design.md` (§2.1, §3, §5). Independent of `LIFECYCLE_EVENTS`:
@@ -88,7 +92,7 @@ A point-in-time restore must not bring back what happened after the restore poin
 tokens, changed passwords, unlinked Telegram, revoked consents, rotated client secrets.
 
 1. **Verify assumption A1 first** (turso CLI): a PITR restore creates a NEW database from a point in time and leaves the source
-   readable. If it does not, see "Residual" below.
+   readable. If it does not, see "Losing the source database" below.
 2. Restore into a FORK. Do NOT point the worker at it yet. The source stays untouched and read-only.
 3. **Freeze the source** (maintenance mode, or Turso read-only) before the FINAL dry run and keep it frozen until cut-over. Anything the
    source records between the final dry run and the cut-over is otherwise missed. Also keep Meowsenger `LIFECYCLE_RECONCILE` at
@@ -120,11 +124,21 @@ tokens, changed passwords, unlinked Telegram, revoked consents, rotated client s
    logins than the frozen source and the script refuses; do not work around that (a re-run would sign everyone out). Then restore the
    Meowsenger side per its section below.
 
-**Residual (PROPOSED DEFAULT, pending owner confirmation; not an owner decision):** if the source database is unreadable or destroyed,
-nothing outside Turso records deletions or revocations made after R. They can come back in Auth. The only fallback is Meowsenger's
-`erased_subjects` (deletions only, 90 days, delivered events only), which still refuses erased subjects. The alternative is an
-out-of-band ledger bound to Auth. Until the owner confirms, treat a lost source as an incident: re-delete known deleted accounts
-from support records and force a global sign-out.
+**Losing the source database is a SECURITY INCIDENT, not an accepted residual** (owner decision Q1, design 2026-12-10 section 1.6;
+the security journal that closes most of this is a separate change). Until the journal exists, nothing outside Turso records deletions
+or revocations made after R, so the system must fail closed: account reconciliation and session invalidation come BEFORE any
+authenticated access is restored. If the source is unreadable or destroyed:
+
+1. Restore the fork. Do NOT reopen access yet.
+2. Global invalidation by hand-run SQL on the fork: every `sessions.revoked_at = now`; delete all `refresh_tokens`; revoke all
+   `access_tokens`; delete `oauth_codes`, `login_requests`, `login_tickets`, `login_ticket_ctx`, `account_delete_confirmations`;
+   revoke all `management_tokens`; delete all `oauth_client_secrets` (**PROPOSED, pending the owner decision OQ3 (not decided)**: fail closed; system clients re-provisioned
+   by the owner, third-party owners rotate via the dashboard; the alternative leaves secrets rotated in the uncertain window valid).
+3. Re-delete the accounts known to be deleted since R, from support records and from Meowsenger `erased_subjects`.
+4. Disable the password of every account with a known password change since R.
+5. Cut Auth over to the fork, re-provision the Meowsenger client secret (`wrangler secret put OIDC_CLIENT_SECRET`), then arm the
+   Meowsenger restore gate with NO D1 restore and NO `drained_at` (all sessions invalidated): `restored_to` = R in ms.
+6. Only then reopen.
 
 ## Alerts
 
@@ -205,7 +219,24 @@ reported local logouts).
 
 A chat that keeps failing is retried with backoff (5 min doubling to a 6 h cap, 14 attempts, about 2 days), then its item is dead and
 the job is PARKED (out of the claim set, reported by the hourly health ping, one Auth alert a day, log
-`lifecycle_job_parked kind phase category`). Erasure stays incomplete until you act. Find and requeue:
+`lifecycle_job_parked kind phase category`). Erasure stays incomplete until you act: a job with dead items is never reported done.
+
+Counts of pending / parked / completed (read-only, no subject ids):
+
+```
+bun workers/meowsenger/scripts/lifecycle-ops.ts counts
+```
+
+Prints `pending_jobs` (open, not parked, by kind/phase), `parked_jobs`, `dead_items` (by op/category), `live_items`, `completed`
+(last 24 h / 30 d), `erased_subjects`, `outbox` (total/unsent). `absent` means the table does not exist yet. Find a parked job id with the
+SQL below (the id is not secret), then requeue it:
+
+```
+bun workers/meowsenger/scripts/lifecycle-ops.ts requeue job_<32 hex>
+```
+
+It refuses a malformed id, an unknown job, a done job, and a job that is neither parked nor has dead items; it runs the two UPDATEs below in
+ONE remote command and prints `before:` / `after:` (`parked`, `done`, `dead_items`). SQL fallback (only if the script cannot be used; add `--remote`):
 
 ```sql
 SELECT j.id, j.kind, j.phase, j.last_error, i.chat_id, i.op, i.attempts, i.category FROM lifecycle_jobs j

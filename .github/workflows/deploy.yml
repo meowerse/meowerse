@@ -103,6 +103,7 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -euo pipefail
+          bash infra/cloudflare/preflight-meowsenger.sh
           bun run --filter @meowerse/meowsenger-web build
           (cd workers/meowsenger && bunx wrangler deploy)
           bash infra/record-deploy.sh meowsenger "run-${{ github.run_id }}"

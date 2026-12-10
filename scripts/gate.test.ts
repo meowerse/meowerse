@@ -274,6 +274,8 @@ test("turbo.json never caches e2e and turbo dry-run resolves upstream + cross-pa
   expect(byId.get("@meowerse/meowsenger-worker#lint")?.dependencies).toContain("@meowerse/meowsenger-web#build");
   expect(Object.keys(byId.get("@meowerse/auth-web#test")?.inputs ?? {})).toContain("../../workers/auth/src/dashboard.ts");
   expect(Object.keys(byId.get("@meowerse/auth-worker#test")?.inputs ?? {})).toContain("../../infra/cloudflare/preflight-auth.sh");
+  expect(Object.keys(byId.get("@meowerse/meowsenger-worker#test")?.inputs ?? {})).toContain("../../scripts/schema-diff.ts");
+  expect(Object.keys(byId.get("@meowerse/auth-worker#test")?.inputs ?? {})).toContain("../../scripts/schema-diff.ts");
   expect(Object.keys(byId.get("@meowerse/web#test")?.inputs ?? {})).toContain("../../infra/services.sh");
 });
 
