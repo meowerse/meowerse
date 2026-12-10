@@ -12,6 +12,7 @@ import {
 } from "./handlers";
 
 const LIST_CACHE_CONTROL = "public, max-age=10";
+const PUBLIC_CORS = { "Access-Control-Allow-Origin": "*" };
 
 const SECURITY_TXT = `Contact: mailto:security@alxnko.dev
 Expires: 2027-09-30T23:59:59.000Z
@@ -100,26 +101,24 @@ async function purgeListCache(req: Request): Promise<void> {
 }
 
 /** GET /api/meows — public, edge-cached. */
-async function handleList(req: Request, deps: Deps, cors: Record<string, string>): Promise<Response> {
+async function handleList(req: Request, deps: Deps): Promise<Response> {
+  // Public list, no credentials: plain `ACAO: *`, no Vary. The zone Cache Rule (infra/cloudflare/cache.tf)
+  // caches this path at the edge and Cloudflare does not key on Vary: Origin, so reflected-origin CORS
+  // would pin the first caller's origin on every cached hit. Same pattern as auth /jwks.
+  const cors = PUBLIC_CORS;
   const cache = listCache();
   const cacheKey = listCacheKey(req);
   if (cache) {
     const hit = await cache.match(cacheKey);
     if (hit) {
-      // The cache key is origin-agnostic (query + Origin stripped), so re-apply the
-      // CURRENT requester's CORS over the cached response — otherwise the first
-      // caller's Access-Control-Allow-Origin is served to every allowlisted origin
-      // and a different origin's browser blocks it.
-      const headers = new Headers(hit.headers);
-      for (const [k, v] of Object.entries(cors)) headers.set(k, v);
-      return new Response(hit.body, { status: hit.status, headers });
+      // Key is origin-agnostic (query stripped) and the CORS header is constant, so a hit is origin-safe.
+      return hit;
     }
   }
   await ensureSchema(deps);
   const rows = await listMeows(deps.getDb());
   const res = json(rows, 200, cors, { "Cache-Control": LIST_CACHE_CONTROL });
-  // Store a clone so the body stays readable for the caller. Origin is varied
-  // so a cached entry never leaks across origins.
+  // Store a clone so the body stays readable for the caller.
   if (cache) await cache.put(cacheKey, res.clone());
   return res;
 }
@@ -212,7 +211,7 @@ export async function handle(req: Request, env: Env, deps: Deps): Promise<Respon
     });
   }
 
-  if (path === "/api/meows" && req.method === "GET") return handleList(req, deps, cors);
+  if (path === "/api/meows" && req.method === "GET") return handleList(req, deps);
 
   if (path === "/api/meows" && req.method === "POST") {
     if (!requireAuth(req, env)) return json({ error: "unauthorized" }, 401, cors);

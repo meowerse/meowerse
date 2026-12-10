@@ -123,6 +123,16 @@ describe("GET /api/meows", () => {
     expect(res.headers.get("Cache-Control")).toBe("public, max-age=10");
     expect(await res.json()).toEqual([{ id: 1, text: "hi", slug: "hi", created_at: "t" }]);
   });
+
+  it("emits origin-independent CORS (edge-cacheable): ACAO *, no credentials, no Vary", async () => {
+    for (const origin of [ORIGIN, "https://evil.example", null]) {
+      const r = new Request("https://api.meow.alxnko.dev/api/meows", { headers: origin ? { Origin: origin } : {} });
+      const res = await handle(r, env, d);
+      expect(res.headers.get("Access-Control-Allow-Origin")).toBe("*");
+      expect(res.headers.get("Access-Control-Allow-Credentials")).toBeNull();
+      expect(res.headers.get("Vary")).toBeNull();
+    }
+  });
 });
 
 describe("POST /api/meows", () => {

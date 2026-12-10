@@ -11,8 +11,8 @@
 # depends on + its deploy script). Everything else is automatic.
 #
 # Caveat: imperative work inside declarative TF — a failed deploy fails the
-# apply, with no rollback beyond redeploying a previous commit. Set
-# var.deploy_apps = false for infra-only applies.
+# apply, with no rollback beyond redeploying a previous commit. var.deploy_apps
+# defaults to false (infra-only applies); pass -var deploy_apps=true to deploy.
 
 locals {
   services = {
