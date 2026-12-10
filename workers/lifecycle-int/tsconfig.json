@@ -1,0 +1,6 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": { "types": ["@cloudflare/workers-types", "node"], "noEmit": true },
+  "include": ["src", "test", "../auth/src", "../meowsenger/src"],
+  "exclude": ["../*/src/**/*.test.ts"]
+}
