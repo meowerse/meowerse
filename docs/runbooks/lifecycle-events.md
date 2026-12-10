@@ -197,23 +197,44 @@ reported local logouts).
    and static assets stay up; the server-to-server receivers keep working.
 2. Restore: `wrangler d1 time-travel restore meowsenger --timestamp <R>`. Note R in epoch **milliseconds**.
 3. THEN arm the gate (an arming row written before the restore is erased by it; the gate stays closed and logs
-   `restore_gate_unarmed` hourly):
+   `restore_gate_unarmed` hourly). Without `drained_at` the gate signs out EVERY restored session (see "logout-report drain proof"
+   below); add `"drained_at":<D>` only with a valid proof:
    ```sql
    INSERT INTO lifecycle_state (k, v) VALUES ('restore_gate:rg_202612091200',
-     '{"phase":"S","cursor":"","restored_to":<R in ms>,"checked":0,"sessions_deleted":0,"push_deleted":0,"repurged_subs":0,"denied_subs":0,"failures":0}');
+     '{"phase":"S","cursor":"","restored_to":<R in ms>[,"drained_at":<D in ms>],"checked":0,"sessions_deleted":0,"push_deleted":0,"repurged_subs":0,"denied_subs":0,"failures":0}');
    ```
 4. The 5-minute cron walks sessions (S), push subscriptions (P), the `users` table (U: an account deleted after R can come back with a user row and memberships but no session or push row) and resurrected erasures (E), at most 6 Auth calls of 100 per run.
-   A session is deleted when its account is gone at Auth, was created at or before `revoked_before + 60 s`, or was reported
+   With a valid `drained_at` a session is deleted when its account is gone at Auth, was created at or before `revoked_before + 60 s`, or was reported
    logged out. A sub deleted AFTER R (tombstone `deleted_at * 1000 > R`) is fully re-purged even with `LIFECYCLE_RECONCILE="0"`
    (`repurged_subs`). A gone sub with no tombstone, or one at or before R, is only denied (`denied_subs`): content purge of
    historical deletions waits for `LIFECYCLE_RECONCILE="1"`. The re-purge jobs need `LIFECYCLE_RECEIVER="1"`; the denial itself does not.
 5. Progress: `SELECT v FROM lifecycle_state WHERE k = 'restore_gate:<id>';` (`phase` S, P, E, `done`). Log line
-   `restore_gate_done checked= sessions_deleted= push_deleted= repurged= denied=`. When `phase` is `done` the gate opens; clear the
+   `restore_gate_done checked= sessions_deleted= push_deleted= repurged= denied= mode=<precise|all>`. When `phase` is `done` the gate opens; clear the
    var at your leisure with a later deploy.
 6. Auth unreachable, rate-limited or answering garbage: the gate stays closed and logs `restore_gate_blocked <auth_unavailable|auth_rejected|shape>`
    (fail closed). A recipient row in ANY status (including `disabled`) is enough for Auth to answer. Break-glass, owner only: clear the
    var (the deploy is the audit trail); sessions of accounts deleted after R are then valid again until reconciled by hand.
 7. A restored Conversation DO still needs the `reapply` job per chat (below).
+
+## Restore gate: logout-report drain proof (C3, 2026-12-10)
+
+A local logout is reported to Auth right after it happens (inline, off the response path; the `rp_logout_outbox` row is the durable
+retry, the cron resends). A D1 restore can still roll back an unsent row, which would bring that session back. So the gate's session
+phase (S) now **signs out every restored session by default** (it still asks Auth about each page, so gone subs are classified and
+re-purged as before). The precise per-session rules apply only when the arming row carries a valid proof:
+
+1. The gate deploy (step 1 above) is live. CONFIRM it first: `POST /auth/logout` (with an allowed Origin) must answer
+   **503 `restore_reconciling`** on the new deploy. Only then is the outbox guaranteed to only shrink; read `unsent` before this and
+   a logout can still land afterwards.
+2. `SELECT COUNT(*), SUM(sent_at IS NULL) AS unsent FROM rp_logout_outbox;` shows `unsent = 0`. Unsent rows older than 8 days still count
+   until the next cron prune deletes them (they are no longer sent); wait for the prune or treat them as unsent.
+3. Note that read time in epoch ms as `<D>`. Then restore (step 2).
+4. Arm with `"drained_at":<D>` added to the arming JSON (step 3).
+
+`drained_at` is honoured only if it is a number with `R <= drained_at <= now + 60 s`; absent, non-numeric, before R or in the future
+(clock skew) counts as no proof. The proof is **void if Auth's own database is restored after `<D>` was read**
+(reports Auth held may be gone): then omit `drained_at`. It also relies on the outbox TTL (8 d) outliving a session (7 d). If D1 or Auth was unreadable at step 2, omit it: every Meowsenger session ends and users sign in again
+through their Auth SSO session. The done line ends with `mode=precise` or `mode=all`.
 
 ## Requeue a parked job
 
@@ -261,8 +282,10 @@ Log lines: `bcl_reject <code>`, `set_reject <code>`, `lifecycle_logout sessions=
 ## Restore repair (non-destructive SQL)
 
 * Meowsenger D1 restored: use the restore gate above. It replaces the old "OPEN: owner decision" item: Auth now keeps the
-  account-wide checkpoint and the reported local logouts. Residual: a local logout whose report to Auth had not got through before the
-  restore (minutes, at most 8 days of retries) resurrects that one session.
+  account-wide checkpoint and the reported local logouts. The former residual (a local logout whose report to Auth had not got through
+  before the restore resurrecting that session) is closed: without a valid `drained_at` proof the gate signs out EVERY restored session
+  (see "logout-report drain proof"; read the proof with `workers/meowsenger/scripts/lifecycle-ops.ts drain-status`, see
+  `docs/runbooks/lifecycle-activation.md`).
 * A Conversation DO restored from PITR: re-apply every erasure to that chat:
   ```sql
   INSERT INTO lifecycle_jobs (id, kind, chat_id, phase, created_at, updated_at)

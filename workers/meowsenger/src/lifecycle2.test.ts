@@ -1,13 +1,14 @@
 import { describe, it, expect, vi, beforeAll, afterEach } from "vitest";
 import type { AuthClient } from "@meowerse/auth";
 import { handleCallback } from "./oidc";
-import { runJobs, scheduledLifecycle, restoreGateOpen } from "./lifecycle";
+import { handle } from "./index";
+import { runJobs, scheduledLifecycle, restoreGateOpen, OUTBOX_TTL_MS } from "./lifecycle";
 import { addMember } from "./members";
 import { joinByInvite } from "./invites";
 import { joinPublic, requestJoin, approveRequest, createOrGetDirect, createGroup } from "./chats";
 import { savePushSubscription } from "./push";
 import { UserErasedError } from "./erased";
-import { sha256hex } from "./session";
+import { sha256hex, SESSION_TTL_MS } from "./session";
 import type { DbClient, Env } from "./types";
 import { makeIssuer, logoutReq, eventReq } from "../test/lifecycleHarness";
 import { makeWorld, SUB, BOB, CAROL, T0, DAY, type World } from "../test/lifecycleWorld";
@@ -29,8 +30,8 @@ const logs = () => vi.spyOn(console, "log").mockImplementation(() => {});
 const logged = (l: ReturnType<typeof logs>) => l.mock.calls.flat().map(String);
 const purge = async (x: World, sub: string) => expect((await x.send(eventReq(await x.token("purge", sub)))).status).toBe(202);
 const gateRow = (x: World, id: string) => JSON.parse(String(x.rows("SELECT v FROM lifecycle_state WHERE k = ?", "restore_gate:" + id)[0]?.v ?? "null"));
-const arm = (x: World, id: string, restoredTo: number) =>
-  x.sql.prepare("INSERT INTO lifecycle_state (k, v) VALUES (?, ?)").run("restore_gate:" + id, JSON.stringify({ phase: "S", cursor: "", armed_at: x.w.now, restored_to: restoredTo, checked: 0, sessions_deleted: 0, push_deleted: 0, repurged_subs: 0, denied_subs: 0, failures: 0 }));
+const arm = (x: World, id: string, restoredTo: number, drainedAt: number | null = restoredTo) => // default = a valid drain proof; null = none
+  x.sql.prepare("INSERT INTO lifecycle_state (k, v) VALUES (?, ?)").run("restore_gate:" + id, JSON.stringify({ phase: "S", cursor: "", armed_at: x.w.now, restored_to: restoredTo, ...(drainedAt === null ? {} : { drained_at: drainedAt }), checked: 0, sessions_deleted: 0, push_deleted: 0, repurged_subs: 0, denied_subs: 0, failures: 0 }));
 const apiStatus = async (x: World, cookie: string) => (await x.api("/api/session", cookie)).status;
 
 /** A DbClient that runs `fire` once, right BEFORE the first statement matching `trigger` (deterministic interleaving, no sleeps). */
@@ -98,6 +99,49 @@ describe("A4: local logout reporting", () => {
     await cron(x);
     expect(x.rows("SELECT session_id FROM rp_logout_outbox").map((r) => r.session_id)).toEqual([hash]);
     expect(x.auth.sessionRevocations.has("e".repeat(64))).toBe(false);
+  });
+  it("A4b: a logout sends its report inline through waitUntil, never awaited on the response; a failing send keeps the row and does not fail the logout", async () => {
+    const x = world();
+    x.seedUser(U);
+    const cookie = await x.login(U, "ck2");
+    const hash = await sha256hex("ck2");
+    const pending: Promise<unknown>[] = [];
+    const ctx = { waitUntil: (p: Promise<unknown>) => { pending.push(p); } };
+    x.auth.mode = "down";
+    logs();
+    const res = await handle(new Request("https://meowsenger.test/auth/logout", { method: "POST", headers: { Cookie: cookie, Origin: "https://meowsenger.test" } }), x.env, x.deps, ctx);
+    expect(res.status).toBe(200);
+    expect(pending).toHaveLength(1);
+    await Promise.all(pending);
+    expect(x.rows("SELECT attempts, sent_at FROM rp_logout_outbox")).toEqual([{ attempts: 1, sent_at: null }]); // Auth down: row kept for the cron
+    x.auth.mode = "ok";
+    await cron(x);
+    expect(x.auth.sessionRevocations.get(hash)).toBe(S(T0));
+    // a second logout of the same (now deleted) session writes no new row, and replays are idempotent at Auth
+    const p2: Promise<unknown>[] = [];
+    await handle(new Request("https://meowsenger.test/auth/logout", { method: "POST", headers: { Cookie: cookie, Origin: "https://meowsenger.test" } }), x.env, x.deps, { waitUntil: (p) => { p2.push(p); } });
+    await Promise.all(p2);
+    expect(x.rows("SELECT 1 FROM rp_logout_outbox")).toHaveLength(1);
+  });
+  it("OUTBOX_TTL_MS outlives a session, which the restore gate's unsent = 0 drain proof relies on", () => { expect(OUTBOX_TTL_MS).toBeGreaterThan(SESSION_TTL_MS); });
+  it("a forged cookie triggers no inline send (localLogout wrote no outbox row)", async () => {
+    const x = world();
+    const pending: Promise<unknown>[] = [];
+    await handle(new Request("https://meowsenger.test/auth/logout", { method: "POST", headers: { Cookie: "__Host-mw_session=forged", Origin: "https://meowsenger.test" } }), x.env, x.deps, { waitUntil: (p) => { pending.push(p); } });
+    expect(pending).toHaveLength(0);
+  });
+  it("A4c: an inline send that throws is swallowed", async () => {
+    const x = world();
+    x.seedUser(U);
+    const cookie = await x.login(U, "ck3");
+    const l = logs();
+    // The logout path only uses first()/batch(); sendLogoutOutbox's first query is all(). Fail all(): only the inline send is hit.
+    const flaky = { ...x.deps, getDb: (): DbClient => ({ ...x.db, all: async () => { throw new Error("d1 down"); }, first: (q, p) => x.db.first(q, p), batch: (st) => x.db.batch!(st), run: (q, p) => x.db.run(q, p) }) };
+    const pending: Promise<unknown>[] = [];
+    const res = await handle(new Request("https://meowsenger.test/auth/logout", { method: "POST", headers: { Cookie: cookie, Origin: "https://meowsenger.test" } }), x.env, flaky, { waitUntil: (p) => { pending.push(p); } });
+    expect(res.status).toBe(200);
+    await Promise.all(pending); // must not reject
+    expect(logged(l)).toContain("rp_logout_report_failed inline");
   });
   it("only a LIVE session is reported: cookie spam with unknown values writes no outbox row", async () => {
     const x = world();
@@ -404,7 +448,7 @@ describe("R1: D1 restore simulation (L2)", () => {
     expect(logged(l)).toContain("restore_gate_unarmed");
     expect(x.auth.calls.restore).toBe(0);
     // ARMED (after the restore, with R)
-    arm(x, "rg_202612091200", t2);
+    arm(x, "rg_202612091200", t2); // drain proof recorded: the precise rules apply
     expect(await apiStatus(x, cookies.cU)).toBe(503); // armed is not done
     // server-to-server receivers keep working while the gate is closed
     expect((await x.send(logoutReq(await x.token("logout", BOB)))).status).toBe(200);
@@ -420,6 +464,30 @@ describe("R1: D1 restore simulation (L2)", () => {
     expect(await apiStatus(x, cookies.cX2)).toBe(200);
     expect(logged(l).some((m) => m.startsWith("restore_gate_done"))).toBe(true);
     expect(JSON.stringify(logged(l))).not.toMatch(/acct_/);
+  });
+  it("R1b: no drained_at = no proof: every restored session is deleted (s_X2 too), gone subs are still classified, the gate opens", async () => {
+    const l = logs();
+    const { x, t2, cookies } = await restored();
+    x.env.LIFECYCLE_RESTORE_GATE = "rg_nodrain";
+    arm(x, "rg_nodrain", t2, null);
+    for (let i = 0; i < 4 && gateRow(x, "rg_nodrain").phase !== "done"; i++) await cron(x);
+    expect(gateRow(x, "rg_nodrain")).toMatchObject({ phase: "done", repurged_subs: 1, sessions_deleted: 4 });
+    expect(x.rows("SELECT 1 FROM sessions")).toEqual([]);
+    expect(x.auth.calls.restore).toBeGreaterThan(0); // Auth was still asked (gone classification / re-purge)
+    expect(logged(l).some((m) => m.startsWith("restore_gate_done") && m.endsWith("mode=all"))).toBe(true);
+    expect(await apiStatus(x, cookies.cX2)).toBe(200); // the gate is open; the session is simply gone
+    expect(((await (await x.api("/api/session", cookies.cX2)).json()) as { authenticated: boolean }).authenticated).toBe(false);
+  });
+  it("R1c: drained_at before R, in the future (clock skew beyond 60 s) or not a number is treated as absent; within skew it counts", async () => {
+    logs();
+    for (const [drained, precise] of [[-1, false], [60_000, true], [61_000, false], ["x", false]] as const) {
+      const { x, t2 } = await restored();
+      const now = x.w.now;
+      x.env.LIFECYCLE_RESTORE_GATE = "rg_c";
+      arm(x, "rg_c", t2, drained === -1 ? t2 - 1 : drained === "x" ? ("x" as unknown as number) : now + drained);
+      for (let i = 0; i < 4 && gateRow(x, "rg_c").phase !== "done"; i++) await cron(x);
+      expect(x.rows("SELECT 1 FROM sessions").length).toBe(precise ? 1 : 0);
+    }
   });
   it("R2: arming BEFORE the restore is erased by it: the gate stays closed with no progress; re-arming completes", async () => {
     const l = logs();

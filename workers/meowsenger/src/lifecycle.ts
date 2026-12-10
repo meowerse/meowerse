@@ -27,7 +27,9 @@ const MAX_BODY = 8192;
 const MAX_ATTEMPTS = 14;
 const BACKOFF_BASE_MS = 300_000;
 const BACKOFF_CAP_MS = 6 * 3_600_000;
-const OUTBOX_TTL_MS = 8 * DAY;
+// Coupling: the restore gate's "unsent = 0" drain proof is only sound while OUTBOX_TTL_MS outlives a session (SESSION_TTL_MS = 7 d, fixed
+// at creation, session.ts): an unsent row must outlive every session it could resurrect. Do not shorten one without the other.
+export const OUTBOX_TTL_MS = 8 * DAY;
 const OUTBOX_BATCH = 100;
 /** Restore gate: Auth pages per cron run, and the lowered job budget while the gate is closed (see the PR body: subrequest limit). */
 const GATE_PAGES = 6;
@@ -528,7 +530,7 @@ export async function sendLogoutOutbox(env: Env, deps: Deps): Promise<void> {
 // ---------------------------------------------------------------------------------------------------------------
 // Restore gate (design 6)
 
-interface GateState { phase: "S" | "P" | "U" | "E" | "done"; cursor: string; restored_to: number; armed_at?: number; checked: number; sessions_deleted: number; push_deleted: number; repurged_subs: number; denied_subs: number; failures: number }
+interface GateState { phase: "S" | "P" | "U" | "E" | "done"; cursor: string; restored_to: number; drained_at?: number; armed_at?: number; checked: number; sessions_deleted: number; push_deleted: number; repurged_subs: number; denied_subs: number; failures: number }
 const gateKey = (id: string): string => "restore_gate:" + id;
 const gateCache = new WeakMap<object, { id: string; until: number }>();
 
@@ -588,6 +590,9 @@ export async function restoreGateStep(env: Env, deps: Deps, hourly: boolean): Pr
   const now = deps.now();
   const stateStmt = () => ({ sql: "UPDATE lifecycle_state SET v = ? WHERE k = ?", params: [JSON.stringify(st), gateKey(id)] });
   const R = st.restored_to;
+  // Logout-report drain proof (design 2026-12-10 s2): only a drained_at inside [R, now + skew] proves the logout outbox was empty
+  // before the restore. Anything else (absent, non-number, before R, in the future) = no proof: every restored session ends.
+  const precise = typeof st.drained_at === "number" && Number.isFinite(st.drained_at) && st.drained_at >= R && st.drained_at <= now + GATE_SKEW_S * 1000;
   const kill = (r: { user: string; created: number; id?: string }, a: NonNullable<Awaited<ReturnType<typeof gateAsk>>>): boolean =>
     a.gone.has(r.user) || (a.revokedBefore[r.user] !== undefined && r.created <= (a.revokedBefore[r.user]! + GATE_SKEW_S) * 1000) || (r.id !== undefined && a.revokedSessions.has(r.id));
   /** Gone subs: deleted after the restore point = full re-purge (irreversible content path); otherwise denial only. */
@@ -608,7 +613,7 @@ export async function restoreGateStep(env: Env, deps: Deps, hourly: boolean): Pr
       const ids = rows.map((r) => String(r.id));
       const a = await gateAsk(env, deps, subs, ids.filter((s) => HEX64.test(s)));
       if (!a) { st.failures++; await db.run(stateStmt().sql, stateStmt().params); return; }
-      const dead = rows.filter((r) => kill({ user: String(r.user_id), created: Number(r.created_at), id: String(r.id) }, a)).map((r) => String(r.id));
+      const dead = rows.filter((r) => !precise || kill({ user: String(r.user_id), created: Number(r.created_at), id: String(r.id) }, a)).map((r) => String(r.id));
       st.checked += rows.length; st.sessions_deleted += dead.length; st.cursor = ids[ids.length - 1]!;
       await db.batch!([...goneStmts(a), ...dead.map((d) => ({ sql: "DELETE FROM sessions WHERE id = ?", params: [d] })), stateStmt()]);
     } else if (st.phase === "P") {
@@ -637,7 +642,7 @@ export async function restoreGateStep(env: Env, deps: Deps, hourly: boolean): Pr
          OR EXISTS (SELECT 1 FROM chat_members WHERE user_id = e.sub))
          AND NOT EXISTS (SELECT 1 FROM lifecycle_jobs WHERE kind = 'purge' AND sub = e.sub AND done_at IS NULL) ORDER BY sub LIMIT 50`, [st.cursor]);
       st.repurged_subs += back.length; // a sub this gate already re-purged (S/P) has an open purge job and is skipped here
-      if (back.length < 50) { st.phase = "done"; console.log(`restore_gate_done checked=${st.checked} sessions_deleted=${st.sessions_deleted} push_deleted=${st.push_deleted} repurged=${st.repurged_subs} denied=${st.denied_subs}`); }
+      if (back.length < 50) { st.phase = "done"; console.log(`restore_gate_done checked=${st.checked} sessions_deleted=${st.sessions_deleted} push_deleted=${st.push_deleted} repurged=${st.repurged_subs} denied=${st.denied_subs} mode=${precise ? "precise" : "all"}`); }
       else st.cursor = String(back[back.length - 1]!.sub);
       await db.batch!([...back.flatMap((r) => purgeStatements(String(r.sub), now, "reconcile", randomId("job_"))), stateStmt()]);
     }

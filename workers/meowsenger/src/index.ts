@@ -86,7 +86,7 @@ Canonical: https://meowsenger.alxnko.dev/.well-known/security.txt
 `;
 
 /** Thin hand-rolled router (no framework) to stay under the 10ms CPU budget. */
-export async function handle(req: Request, env: Env, deps: Deps): Promise<Response> {
+export async function handle(req: Request, env: Env, deps: Deps, ctx?: { waitUntil(p: Promise<unknown>): void }): Promise<Response> {
   const url = new URL(req.url);
   const cors = corsHeaders(req.headers.get("Origin"), env);
   if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: { ...cors, "Cache-Control": NO_STORE } });
@@ -161,7 +161,7 @@ export async function handle(req: Request, env: Env, deps: Deps): Promise<Respon
   if (path === "/auth/login" && (m === "GET" || m === "HEAD")) return handleLogin(deps.auth());
   if (path === "/auth/callback" && (m === "GET" || m === "HEAD")) return handleCallback(req, env, deps);
   if (path === "/api/session" && m === "GET") return handleSession(req, deps.getDb(), deps.now(), cors);
-  if (path === "/auth/logout" && m === "POST") return handleLogout(req, deps.getDb(), deps.now(), cors, { env, deps });
+  if (path === "/auth/logout" && m === "POST") return handleLogout(req, deps.getDb(), deps.now(), cors, { env, deps, ctx });
 
   // Slice 7: account privacy (auto-group-add opt-out) + invite resolve/accept by
   // code. These are NOT chat-scoped, so they live outside the /api/chats/:id block.
@@ -313,9 +313,9 @@ export default {
   async scheduled(event: ScheduledController, env: Env): Promise<void> {
     await scheduledLifecycle(env, prodDeps(env), event.scheduledTime);
   },
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     try {
-      return await handle(request, env, prodDeps(env));
+      return await handle(request, env, prodDeps(env), ctx);
     } catch (e) {
       // Log server-side (surfaces in `wrangler tail`); client still gets a generic 500.
       console.error("meowsenger fetch error:", (e as Error)?.stack ?? String(e));

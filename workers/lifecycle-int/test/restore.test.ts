@@ -9,9 +9,10 @@ let w: World;
 afterEach(async () => { await w?.close(); });
 
 const gateRow = () => JSON.parse(String(w.rows("SELECT v FROM lifecycle_state WHERE k = ?", "restore_gate:" + GATE)[0]!.v)) as { phase: string; failures: number; sessions_deleted: number; repurged_subs: number };
-const arm = (restoredTo: number) =>
+// drainedAt = the logout-report drain proof (default: valid, so these stay the PRECISE-mode tests; null = none, see restore-drain.test.ts).
+const arm = (restoredTo: number, drainedAt: number | null = restoredTo) =>
   w.sql.prepare("INSERT INTO lifecycle_state (k, v) VALUES (?, ?)").run("restore_gate:" + GATE,
-    JSON.stringify({ phase: "S", cursor: "", restored_to: restoredTo, checked: 0, sessions_deleted: 0, push_deleted: 0, repurged_subs: 0, denied_subs: 0, failures: 0 }));
+    JSON.stringify({ phase: "S", cursor: "", restored_to: restoredTo, ...(drainedAt === null ? {} : { drained_at: drainedAt }), checked: 0, sessions_deleted: 0, push_deleted: 0, repurged_subs: 0, denied_subs: 0, failures: 0 }));
 const session = async (cookie: string) => (await w.mwCall("/api/session", { cookie })).status;
 
 async function world() {

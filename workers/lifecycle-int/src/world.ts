@@ -172,12 +172,12 @@ export async function makeWorld(o: WorldOpts = {}) {
     }), authEnv as never, authDeps, i.ctx ? ctx : undefined);
     return r;
   };
-  const mwCall = (path: string, i: { cookie?: string; method?: string; body?: unknown; headers?: Record<string, string> } = {}) =>
+  const mwCall = (path: string, i: { cookie?: string; method?: string; body?: unknown; headers?: Record<string, string>; ctx?: boolean } = {}) =>
     mwHandle(new Request(MW + path, {
       method: i.method ?? (i.body ? "POST" : "GET"),
       headers: { ...(i.cookie ? { Cookie: i.cookie } : {}), Origin: MW, "Content-Type": "application/json", ...i.headers },
       body: i.body === undefined ? undefined : JSON.stringify(i.body),
-    }), mwEnv, mwDeps);
+    }), mwEnv, mwDeps, i.ctx ? ctx : undefined);
   /** Whether Meowsenger accepts this cookie (GET /api/session answers 200 {authenticated} either way). */
   const authed = async (cookie: string) => ((await (await mwCall("/api/session", { cookie })).json()) as { authenticated: boolean }).authenticated;
   const flush = async () => { while (waited.length) await Promise.allSettled(waited.splice(0)); };

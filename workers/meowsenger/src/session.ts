@@ -2,7 +2,7 @@ import type { DbClient } from "./types";
 
 export const SESSION_COOKIE = "__Host-mw_session";
 export const TXN_COOKIE = "__Host-mw_txn";
-const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+export const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 export interface Session {
   /** Stored row id: sha256hex(cookie value), never the cookie itself. */
@@ -104,16 +104,19 @@ export async function deleteSession(db: DbClient, cookie: string): Promise<void>
  * revocation list are ONE batch. The outbox row is written only when a session row exists, so unauthenticated
  * cookie spam cannot grow the table. Auth never sees a plain local logout otherwise (F3).
  */
-export async function localLogout(db: DbClient, cookie: string, now: number): Promise<void> {
-  if (!cookie) return;
+export async function localLogout(db: DbClient, cookie: string, now: number): Promise<boolean> {
+  if (!cookie) return false;
   const hash = await sha256hex(cookie);
   const legacy = HASH_SHAPE.test(cookie) ? hash : cookie;
   const stmts = [
     { sql: "INSERT OR IGNORE INTO rp_logout_outbox (session_id, revoked_at) SELECT ?, ? WHERE EXISTS (SELECT 1 FROM sessions WHERE id IN (?, ?))", params: [hash, now, hash, legacy] },
     { sql: "DELETE FROM sessions WHERE id IN (?, ?)", params: [hash, legacy] },
   ];
-  if (db.batch) await db.batch(stmts);
-  else for (const st of stmts) await db.run(st.sql, st.params);
+  // True only when this call wrote an outbox row (a live session existed): the caller sends the report inline then, never for a forged cookie.
+  if (db.batch) return ((await db.batch(stmts))[0] ?? 0) > 0;
+  const wrote = await db.run(stmts[0]!.sql, stmts[0]!.params);
+  await db.run(stmts[1]!.sql, stmts[1]!.params);
+  return Number(wrote ?? 0) > 0;
 }
 
 /** __Host- cookie: httpOnly, Secure, SameSite=Lax, Path=/, no Domain (host-scoped). */
