@@ -129,6 +129,17 @@ export async function handle(req: Request, env: Env, deps: Deps): Promise<Respon
   // Restore gate (design 6): while LIFECYCLE_RESTORE_GATE is set and not reconciled, everything but /health (and the
   // server-to-server receivers and /.well-known above, static assets served before the worker) answers 503, login included.
   if (env.LIFECYCLE_RESTORE_GATE && !(path === "/health") && !(await restoreGateOpen(env, deps))) {
+    // A browser navigation gets the static maintenance page (503, never cached/indexed); API reads keep the JSON body the SPA matches on.
+    if (m === "GET" && env.ASSETS && (req.headers.get("Accept") ?? "").includes("text/html")) {
+      const page = await env.ASSETS.fetch(new URL("/maintenance/", req.url));
+      if (page.ok) {
+        const headers = new Headers(page.headers);
+        headers.set("Retry-After", "60");
+        headers.set("Cache-Control", NO_STORE);
+        headers.set("X-Robots-Tag", "noindex");
+        return new Response(page.body, { status: 503, headers });
+      }
+    }
     return json({ error: "restore_reconciling" }, 503, cors, { "Retry-After": "60", "Cache-Control": NO_STORE });
   }
 
