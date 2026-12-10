@@ -1,0 +1,116 @@
+import { test, expect } from "vitest";
+import { DatabaseSync } from "node:sqlite";
+import { readFileSync } from "node:fs";
+import { main, d1Args, JOB_ID, type D1 } from "../scripts/lifecycle-ops";
+
+const SCHEMA_SQL = readFileSync(new URL("../schema.sql", import.meta.url), "utf8");
+const JOB = "job_" + "a".repeat(32);
+
+/** A fake remote D1: node:sqlite seeded from the shipped schema.sql, recording every command sent. */
+function remote(opts: { users?: number; ddl?: string } = {}) {
+  const db = new DatabaseSync(":memory:");
+  db.exec(opts.ddl ?? SCHEMA_SQL);
+  for (let i = 0; i < (opts.users ?? 1); i++) db.exec(`INSERT INTO users (id, username, updated_at) VALUES ('u${i}', 'n${i}', 1)`);
+  const sent: string[] = [];
+  const d1: D1 = (sql) => {
+    sent.push(sql);
+    if (/^\s*select/i.test(sql)) return db.prepare(sql).all() as Record<string, unknown>[];
+    db.exec(sql);
+    return [];
+  };
+  return { db, d1, sent };
+}
+const go = (argv: string[], d1: D1) => { const l: string[] = []; const code = main(argv, d1, (x) => l.push(x)); return { code, text: l.join("\n") }; };
+const now = Date.now();
+
+test("every wrangler d1 invocation is --remote (a local read proves nothing)", () => {
+  expect(d1Args("SELECT 1")).toEqual(["wrangler", "d1", "execute", "meowsenger", "--remote", "--json", "--command", "SELECT 1"]);
+});
+
+test("schema: matching DB passes and proves the remote database (database_id, users > 0)", () => {
+  const r = go(["schema"], remote().d1);
+  expect(r.code).toBe(0);
+  expect(r.text).toMatch(/^database_id=[0-9a-f-]{36}\nusers=1\nschema_diff=none$/);
+});
+
+test("schema: users = 0 is not prod -> exit 1 before any diff", () => {
+  const r = go(["schema"], remote({ users: 0 }).d1);
+  expect(r.code).toBe(1);
+  expect(r.text).toContain("STOP: users is empty");
+});
+
+test("schema: a missing table, column and index are reported; --allow-missing must cover them exactly or be a superset", () => {
+  const t = remote();
+  t.db.exec("DROP TABLE rp_logout_outbox; DROP INDEX idx_sessions_user; ALTER TABLE lifecycle_jobs DROP COLUMN parked_at");
+  const r = go(["schema"], t.d1);
+  expect(r.code).toBe(1);
+  expect(r.text).toContain("schema_diff=idx_rp_logout_due,idx_sessions_user,lifecycle_jobs.parked_at,rp_logout_outbox");
+  expect(go(["schema", "--allow-missing", "idx_rp_logout_due,idx_sessions_user,lifecycle_jobs.parked_at,rp_logout_outbox,lifecycle_inbox"], t.d1).code).toBe(0);
+  expect(go(["schema", "--allow-missing", "rp_logout_outbox"], t.d1).code).toBe(1) // subset: not enough;
+});
+
+test("counts: pending / parked / completed / outbox, no subject ids", () => {
+  const t = remote();
+  const ins = (id: string, kind: string, extra: string) => t.db.exec(`INSERT INTO lifecycle_jobs (id, kind, sub, phase, created_at, updated_at${extra ? ", " + extra.split("=")[0] : ""}) VALUES ('${id}', '${kind}', 'acct_secretsub_${id}', 'A', 1, 1${extra ? ", " + extra.split("=")[1] : ""})`);
+  ins("job_p1", "purge", "");
+  ins("job_p2", "revoke", "");
+  ins(JOB, "purge", "parked_at=5");
+  ins("job_d1", "purge", `done_at=${now - 3600_000}`);
+  ins("job_d2", "revoke", `done_at=${now - 10 * 86400_000}`);
+  t.db.exec(`INSERT INTO lifecycle_job_items (job_id, chat_id, op, next_attempt_at, category, dead_at) VALUES ('${JOB}', 'c1', 'erase', 1, 'do_unavailable', 9), ('job_p1', 'c2', 'erase', 1, NULL, NULL)`);
+  t.db.exec("INSERT INTO erased_subjects (sub, erased_at, source) VALUES ('acct_secretsub01', 1, 'event')");
+  t.db.exec("INSERT INTO rp_logout_outbox (session_id, revoked_at, sent_at) VALUES ('s1', 1, NULL), ('s2', 1, 2)");
+  const r = go(["counts"], t.d1);
+  expect(r.text).toBe([
+    "pending_jobs=purge/A:1 revoke/A:1",
+    "parked_jobs=purge/A:1",
+    "dead_items=erase/do_unavailable:1",
+    "live_items=1",
+    "completed=last24h:1 last30d:2",
+    "erased_subjects=1",
+    "outbox=total:2 unsent:1",
+  ].join("\n"));
+  expect(r.text).not.toContain("acct_secretsub01");
+});
+
+test("counts: an absent table is reported, not a crash (A4 accepts absent erased_subjects)", () => {
+  const t = remote();
+  t.db.exec("DROP TABLE erased_subjects");
+  expect(go(["counts"], t.d1).text).toContain("erased_subjects=absent");
+});
+
+test("requeue: bad id and missing job are refused before any write", () => {
+  const t = remote();
+  for (const bad of ["", "job_x", "job_" + "A".repeat(32), `${JOB}'; DROP TABLE users;--`]) {
+    expect(JOB_ID.test(bad)).toBe(false);
+    expect(go(["requeue", bad], t.d1).code).toBe(1);
+  }
+  expect(go(["requeue", JOB], t.d1).text).toBe("refused: no such job");
+  expect(t.sent).toEqual([`SELECT j.parked_at, j.done_at, (SELECT COUNT(*) FROM lifecycle_job_items i WHERE i.job_id = j.id AND i.dead_at IS NOT NULL) AS dead FROM lifecycle_jobs j WHERE j.id = '${JOB}'`]);
+});
+
+test("requeue: refuses a job that is neither parked nor dead, or already done", () => {
+  const t = remote();
+  t.db.exec(`INSERT INTO lifecycle_jobs (id, kind, sub, phase, created_at, updated_at) VALUES ('${JOB}', 'purge', 's', 'A', 1, 1)`);
+  expect(go(["requeue", JOB], t.d1).text).toContain("neither parked nor has dead items");
+  t.db.exec(`UPDATE lifecycle_jobs SET parked_at = 1, done_at = 2`);
+  expect(go(["requeue", JOB], t.d1).text).toContain("already done");
+  expect(t.sent.every((s) => /^\s*select/i.test(s))).toBe(true);
+});
+
+test("requeue: a parked job is requeued by the two runbook UPDATEs, with counts before and after", () => {
+  const t = remote();
+  t.db.exec(`INSERT INTO lifecycle_jobs (id, kind, sub, phase, created_at, updated_at, parked_at, attempts, lease_until) VALUES ('${JOB}', 'purge', 's', 'A', 1, 1, 5, 14, 99)`);
+  t.db.exec(`INSERT INTO lifecycle_job_items (job_id, chat_id, op, attempts, next_attempt_at, category, dead_at) VALUES ('${JOB}', 'c1', 'erase', 14, 7, 'x', 9)`);
+  const r = go(["requeue", JOB], t.d1);
+  expect(r).toEqual({ code: 0, text: "before: parked=true done=false dead_items=1\nafter: parked=false done=false dead_items=0" });
+  expect(t.db.prepare("SELECT attempts, lease_until FROM lifecycle_jobs").get()).toMatchObject({ attempts: 0, lease_until: null });
+  expect(t.sent.filter((s) => /^\s*update/i.test(s))).toHaveLength(1); // both UPDATEs in ONE command
+});
+
+test("drain-status prints unsent/total with the read time", () => {
+  const t = remote();
+  t.db.exec("INSERT INTO rp_logout_outbox (session_id, revoked_at) VALUES ('s1', 1)");
+  expect(go(["drain-status"], t.d1).text).toMatch(/^unsent=1 total=1 read_at_ms=\d+$/);
+  expect(go(["bogus"], t.d1).code).toBe(1);
+});
