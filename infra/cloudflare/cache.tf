@@ -12,7 +12,9 @@
 # discovery = 1h, /api/meows = 10s, /api/push/key = its own). GET only (writes/POST are
 # never cached). SAFETY: /jwks + discovery are served with `Access-Control-Allow-Origin:
 # *` (no reflected-Origin, no credentials) by the worker, so a shared cached entry can't
-# leak one origin's CORS to another — apply AFTER that auth change is live.
+# leak one origin's CORS to another — apply AFTER that auth change is live. The edge cache
+# key does not vary on `Vary: Origin`, so every path matched here must emit static CORS
+# (`*`, no credentials, no Vary) or be no-store; see README.md "Cache rules vs CORS".
 
 variable "enable_cache_rules" {
   type        = bool

@@ -18,7 +18,7 @@ just lint           # turbo run lint (astro check / tsc --noEmit / wrangler dry-
 just build          # turbo run build
 just deploy-status  # deployed SHA vs source SHA per service
 just deploy-api / deploy-web / deploy-worker / deploy-auth / deploy-meowsenger
-just deploy-all     # terraform apply (infra/cloudflare)
+just deploy-all     # terraform apply -var deploy_apps=true: infra + redeploys ALL services (see infra/cloudflare/README.md)
 ```
 
 Run `just` (or `just --list`) to list every available recipe. CI (`.github/workflows/ci.yml`) runs `just lint` + `just test` on pull requests.

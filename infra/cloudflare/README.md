@@ -33,6 +33,16 @@ terraform apply     # infra only: deploy_apps defaults to false
 (`deploy.tf`). To also deploy services whose source changed: `terraform apply -var deploy_apps=true`
 (this is what `just deploy-all` runs; needs bun + wrangler + `.env`). Individual services: `just deploy-<name>`.
 
+**Warning:** with the default (false) a plain `terraform apply` shows the 5 `terraform_data.deploy[*]`
+as state-only destroys (nothing is deployed or undeployed). The next `just deploy-all` then recreates
+them and redeploys **all** services from the local checkout, so run it from a fresh master, or use
+`just deploy-<name>` for one service.
+
+**Never apply with an empty `cloudflare_zone_id_dev`:** empty means "alxnko.dev not managed", so the plan
+would DESTROY `edge_cache_dev` and the dev rate-limit ruleset. `just deploy-all` exports
+`TF_VAR_cloudflare_zone_id_dev` from `CLOUDFLARE_ZONE_ID_DEV` in `.env`; check the plan shows no
+`*_dev` destroys. (No `validation` added: empty is a legitimate "skip" value.)
+
 ## Enabling R2 later
 1. Add a payment method + enable R2 in the Cloudflare dashboard.
 2. `terraform apply -var enable_r2=true`.
@@ -48,7 +58,7 @@ until the TTL expires. Audit of the cached paths (2026-12-10):
 |---|---|---|---|
 | auth `/jwks`, `/.well-known/*` | `ACAO: *`, no credentials, no Vary | yes (1h) | safe |
 | meowsenger `/api/push/key` | reflected Origin + `Vary: Origin`, but `Cache-Control: no-store` | no (respect_origin honours no-store) | safe; rule is a no-op. Never loosen its Cache-Control without making CORS static |
-| api `/api/meows` GET | was reflected Origin + `Vary: Origin`, `max-age=10` | yes (10s) | **defect, fixed**: now `ACAO: *`, no credentials, no Vary (no in-repo client sends credentials; test in `workers/api/src/index.test.ts`) |
+| api `/api/meows` GET | was reflected Origin + `Vary: Origin`, `max-age=10` | yes (10s) | **potential defect**: the edge cache may serve the first caller's ACAO. Fixed to `ACAO: *`, no credentials, no Vary; safe under either cache model (no in-repo client sends credentials; tests in `index.test.ts`, `cache_db.test.ts`) |
 
 Rule for any new cached path: static CORS (`*`, no credentials, no Vary) or `no-store`.
 
