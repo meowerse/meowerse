@@ -35,7 +35,9 @@ The purge is best-effort (errors ignored — staleness self-heals at TTL).
 
 - **CORS**: strict allowlist from `CORS_ORIGINS` (default
   `https://meow.alxnko.dev,https://meow.alxnko.eu.org`, https only). The request Origin is
-  echoed only when allowlisted; credentials are allowed, so `*` is never used.
+  echoed only when allowlisted; credentials are allowed, so `*` is never used. The one exception
+  is public `GET /api/meows`: it sends `ACAO: *` (no credentials, no `Vary`) because a zone Cache Rule
+  edge-caches it and the edge cache key does not vary on Origin.
   Local dev: set `ALLOW_LOCALHOST_CORS="1"` in `.dev.vars` (see `.dev.vars.example`) to also
   accept localhost/`.local` origins; never put dev origins in `wrangler.jsonc` (a config test enforces it).
 - **Auth**: `Authorization: Bearer <API_TOKEN>` on POST routes, compared in

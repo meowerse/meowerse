@@ -32,13 +32,14 @@ variable "r2_bucket_name" {
 
 variable "deploy_apps" {
   type        = bool
-  default     = true
+  default     = false
   description = <<-EOT
+    Default false: an infra reconcile (DNS/R2/cache/WAF) never redeploys apps.
     When true, `terraform apply` also deploys app/worker code whose source
     changed since the last apply (via terraform_data + local-exec calling the
-    deploy scripts). Requires local tooling: bun + wrangler, and a populated
-    .env. Set false for infra-only applies (e.g.
-    `terraform apply -var deploy_apps=false` to just change DNS/R2).
+    deploy scripts). Opt in with `terraform apply -var deploy_apps=true`
+    (`just deploy-all` does this). Requires local tooling: bun + wrangler, and
+    a populated .env.
   EOT
 }
 

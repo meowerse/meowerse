@@ -61,6 +61,12 @@ describe("edge cache (Cache API)", () => {
     expect(await second.json()).toHaveLength(1);
     // Cache hit: no further db.execute calls.
     expect(db.count).toBe(dbCallsAfterFirst);
+
+    // A hit for a different (even unlisted) Origin still carries the shared ACAO: *.
+    const third = await handle(new Request("https://api/api/meows", { headers: { Origin: "https://evil.example" } }), env, deps);
+    expect(db.count).toBe(dbCallsAfterFirst);
+    expect(third.headers.get("Access-Control-Allow-Origin")).toBe("*");
+    expect(third.headers.get("Vary")).toBeNull();
   });
 });
 

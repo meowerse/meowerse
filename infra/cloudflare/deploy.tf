@@ -7,12 +7,18 @@
 # service's deploy script (the SAME scripts `just deploy-*` uses — DRY).
 # Unchanged services keep their trigger and are NOT redeployed.
 #
+# WARNING: with deploy_apps=false (the default) the for_each is empty, so a plain
+# `terraform apply` shows the 5 terraform_data.deploy[*] as STATE-ONLY destroys (no
+# deploy runs, nothing is undeployed). The next apply with deploy_apps=true (`just
+# deploy-all`) then recreates them and redeploys ALL services from the local checkout.
+# Run it from a fresh master, or use `just deploy-<name>` for a single service.
+#
 # To deploy a NEW app/worker, add ONE entry to local.services below (paths it
 # depends on + its deploy script). Everything else is automatic.
 #
 # Caveat: imperative work inside declarative TF — a failed deploy fails the
-# apply, with no rollback beyond redeploying a previous commit. Set
-# var.deploy_apps = false for infra-only applies.
+# apply, with no rollback beyond redeploying a previous commit. var.deploy_apps
+# defaults to false (infra-only applies); pass -var deploy_apps=true to deploy.
 
 locals {
   services = {
