@@ -282,8 +282,10 @@ Log lines: `bcl_reject <code>`, `set_reject <code>`, `lifecycle_logout sessions=
 ## Restore repair (non-destructive SQL)
 
 * Meowsenger D1 restored: use the restore gate above. It replaces the old "OPEN: owner decision" item: Auth now keeps the
-  account-wide checkpoint and the reported local logouts. Residual: a local logout whose report to Auth had not got through before the
-  restore (minutes, at most 8 days of retries) resurrects that one session.
+  account-wide checkpoint and the reported local logouts. The former residual (a local logout whose report to Auth had not got through
+  before the restore resurrecting that session) is closed: without a valid `drained_at` proof the gate signs out EVERY restored session
+  (see "logout-report drain proof"; read the proof with `workers/meowsenger/scripts/lifecycle-ops.ts drain-status`, see
+  `docs/runbooks/lifecycle-activation.md`).
 * A Conversation DO restored from PITR: re-apply every erasure to that chat:
   ```sql
   INSERT INTO lifecycle_jobs (id, kind, chat_id, phase, created_at, updated_at)
