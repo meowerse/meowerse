@@ -2,13 +2,13 @@ import { describe, it, expect, vi, beforeAll, afterEach } from "vitest";
 import type { AuthClient } from "@meowerse/auth";
 import { handleCallback } from "./oidc";
 import { handle } from "./index";
-import { runJobs, scheduledLifecycle, restoreGateOpen } from "./lifecycle";
+import { runJobs, scheduledLifecycle, restoreGateOpen, OUTBOX_TTL_MS } from "./lifecycle";
 import { addMember } from "./members";
 import { joinByInvite } from "./invites";
 import { joinPublic, requestJoin, approveRequest, createOrGetDirect, createGroup } from "./chats";
 import { savePushSubscription } from "./push";
 import { UserErasedError } from "./erased";
-import { sha256hex } from "./session";
+import { sha256hex, SESSION_TTL_MS } from "./session";
 import type { DbClient, Env } from "./types";
 import { makeIssuer, logoutReq, eventReq } from "../test/lifecycleHarness";
 import { makeWorld, SUB, BOB, CAROL, T0, DAY, type World } from "../test/lifecycleWorld";
@@ -123,16 +123,21 @@ describe("A4: local logout reporting", () => {
     await Promise.all(p2);
     expect(x.rows("SELECT 1 FROM rp_logout_outbox")).toHaveLength(1);
   });
+  it("OUTBOX_TTL_MS outlives a session, which the restore gate's unsent = 0 drain proof relies on", () => { expect(OUTBOX_TTL_MS).toBeGreaterThan(SESSION_TTL_MS); });
+  it("a forged cookie triggers no inline send (localLogout wrote no outbox row)", async () => {
+    const x = world();
+    const pending: Promise<unknown>[] = [];
+    await handle(new Request("https://meowsenger.test/auth/logout", { method: "POST", headers: { Cookie: "__Host-mw_session=forged", Origin: "https://meowsenger.test" } }), x.env, x.deps, { waitUntil: (p) => { pending.push(p); } });
+    expect(pending).toHaveLength(0);
+  });
   it("A4c: an inline send that throws is swallowed", async () => {
     const x = world();
     x.seedUser(U);
     const cookie = await x.login(U, "ck3");
     const l = logs();
-    const bad = { ...x.deps, getDb: () => { throw new Error("d1 down"); } };
+    // The logout path only uses first()/batch(); sendLogoutOutbox's first query is all(). Fail all(): only the inline send is hit.
+    const flaky = { ...x.deps, getDb: (): DbClient => ({ ...x.db, all: async () => { throw new Error("d1 down"); }, first: (q, p) => x.db.first(q, p), batch: (st) => x.db.batch!(st), run: (q, p) => x.db.run(q, p) }) };
     const pending: Promise<unknown>[] = [];
-    // the logout itself needs the db, so build the failure only for the inline send: fail the 2nd getDb call onward
-    let n = 0;
-    const flaky = { ...x.deps, getDb: () => (++n > 3 ? bad.getDb() : x.deps.getDb()) };
     const res = await handle(new Request("https://meowsenger.test/auth/logout", { method: "POST", headers: { Cookie: cookie, Origin: "https://meowsenger.test" } }), x.env, flaky, { waitUntil: (p) => { pending.push(p); } });
     expect(res.status).toBe(200);
     await Promise.all(pending); // must not reject

@@ -27,7 +27,9 @@ const MAX_BODY = 8192;
 const MAX_ATTEMPTS = 14;
 const BACKOFF_BASE_MS = 300_000;
 const BACKOFF_CAP_MS = 6 * 3_600_000;
-const OUTBOX_TTL_MS = 8 * DAY;
+// Coupling: the restore gate's "unsent = 0" drain proof is only sound while OUTBOX_TTL_MS outlives a session (SESSION_TTL_MS = 7 d, fixed
+// at creation, session.ts): an unsent row must outlive every session it could resurrect. Do not shorten one without the other.
+export const OUTBOX_TTL_MS = 8 * DAY;
 const OUTBOX_BATCH = 100;
 /** Restore gate: Auth pages per cron run, and the lowered job budget while the gate is closed (see the PR body: subrequest limit). */
 const GATE_PAGES = 6;
