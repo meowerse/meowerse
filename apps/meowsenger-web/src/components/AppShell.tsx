@@ -3,7 +3,8 @@ import type { RequestResult } from "@meowerse/ui";
 import { getSession, loginUrl, type SessionUser } from "../lib/meowsengerApi";
 import { listChats, type ChatSummary } from "../lib/chat";
 import { clearPushError } from "../lib/pushLazy";
-import { getEndedSnapshot, hasSessionEnded, notifySessionEnded, resetSessionEnded, clearSessionEndedFlag, subscribeSessionEnded } from "../lib/sessionEnded";
+import { clearMaintenance, isMaintenance, notifyMaintenance, subscribeMaintenance } from "../lib/maintenance";
+import { captureSnapshot, getEndedSnapshot, hasSessionEnded, notifySessionEnded, resetSessionEnded, clearSessionEndedFlag, subscribeSessionEnded } from "../lib/sessionEnded";
 import { clearAll, installAuthChannel, setScope } from "../lib/store";
 import Chat from "./Chat";
 
@@ -62,6 +63,46 @@ function EndedBanner({ base, onContinue }: { base: string; onContinue?: () => vo
   );
 }
 
+/** The restore gate is closed: a temporary, truthful unavailability. No duration is promised and nothing is claimed about
+ *  what was or wasn't lost. The handed-back draft stays on screen (copy) until the user continues; the app rechecks by itself. */
+function MaintenanceNotice({ onContinue }: { onContinue?: () => void }) {
+  const snap = getEndedSnapshot();
+  const headRef = useRef<HTMLHeadingElement | null>(null);
+  const draftRef = useRef<HTMLTextAreaElement | null>(null);
+  const continueRef = useRef<HTMLButtonElement | null>(null);
+  const [copied, setCopied] = useState<"" | "yes" | "no">("");
+  useEffect(() => { (onContinue ? continueRef.current : headRef.current)?.focus(); }, [!!onContinue]);
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(snap?.draft ?? "");
+      setCopied("yes");
+    } catch {
+      draftRef.current?.select();
+      setCopied("no");
+    }
+  }
+  return (
+    <div className="mw-gate" role="status" aria-live="polite">
+      <h1 ref={headRef} tabIndex={-1} className="mw-gate__title">{onContinue ? "meowsenger is back" : "meowsenger is temporarily unavailable"}</h1>
+      <p>{onContinue
+        ? "copy your unsent message below, then continue."
+        : "we're restoring it from a backup and re-checking every sign-in before it reopens. this page checks again by itself."}</p>
+      <p className="mw-muted">changes made shortly before the outage, like new chats or members, may need to be redone, and you may need to sign in again.</p>
+      {snap?.pendingSend && <p className="mw-muted">a message may not have been sent.</p>}
+      {snap?.draft ? (
+        <div className="mw-gate__draft">
+          <label className="mw-muted" htmlFor="mw-maint-draft">your unsent message (not sent)</label>
+          <textarea id="mw-maint-draft" ref={draftRef} className="mw-composer__input" readOnly rows={3} value={snap.draft} />
+          <button type="button" className="mw-btn mw-btn--sm" onClick={() => { void copy(); }}>copy</button>
+          {copied === "yes" && <span className="mw-muted" role="status">copied</span>}
+          {copied === "no" && <span className="mw-muted" role="status">couldn't copy — the text is selected, copy it manually.</span>}
+        </div>
+      ) : null}
+      {onContinue && <button ref={continueRef} type="button" className="mw-btn mw-btn--primary" onClick={onContinue}>continue</button>}
+    </div>
+  );
+}
+
 /** The real shell's geometry with placeholder content (same grid, sidebar blocks and
  *  account dock as ChatSidebar; the log pane is empty). Purely decorative: aria-busy
  *  with one polite "loading" note and nothing announced as loaded. */
@@ -106,7 +147,9 @@ function BootSkeleton() {
 /** What AppShell hands Chat: the one session read and the list fetched in parallel with it. */
 interface Boot { user: SessionUser; chats: RequestResult<ChatSummary[]> }
 
-type Gate = "loading" | "in" | "out" | "unreachable" | "ended";
+type Gate = "loading" | "in" | "out" | "unreachable" | "ended" | "maintenance";
+
+const MAINT_POLL_MIN_MS = 30_000;
 
 /** Auth gate for /app. Redirects to login ONLY on a definitive 200 {authenticated:false}
  *  (the real guard is the worker session). A network error / timeout / 5xx keeps the
@@ -129,7 +172,55 @@ export default function AppShell({ base }: { base: string }) {
   // Once per island: wipe the store on session-ended and on another tab's logout.
   useEffect(() => { installAuthChannel(); }, []);
 
-  useEffect(() => subscribeSessionEnded(() => { setResumed(false); setGate("ended"); }), []);
+  useEffect(() => subscribeSessionEnded(() => { setResumed(false); clearMaintenance(); setGate("ended"); }), []);
+
+  // Restore gate closed (a read or the socket probe saw 503 restore_reconciling). Capture the draft BEFORE the
+  // state change unmounts Chat; the maintenance view then owns the poll. Never goes through sessionEnded.
+  const retryAfterRef = useRef(0);
+  const [recovered, setRecovered] = useState(false);
+  useEffect(() => subscribeMaintenance((ms) => {
+    captureSnapshot();
+    retryAfterRef.current = ms ?? 0;
+    setRecovered(false);
+    setGate("maintenance");
+  }), []);
+
+  // While in maintenance: getSession every max(Retry-After, 30 s) + jitter, only while visible (becoming visible
+  // checks at once). 200 authenticated -> re-boot (keeping a held draft until copied); 200 signed-out or 401 -> the
+  // existing ended banner; anything else stays in maintenance.
+  useEffect(() => {
+    if (gate !== "maintenance" || recovered) return;
+    let cancelled = false;
+    let timer: number | undefined;
+    const clear = () => { if (timer != null) { window.clearTimeout(timer); timer = undefined; } };
+    const check = () => {
+      clear();
+      void getSession(base).then((r) => {
+        if (cancelled) return;
+        if (r.ok && r.data.authenticated && r.data.user) {
+          clearMaintenance();
+          if (getEndedSnapshot()?.draft) setRecovered(true);
+          else { setGate("loading"); setAttempt((n) => n + 1); }
+        } else if ((r.ok && !r.data.authenticated) || (!r.ok && r.error.kind === "unauthorized")) {
+          clearMaintenance();
+          notifySessionEnded();
+        } else {
+          if (!r.ok && isMaintenance(r.error) && r.error.kind === "http") retryAfterRef.current = r.error.retryAfterMs ?? 0;
+          schedule();
+        }
+      });
+    };
+    const schedule = () => {
+      clear();
+      if (document.visibilityState === "hidden") return;
+      const base_ms = Math.max(retryAfterRef.current, MAINT_POLL_MIN_MS);
+      timer = window.setTimeout(check, Math.round(base_ms * (1 + Math.random() * 0.2)));
+    };
+    const onVisible = () => { if (document.visibilityState === "visible") check(); };
+    schedule();
+    document.addEventListener("visibilitychange", onVisible);
+    return () => { cancelled = true; clear(); document.removeEventListener("visibilitychange", onVisible); };
+  }, [gate, recovered, base]);
 
   // bfcache restore: the frozen page may show a user who has since signed out or been
   // replaced. Re-check the session (same shape as auth-web's useSession pageshow).
@@ -247,6 +338,8 @@ export default function AppShell({ base }: { base: string }) {
         schedule();
       } else if (r.error.kind === "unauthorized") {
         setGate("ended");
+      } else if (isMaintenance(r.error)) {
+        notifyMaintenance(r.error.kind === "http" ? r.error.retryAfterMs : undefined);
       } else {
         failuresRef.current += 1;
         setGate("unreachable");
@@ -276,6 +369,9 @@ export default function AppShell({ base }: { base: string }) {
         onContinue={resumed ? () => { resetSessionEnded(); setResumed(false); setGate("loading"); setAttempt((n) => n + 1); } : undefined}
       />
     );
+  }
+  if (gate === "maintenance") {
+    return <MaintenanceNotice onContinue={recovered ? () => { resetSessionEnded(); setRecovered(false); setGate("loading"); setAttempt((n) => n + 1); } : undefined} />;
   }
   if (gate === "unreachable") {
     return (

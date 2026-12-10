@@ -1,6 +1,7 @@
 // Shared socket-health helpers for the conversation and inbox sockets: the client
 // heartbeat and the "is my session still alive?" probe that follows repeated failed opens.
 import { getSession } from "./meowsengerApi";
+import { isMaintenance, notifyMaintenance } from "./maintenance";
 import { notifySessionEnded } from "./sessionEnded";
 
 /** Send "ping" this often while the tab is visible. The DO's runtime auto-response answers
@@ -62,6 +63,7 @@ export function probeSession(base: string): Promise<boolean> {
     .then((r) => {
       const ended = r.ok ? !r.data.authenticated : r.error.kind === "unauthorized";
       if (ended) notifySessionEnded();
+      else if (!r.ok && isMaintenance(r.error)) notifyMaintenance(r.error.kind === "http" ? r.error.retryAfterMs : undefined); // restore gate closed
       return ended;
     })
     .catch(() => false)

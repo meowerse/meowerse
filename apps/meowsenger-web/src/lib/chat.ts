@@ -3,6 +3,7 @@
 // only unit-tested frontend code (>=90% on src/lib/**); the React islands are
 // validated by astro check + build.
 import { request, type RequestResult } from "@meowerse/ui";
+import { isMaintenance, notifyMaintenance } from "./maintenance";
 import { notifySessionEnded } from "./sessionEnded";
 
 /**
@@ -15,6 +16,7 @@ async function read<B, T>(url: string, pick: (body: B) => T, quiet = false, init
   const r = await request<B>(url, init?.signal ? { signal: init.signal } : {});
   if (!r.ok) {
     if (r.error.kind === "unauthorized" && !quiet) notifySessionEnded();
+    if (isMaintenance(r.error)) notifyMaintenance(r.error.kind === "http" ? r.error.retryAfterMs : undefined);
     return r;
   }
   return { ok: true, status: r.status, data: pick((r.data ?? {}) as B) };

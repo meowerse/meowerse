@@ -40,6 +40,8 @@ import {
 } from "./chat";
 import type { Reaction } from "./chat";
 import { hasSessionEnded, resetSessionEnded } from "./sessionEnded";
+import { clearMaintenance, hasMaintenance } from "./maintenance";
+import { probeSession } from "./socketHealth";
 
 const BASE = "https://meowsenger.alxnko.eu.org";
 
@@ -886,5 +888,30 @@ describe("typed readers — 200 / 401 / 403 / 500-HTML / network / timeout", () 
     await loadHistory(BASE, "c1");
     expect(hasSessionEnded()).toBe(true);
     resetSessionEnded();
+  });
+
+  it("the maintenance signal fires ONLY for 503 restore_reconciling (never sessionEnded); any other 503/5xx does not", async () => {
+    clearMaintenance(); resetSessionEnded();
+    for (const res of [() => new Response("{}", { status: 503 }), () => new Response('{"error":"other"}', { status: 503 }), () => new Response('{"error":"restore_reconciling"}', { status: 500 }), () => new Response("", { status: 503 })]) {
+      vi.stubGlobal("fetch", vi.fn(async () => res()));
+      await listChats(BASE);
+      expect(hasMaintenance()).toBe(false);
+    }
+    vi.stubGlobal("fetch", vi.fn(async () => new Response('{"error":"restore_reconciling"}', { status: 503, headers: { "Retry-After": "60" } })));
+    await listChats(BASE);
+    expect(hasMaintenance()).toBe(true);
+    expect(hasSessionEnded()).toBe(false);
+    clearMaintenance();
+  });
+  it("the socket reconnect probe (a normal /api/session read) raises maintenance on the gate's 503, and only then", async () => {
+    clearMaintenance();
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { status: 503 })));
+    expect(await probeSession(BASE)).toBe(false);
+    expect(hasMaintenance()).toBe(false);
+    vi.stubGlobal("fetch", vi.fn(async () => new Response('{"error":"restore_reconciling"}', { status: 503 })));
+    expect(await probeSession(BASE)).toBe(false);
+    expect(hasMaintenance()).toBe(true);
+    expect(hasSessionEnded()).toBe(false);
+    clearMaintenance();
   });
 });
