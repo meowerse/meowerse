@@ -582,4 +582,32 @@ describe("AppShell maintenance (restore gate closed)", () => {
     expect(screen.getByTestId("chat")).toBeTruthy();
   });
 });
+
+  it("ended raised first, then a 503 moved us to maintenance: a 401 poll still ends in the ended banner", async () => {
+    vi.useFakeTimers();
+    render(<AppShell base="" />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    H.results = [{ ok: false, error: { kind: "unauthorized", status: 401 } }];
+    H.calls = 0;
+    act(() => { notifySessionEnded(); });
+    act(() => { notifyMaintenanceForTest(); });
+    expect(screen.getByRole("heading", { name: /temporarily unavailable/ })).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(80_000); });
+    expect(screen.getByText(/your session ended/)).toBeTruthy();
+  });
+
+  it("a DIFFERENT account on recovery never sees the previous user's draft; it re-boots as them", async () => {
+    vi.useFakeTimers();
+    render(<AppShell base="" />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    setSnapshotSource(() => ({ draft: "u1 private words", pendingSend: false }));
+    H.results = [{ ok: true, status: 200, data: { authenticated: true, user: { id: "u2" } } }];
+    H.calls = 0;
+    act(() => { notifyMaintenanceForTest(); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(80_000); });
+    expect(screen.getByTestId("chat").getAttribute("data-user")).toBe("u2");
+    expect(screen.queryByText(/u1 private words/)).toBeNull();
+    expect(screen.queryByLabelText(/your unsent message/)).toBeNull();
+    expect(getEndedSnapshot()).toBeNull();
+  });
 });

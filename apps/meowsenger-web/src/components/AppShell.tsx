@@ -82,12 +82,14 @@ function MaintenanceNotice({ onContinue }: { onContinue?: () => void }) {
     }
   }
   return (
-    <div className="mw-gate" role="status" aria-live="polite">
-      <h1 ref={headRef} tabIndex={-1} className="mw-gate__title">{onContinue ? "meowsenger is back" : "meowsenger is temporarily unavailable"}</h1>
-      <p>{onContinue
-        ? "copy your unsent message below, then continue."
-        : "we're restoring it from a backup and re-checking every sign-in before it reopens. this page checks again by itself."}</p>
-      <p className="mw-muted">changes made shortly before the outage, like new chats or members, may need to be redone, and you may need to sign in again.</p>
+    <div className="mw-gate">
+      <div role="status" aria-live="polite">
+        <h1 ref={headRef} tabIndex={-1} className="mw-gate__title">{onContinue ? "meowsenger is back" : "meowsenger is temporarily unavailable"}</h1>
+        <p>{onContinue
+          ? "copy your unsent message below, then continue."
+          : "we're restoring it from a backup and re-checking every sign-in before it reopens. this page checks again by itself."}</p>
+        <p className="mw-muted">changes made shortly before the outage, like new chats or members, may need to be redone, and you may need to sign in again.</p>
+      </div>
       {snap?.pendingSend && <p className="mw-muted">a message may not have been sent.</p>}
       {snap?.draft ? (
         <div className="mw-gate__draft">
@@ -193,16 +195,31 @@ export default function AppShell({ base }: { base: string }) {
     let cancelled = false;
     let timer: number | undefined;
     const clear = () => { if (timer != null) { window.clearTimeout(timer); timer = undefined; } };
+    let inflight = false;
     const check = () => {
       clear();
+      if (inflight) return;
+      inflight = true;
       void getSession(base).then((r) => {
+        inflight = false;
         if (cancelled) return;
         if (r.ok && r.data.authenticated && r.data.user) {
           clearMaintenance();
-          if (getEndedSnapshot()?.draft) setRecovered(true);
+          const held = heldUserRef.current;
+          if (held != null && r.data.user.id !== held) {
+            // A DIFFERENT account is signed in now: the previous user's draft and data must not be shown.
+            clearAll();
+            heldUserRef.current = null;
+            setBoot(null);
+            resetSessionEnded();
+            clearPushError();
+            setGate("loading");
+            setAttempt((n) => n + 1);
+          } else if (getEndedSnapshot()?.draft) setRecovered(true);
           else { setGate("loading"); setAttempt((n) => n + 1); }
         } else if ((r.ok && !r.data.authenticated) || (!r.ok && r.error.kind === "unauthorized")) {
           clearMaintenance();
+          clearSessionEndedFlag(); // ended may already be raised (then 503 moved us here): notify is a no-op while set
           notifySessionEnded();
         } else {
           if (!r.ok && isMaintenance(r.error) && r.error.kind === "http") retryAfterRef.current = r.error.retryAfterMs ?? 0;
