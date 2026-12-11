@@ -12,6 +12,9 @@ import { hashPassword } from "../../auth/src/crypto";
 import { mintSessionIds } from "../../auth/src/session";
 import type { DbClient as AuthDb } from "../../auth/src/types";
 import { genSigningKeys } from "../../auth/test/helpers";
+import { d1Fake } from "../../auth/test/journalD1";
+import { b64u } from "../../auth/src/journalCrypto";
+import { flushJournal, scheduledJournal } from "../../auth/src/journal";
 import { sha256hex } from "../../meowsenger/src/session";
 import { handle as mwHandle } from "../../meowsenger/src/index";
 import { scheduledLifecycle as mwCron } from "../../meowsenger/src/lifecycle";
@@ -48,11 +51,16 @@ export interface WorldOpts {
   mwPre?: boolean;
   /** Build a pre-activation Auth DB (no checkpoint tables) instead of SCHEMA. */
   authPre?: boolean;
+  /** Security journal on: a local D1 stand-in (journal-d1.sql) + JOURNAL_KEY on Auth's env. */
+  journal?: boolean;
 }
+
+export const JOURNAL_K1 = "k1:" + b64u(new Uint8Array(32).fill(7));
+export const JOURNAL_K2 = "k2:" + b64u(new Uint8Array(32).fill(9));
 
 export async function makeWorld(o: WorldOpts = {}) {
   const dir = mkdtempSync(join(tmpdir(), "lifecycle-int-"));
-  const w = { now: T0, hosts: [] as string[], bridgeDown: null as null | ((url: string) => Response | undefined) };
+  const w = { now: T0, hosts: [] as string[], bridgeDown: null as null | ((url: string) => Response | undefined), secret: SECRET };
   const nowS = () => Math.floor(w.now / 1000);
 
   // ---- Auth: libSQL file ------------------------------------------------------------------------------------------
@@ -67,9 +75,12 @@ export async function makeWorld(o: WorldOpts = {}) {
     RESOURCE_AUD: "https://api.test", SKIP_MIGRATIONS: "1", ACCOUNT_DELETE_ENABLED: "1", LIFECYCLE_EVENTS: "0", LIFECYCLE_RECIPIENT_HOSTS: "meowsenger.test",
     ...o.authFlags,
   };
+  const journal = o.journal ? d1Fake() : undefined;
+  if (journal) Object.assign(authEnv, { JOURNAL_DB: journal.d1, JOURNAL_KEY: JOURNAL_K1 });
+  let authDb: AuthDb = raw; // the Auth database the bridge talks to; `cutOver` swaps it to a restored fork
   const waited: Promise<unknown>[] = [];
   const ctx = { waitUntil: (p: Promise<unknown>) => void waited.push(p), passThroughOnException() {} } as unknown as ExecutionContext;
-  const authDeps: AuthDeps = { getDb: () => raw, clock: nowS, fetch: undefined as unknown as typeof fetch, random: () => 0.5 };
+  const authDeps: AuthDeps = { getDb: () => authDb, clock: nowS, fetch: undefined as unknown as typeof fetch, random: () => 0.5 };
 
   // ---- Meowsenger: node:sqlite as the D1 engine -------------------------------------------------------------------
   const sql = new DatabaseSync(join(dir, "mw.db"));
@@ -120,23 +131,23 @@ export async function makeWorld(o: WorldOpts = {}) {
   let n = 0;
   const mwDeps: MwDeps = {
     getDb: () => db, fetchFn: bridge, now: () => w.now, newId: () => `sess${++n}`,
-    auth: () => createAuthClient({ issuer: AUTH, clientId: CID, clientSecret: SECRET, redirectUri: `${MW}/auth/callback`, fetch: bridge, nowMs: () => w.now }),
+    auth: () => createAuthClient({ issuer: AUTH, clientId: CID, clientSecret: w.secret, redirectUri: `${MW}/auth/callback`, fetch: bridge, nowMs: () => w.now }),
   };
 
   // ---- seeding / probes -----------------------------------------------------------------------------------------------
-  const q = async (s: string, a: unknown[] = []) => (await raw.execute({ sql: s, args: a })).rows as Record<string, unknown>[];
+  const q = async (s: string, a: unknown[] = []) => (await authDb.execute({ sql: s, args: a })).rows as Record<string, unknown>[];
   const nA = async (from: string, a: unknown[] = []) => Number((await q(`SELECT count(*) AS n FROM ${from}`, a))[0]!.n);
   const rows = (s: string, ...p: unknown[]) => sql.prepare(s).all(...(p as never[])) as Row[];
   const nM = (from: string, ...p: unknown[]) => Number(rows(`SELECT count(*) AS n FROM ${from}`, ...p)[0]!.n);
 
   async function account(id: string, username: string, password?: string) {
-    await raw.execute({ sql: "INSERT INTO accounts (id, username, display_name, verified) VALUES (?, ?, ?, 1)", args: [id, username, username] });
-    if (password) await raw.execute({ sql: "INSERT INTO password_credentials (account_id, phc) VALUES (?, ?)", args: [id, await hashPassword(password, CHEAP)] });
+    await authDb.execute({ sql: "INSERT INTO accounts (id, username, display_name, verified) VALUES (?, ?, ?, 1)", args: [id, username, username] });
+    if (password) await authDb.execute({ sql: "INSERT INTO password_credentials (account_id, phc) VALUES (?, ?)", args: [id, await hashPassword(password, CHEAP)] });
     return id;
   }
   async function authSession(accountId: string) {
     const s = await mintSessionIds();
-    await raw.execute({
+    await authDb.execute({
       sql: "INSERT INTO sessions (id_hash, account_id, auth_time, amr, csrf_token, idle_expires_at, absolute_expires_at) VALUES (?, ?, ?, 'pwd', ?, ?, ?)",
       args: [s.idHash, accountId, nowS(), s.csrf, nowS() + 14 * 86400, nowS() + 30 * 86400],
     });
@@ -144,16 +155,16 @@ export async function makeWorld(o: WorldOpts = {}) {
   }
   /** The Meowsenger confidential client (first party, system owned) and, unless "none", its lifecycle_recipients row. */
   async function registerMeowsenger(status: NonNullable<WorldOpts["recipient"]> = o.recipient ?? "pending") {
-    await raw.execute({
+    await authDb.execute({
       sql: `INSERT OR REPLACE INTO oauth_clients (client_id, name, owner_account_id, client_type, display_name, allowed_scopes, allow_offline_access, first_party, status)
             VALUES (?, 'meowsenger', 'acct_system', 'confidential', 'Meowsenger', '["openid","profile","verified","offline_access"]', 1, 1, 'active')`,
       args: [CID],
     });
-    await raw.execute({ sql: "INSERT OR REPLACE INTO oauth_client_redirect_uris (client_id, redirect_uri) VALUES (?, ?)", args: [CID, `${MW}/auth/callback`] });
-    await raw.execute({ sql: "INSERT OR REPLACE INTO oauth_client_secrets (client_id, secret_phc) VALUES (?, ?)", args: [CID, await hashPassword(SECRET, CHEAP)] });
+    await authDb.execute({ sql: "INSERT OR REPLACE INTO oauth_client_redirect_uris (client_id, redirect_uri) VALUES (?, ?)", args: [CID, `${MW}/auth/callback`] });
+    await authDb.execute({ sql: "INSERT OR REPLACE INTO oauth_client_secrets (client_id, secret_phc) VALUES (?, ?)", args: [CID, await hashPassword(SECRET, CHEAP)] });
     if (status !== "none") {
       // The runbook's guarded INSERT ... SELECT ("Register a recipient"), with a fresh verify_state.
-      await raw.execute({
+      await authDb.execute({
         sql: `INSERT INTO lifecycle_recipients (client_id, logout_uri, events_uri, status, verify_state, verified_at, created_at)
               SELECT client_id, ?, ?, ?, ?, NULL, ? FROM oauth_clients
               WHERE client_id = ? AND first_party = 1 AND owner_account_id = 'acct_system' AND client_type = 'confidential' AND deleted_at IS NULL`,
@@ -225,9 +236,25 @@ export async function makeWorld(o: WorldOpts = {}) {
     mw: () => mwCron(mwEnv, mwDeps, w.now),
   };
   const advance = (ms: number) => { w.now += ms; };
+  /** A disposable copy of the Auth DB as of now (the Turso restore point R); the live DB is untouched. */
+  async function snapshotAuth(name: string): Promise<AuthDb> {
+    const fork = createClient({ url: "file:" + join(dir, name) }) as unknown as AuthDb;
+    for (const s of [...SCHEMA, ...SEED]) await fork.execute(s);
+    await fork.execute("PRAGMA foreign_keys = OFF");
+    for (const t of (await raw.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")).rows.map((r) => String(r.name))) {
+      for (const r of (await raw.execute(`SELECT * FROM ${t}`)).rows) {
+        const cols = Object.keys(r);
+        await fork.execute({ sql: `INSERT OR REPLACE INTO ${t} (${cols.join(",")}) VALUES (${cols.map(() => "?").join(",")})`, args: cols.map((c) => r[c]) });
+      }
+    }
+    return fork;
+  }
+  const cutOver = (db: AuthDb) => { authDb = db; };
+  const journalCron = () => scheduledJournal(authDeps, authEnv as never);
+  const journalFlush = () => flushJournal(authDb, authEnv as never);
   const close = async () => { try { sql.close(); } catch { /* already closed */ } rmSync(dir, { recursive: true, force: true }); };
 
   await registerMeowsenger();
-  return { w, dir, raw, authEnv, authDeps, keys, sql, db, mwState, mwEnv, mwDeps, bridge, q, nA, rows, nM, account, authSession, registerMeowsenger, mwSession, authCall, mwCall, signIn, authed, deleteAccount, seedUser, seedChat, sessionHash, crons, advance, flush, close, nowS };
+  return { w, dir, raw, journal, snapshotAuth, cutOver, journalCron, journalFlush, authEnv, authDeps, keys, sql, db, mwState, mwEnv, mwDeps, bridge, q, nA, rows, nM, account, authSession, registerMeowsenger, mwSession, authCall, mwCall, signIn, authed, deleteAccount, seedUser, seedChat, sessionHash, crons, advance, flush, close, nowS };
 }
 export type World = Awaited<ReturnType<typeof makeWorld>>;
