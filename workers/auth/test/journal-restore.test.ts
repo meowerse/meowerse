@@ -1,0 +1,238 @@
+import { test, expect, vi } from "vitest";
+import { createClient } from "@libsql/client";
+import { mkdtempSync, writeFileSync, readFileSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { stack, T0, RECIPIENT, SECRET } from "./lstack";
+import { SCHEMA, SEED } from "../src/db";
+import { changePassword, deleteAccount, revokeAllForAccount } from "../src/accounts";
+import { revokeGrant } from "../src/consent";
+import { deleteClient } from "../src/dashboard";
+import { unlinkTelegram } from "../src/telegram";
+import { mintSessionIds } from "../src/session";
+import { hashPassword } from "../src/crypto";
+import { seedDeleteConfirmation } from "./helpers";
+import { flushJournal, advanceCheckpoint } from "../src/journal";
+import { b64u } from "../src/journalCrypto";
+import { d1Fake } from "./journalD1";
+import { checkCompleteness, crossCheck, decryptAll, journalOnlyRestore, main, parseMeta, rowsOf, COUNT_KEYS, type JournalMeta } from "../scripts/journal-restore";
+import { run as mergeRun } from "../scripts/restore-merge";
+import type { DbClient } from "../src/types";
+
+vi.setConfig({ testTimeout: 60_000 });
+const CHEAP = { rounds: 1, iter: 1000 };
+const K1 = "k1:" + b64u(new Uint8Array(32).fill(1));
+const K2 = "k2:" + b64u(new Uint8Array(32).fill(2));
+const [X, Y, Z, LOCK, U, KEEP] = ["acct_xdel00001", "acct_yrev00001", "acct_zpw000001", "acct_lock00001", "acct_ucons0001", "acct_keep00001"];
+const CLI = "mw_cli0000001";
+
+async function copyAll(from: DbClient, to: DbClient) {
+  for (const t of (await from.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")).rows.map((r) => String(r.name))) {
+    for (const r of (await from.execute(`SELECT * FROM ${t}`)).rows) {
+      const cols = Object.keys(r);
+      await to.execute({ sql: `INSERT OR REPLACE INTO ${t} (${cols.join(",")}) VALUES (${cols.map(() => "?").join(",")})`, args: cols.map((c) => r[c]) });
+    }
+  }
+}
+const newFork = async () => {
+  const fork = createClient({ url: ":memory:" }) as unknown as DbClient;
+  for (const st of [...SCHEMA, ...SEED]) await fork.execute(st);
+  await fork.execute("PRAGMA foreign_keys = OFF");
+  return fork;
+};
+
+/** Source (real handlers' code paths, journal on) + a fork taken at R + the encrypted journal exactly as D1 would hold it. */
+async function scenario(o: { flush?: boolean } = {}) {
+  const s = await stack();
+  await s.recipient();
+  const j = d1Fake();
+  Object.assign(s.env, { JOURNAL_DB: j.d1, JOURNAL_KEY: K1 });
+  for (const [id, pw] of [[X, "x-password-123"], [Y, "y-password-123"], [Z, "old-password-zz"], [LOCK, "lock-password-1"], [U, "u-password-123"], [KEEP, "keep-password-1"]] as const) await s.account(id, { username: id, password: pw });
+  const sess = { x: await s.session(X), y: await s.session(Y), z: await s.session(Z), lock: await s.session(LOCK), keep: await s.session(KEEP) };
+  await s.raw.execute({ sql: "INSERT INTO telegram_links (telegram_id, account_id) VALUES (700, ?)", args: [LOCK] });
+  await s.raw.execute({ sql: "INSERT INTO consents (account_id, client_id, scope_set_max, approved_scope_snapshot) VALUES (?, ?, 'openid', 'openid')", args: [U, RECIPIENT] });
+  await s.raw.execute({ sql: "INSERT INTO oauth_clients (client_id, name, owner_account_id, client_type, allowed_scopes, first_party) VALUES (?, 'cli', ?, 'confidential', '[]', 0)", args: [CLI, KEEP] });
+  await s.raw.execute({ sql: "INSERT INTO oauth_client_redirect_uris (client_id, redirect_uri) VALUES (?, 'https://cli.example/cb')", args: [CLI] });
+  await s.raw.execute({ sql: "INSERT INTO oauth_client_secrets (client_id, secret_phc) VALUES (?, ?)", args: [CLI, await hashPassword("cli-secret", CHEAP)] });
+  const fork = await newFork();
+  await copyAll(s.raw, fork);
+  const R = T0 + 10;
+
+  // After R, in the SOURCE only, through the journaled code paths.
+  await deleteAccount(s.db, X, undefined, await seedDeleteConfirmation(s.db, X, T0 + 100));
+  await revokeAllForAccount(s.db, { accountId: Y, now: T0 + 101, lifecycle: false });
+  const ns = await mintSessionIds();
+  await changePassword(s.db, { accountId: Z, currentPassword: "old-password-zz", newPassword: "new-password-zz", pbkdf2: CHEAP, sessionIdHash: sess.z.hash, newSession: { idHash: ns.idHash, csrf: ns.csrf, now: T0 + 102 } });
+  const ns2 = await mintSessionIds();
+  await changePassword(s.db, { accountId: LOCK, currentPassword: "lock-password-1", newPassword: "lock-password-2", pbkdf2: CHEAP, sessionIdHash: sess.lock.hash, newSession: { idHash: ns2.idHash, csrf: ns2.csrf, now: T0 + 103 } });
+  await unlinkTelegram(s.db, LOCK, T0 + 104);
+  await revokeGrant(s.db, U, RECIPIENT, T0 + 105);
+  await deleteClient(s.db, KEEP, CLI, T0 + 106);
+  await s.call("/lifecycle/session-revocations", { method: "POST", rawBody: JSON.stringify({ sessions: ["a".repeat(64)], revoked_at: T0 }), basic: [RECIPIENT, SECRET] });
+  s.setClock(T0 + 200);
+  if (o.flush !== false) {
+    await flushJournal(s.db, s.env as never);
+    expect(await advanceCheckpoint(s.db, s.env as never, T0 + 200)).toBe("advanced");
+  }
+  const rows = () => j.q("SELECT id, seq, at, kind, kid, iv, ct FROM journal ORDER BY seq");
+  const meta = (): JournalMeta => parseMeta(JSON.stringify(j.q("SELECT k, v FROM journal_meta")));
+  return { s, j, fork, R, rows, meta, sess };
+}
+const rowsIn = async (db: DbClient, sql: string, args: unknown[] = []) => (await db.execute({ sql, args })).rows;
+
+// ---- JR1: journal-only restore reflects every journaled change ---------------------------------------------------------------------
+
+test("JR1 journal-only: every post-R change is reflected, global invalidation applied, ids only in the reconcile data", async () => {
+  const w = await scenario();
+  await w.s.raw.execute("DROP TABLE accounts"); // the SOURCE is LOST: only the journal and the fork remain
+  const recs = await decryptAll(w.rows(), K1);
+  expect(recs.map((r) => r.kind)).toEqual(["acct_deleted", "acct_revoked", "acct_revoked", "password_changed", "acct_revoked", "password_changed", "telegram_unlinked", "consent_revoked", "client_deleted", "rp_session_revoked"]);
+  const dry = await journalOnlyRestore({ fork: w.fork, records: recs, meta: w.meta(), since: w.R, lostAt: T0 + 200 });
+  expect(dry.applied).toBe(false);
+  expect((await rowsIn(w.fork, "SELECT 1 FROM accounts WHERE id = ?", [X]))).toHaveLength(1); // dry run writes nothing
+  const r = await journalOnlyRestore({ fork: w.fork, records: recs, meta: w.meta(), since: w.R, lostAt: T0 + 200, apply: true });
+  expect(r.applied).toBe(true);
+  expect(r.incident).toBe(false);
+  expect(r.counts).toMatchObject({ journal_records: 10, acct_deleted_replayed: 1, password_disabled: 2, accounts_locked_out: 2, telegram_unlinked: 1, consent_revoked: 1, client_deleted: 1, rp_sessions: 1, oauth_client_secrets_deleted: 2 });
+  // the counts object holds no id
+  expect(JSON.stringify(r.counts)).not.toMatch(/acct_[a-z]+[0-9]{5}/);
+  expect(Object.keys(r.counts).sort()).toEqual([...COUNT_KEYS].sort());
+  expect(r.reconcile.accounts_locked_out.sort()).toEqual([LOCK, Z].sort()); // neither password nor Telegram left
+  expect(r.reconcile.password_disabled.sort()).toEqual([LOCK, Z].sort());
+
+  const f = w.fork;
+  expect(await rowsIn(f, "SELECT 1 FROM accounts WHERE id = ?", [X])).toHaveLength(0);
+  expect((await rowsIn(f, "SELECT deleted_at FROM account_tombstones WHERE account_id = ?", [X]))[0]?.deleted_at).toBe(T0 + 100);
+  expect((await rowsIn(f, "SELECT revoked_before FROM account_revocations WHERE account_id = ?", [Y]))[0]?.revoked_before).toBe(T0 + 101);
+  expect(await rowsIn(f, "SELECT 1 FROM password_credentials WHERE account_id IN (?, ?)", [Z, LOCK])).toHaveLength(0);
+  expect(await rowsIn(f, "SELECT 1 FROM password_credentials WHERE account_id = ?", [KEEP])).toHaveLength(1); // untouched
+  expect(await rowsIn(f, "SELECT 1 FROM telegram_links WHERE account_id = ?", [LOCK])).toHaveLength(0);
+  expect(await rowsIn(f, "SELECT 1 FROM consents WHERE account_id = ?", [U])).toHaveLength(0);
+  expect((await rowsIn(f, "SELECT deleted_at FROM oauth_clients WHERE client_id = ?", [CLI]))[0]?.deleted_at).not.toBeNull();
+  expect(await rowsIn(f, "SELECT 1 FROM rp_session_revocations WHERE session_id = ?", ["a".repeat(64)])).toHaveLength(1);
+  // global invalidation: nothing live survives, and every client SECRET is gone while registration, owner and redirect stay
+  expect(await rowsIn(f, "SELECT 1 FROM sessions WHERE revoked_at IS NULL")).toHaveLength(0);
+  expect(await rowsIn(f, "SELECT 1 FROM refresh_tokens")).toHaveLength(0);
+  expect(await rowsIn(f, "SELECT 1 FROM oauth_client_secrets")).toHaveLength(0);
+  expect((await rowsIn(f, "SELECT owner_account_id FROM oauth_clients WHERE client_id = ?", [CLI]))[0]?.owner_account_id).toBe(KEEP);
+  expect(await rowsIn(f, "SELECT 1 FROM oauth_client_redirect_uris WHERE client_id = ?", [CLI])).toHaveLength(1);
+  expect(await rowsIn(f, "SELECT 1 FROM oauth_clients WHERE client_id = ?", [RECIPIENT])).toHaveLength(1);
+  // re-running is harmless (narrowing, idempotent)
+  expect((await journalOnlyRestore({ fork: f, records: recs, meta: w.meta(), since: w.R, lostAt: T0 + 200, apply: true })).applied).toBe(true);
+});
+
+test("JR1 the fork's journal sequence continues the journal's: new records get fresh seqs and the checkpoint proves them", async () => {
+  const w = await scenario();
+  const recs = await decryptAll(w.rows(), K1);
+  const top = Math.max(...recs.map((r) => r.seq));
+  await journalOnlyRestore({ fork: w.fork, records: recs, meta: w.meta(), since: w.R, lostAt: T0 + 200, apply: true });
+  const seqs = (await rowsIn(w.fork, "SELECT seq FROM journal_pending ORDER BY seq")).map((r) => Number(r.seq));
+  expect(Math.min(...seqs)).toBeGreaterThan(top); // the replayed deletion's own record, above the journal's top
+  // the live Worker on the fork flushes into the SAME journal DB and the checkpoint advances (no 'regressed')
+  await flushJournal(w.fork, w.s.env as never);
+  expect(await advanceCheckpoint(w.fork, w.s.env as never, T0 + 300)).toBe("advanced");
+  expect(w.meta().complete_seq).toBeGreaterThan(top);
+});
+
+// ---- JR2: completeness fails closed -------------------------------------------------------------------------------------------------
+
+test("JR2 lag, stale checkpoint, no checkpoint and a missing record all REFUSE with nothing written; --accept-gap marks an incident", async () => {
+  const w = await scenario();
+  const recs = await decryptAll(w.rows(), K1);
+  const meta = w.meta();
+  const before = JSON.stringify(await rowsIn(w.fork, "SELECT * FROM accounts ORDER BY id"));
+  const refuse = async (m: JournalMeta, r = recs, lostAt = T0 + 200) => {
+    const res = await journalOnlyRestore({ fork: w.fork, records: r, meta: m, since: w.R, lostAt, apply: true });
+    expect(res.applied).toBe(false);
+    expect(res.exitCode).toBe(1);
+    expect(JSON.stringify(await rowsIn(w.fork, "SELECT * FROM accounts ORDER BY id"))).toBe(before);
+    expect(await rowsIn(w.fork, "SELECT 1 FROM sessions WHERE revoked_at IS NOT NULL")).toHaveLength(0);
+    return res.refused.join(" ");
+  };
+  expect(await refuse(meta, recs, T0 + 200 + 901)).toContain("lags the loss time");
+  expect(await refuse({ ...meta, complete_through: w.R - 1 })).toContain("older than the restore point");
+  expect(await refuse({ ...meta, present: false, complete_seq: 0, complete_through: 0 })).toContain("no checkpoint");
+  const gapped = recs.filter((r) => r.seq !== 3);
+  expect(await refuse(meta, gapped)).toContain("1 record(s) missing inside the checkpointed range");
+  expect(await refuse(meta, recs.filter((r) => r.seq !== Math.max(...recs.map((x) => x.seq))))).toContain("newest checkpointed record is missing");
+  expect(checkCompleteness(recs, meta, w.R, T0 + 200 + 900).ok).toBe(true); // exactly 15 minutes is inside the budget
+  const forced = await journalOnlyRestore({ fork: w.fork, records: gapped, meta, since: w.R, lostAt: T0 + 200, apply: true, acceptGap: "INC-1" });
+  expect(forced).toMatchObject({ applied: true, incident: true });
+  expect((await rowsIn(w.fork, "SELECT 1 FROM audit_log WHERE event = 'restore.journal_incident'"))).toHaveLength(1);
+});
+
+// ---- JR3: source mode cross-check ------------------------------------------------------------------------------------------------------
+
+test("JR3 source cross-check: a source missing a journaled tombstone is the wrong/corrupt source: unmatched > 0, merge refuses", async () => {
+  const w = await scenario();
+  const recs = await decryptAll(w.rows(), K1);
+  expect(await crossCheck(w.s.raw, recs, w.R)).toBe(0); // the real source reflects everything
+  const wrong = await newFork(); // an older copy: no tombstone, no checkpoints
+  await copyAll(w.fork, wrong);
+  expect(await crossCheck(wrong, recs, w.R)).toBeGreaterThan(0);
+  await w.s.raw.execute({ sql: "DELETE FROM account_tombstones WHERE account_id = ?", args: [X] });
+  expect(await crossCheck(w.s.raw, recs, w.R)).toBe(1);
+  await expect(mergeRun({ source: w.s.raw, fork: w.fork, sourceLabel: "s", forkLabel: "f", since: w.R, journal: recs })).rejects.toThrow(/journal_unmatched: 1/);
+  expect(await rowsIn(w.fork, "SELECT 1 FROM audit_log WHERE event = 'restore.merge'")).toHaveLength(0);
+});
+
+test("JR3 source mode with a consistent journal merges, and bumps the fork's journal sequence", async () => {
+  const w = await scenario();
+  const recs = await decryptAll(w.rows(), K1);
+  const dry = await mergeRun({ source: w.s.raw, fork: w.fork, sourceLabel: "s", forkLabel: "f", since: w.R, journal: recs });
+  const applied = await mergeRun({ source: w.s.raw, fork: w.fork, sourceLabel: "s", forkLabel: "f", since: w.R, journal: recs, apply: true, countsFile: { source: "s", fork: "f", since: w.R, counts: dry.counts } });
+  expect(applied.applied).toBe(true);
+  expect((await rowsIn(w.fork, "SELECT seq FROM sqlite_sequence WHERE name = 'journal_pending'"))[0]?.seq).toBeGreaterThanOrEqual(Math.max(...recs.map((r) => r.seq)));
+});
+
+// ---- JR4: keys ---------------------------------------------------------------------------------------------------------------------------
+
+test("JR4 wrong or absent kid / tampered record: exit != 0 before any write; rotation: old and new kids decrypt together", async () => {
+  const w = await scenario();
+  const rows = w.rows();
+  await expect(decryptAll(rows, K2)).rejects.toThrow("journal_decrypt_failed"); // unknown kid
+  await expect(decryptAll(rows, "")).rejects.toThrow("journal_key_missing");
+  await expect(decryptAll([{ ...rows[0]!, at: Number(rows[0]!.at) + 1 }, ...rows.slice(1)], K1)).rejects.toThrow("journal_decrypt_failed");
+  expect(await decryptAll(rows, `${K2},${K1}`)).toHaveLength(rows.length);
+  // rotation: a record sealed by k2 next to the k1 ones
+  Object.assign(w.s.env, { JOURNAL_KEY: K2 });
+  await w.s.raw.execute({ sql: "INSERT INTO journal_pending (id, at, kind, body) VALUES ('jr_new', ?, 'client_deleted', '{\"c\":\"zz\"}')", args: [T0 + 250] });
+  await flushJournal(w.s.db, w.s.env as never);
+  const mixed = await decryptAll(w.rows(), `${K1},${K2}`);
+  expect(new Set(w.rows().map((r) => r.kid))).toEqual(new Set(["k1", "k2"]));
+  expect(mixed.at(-1)?.body).toEqual({ c: "zz" });
+  await expect(decryptAll(w.rows(), K1)).rejects.toThrow("journal_decrypt_failed");
+});
+
+// ---- CLI -----------------------------------------------------------------------------------------------------------------------------------
+
+test("CLI: wrangler-shaped export files, reconcile file mode 0600, no ids or keys on stdout/stderr, usage and failure exit codes", async () => {
+  const w = await scenario();
+  const dir = mkdtempSync(join(tmpdir(), "jr-"));
+  const jf = join(dir, "j.json"), mf = join(dir, "m.json"), rf = join(dir, "r.json");
+  writeFileSync(jf, JSON.stringify([{ results: w.rows(), success: true }]));
+  writeFileSync(mf, JSON.stringify([{ results: w.j.q("SELECT k, v FROM journal_meta"), success: true }]));
+  expect(rowsOf(readFileSync(jf, "utf8"))).toHaveLength(w.rows().length);
+  expect(rowsOf("{}")).toEqual([]);
+  const forkFile = join(dir, "fork.db");
+  const fk = createClient({ url: "file:" + forkFile }) as unknown as DbClient;
+  for (const st of [...SCHEMA, ...SEED]) await fk.execute(st);
+  await copyAll(w.fork, fk);
+  const out: string[] = [];
+  const log = vi.spyOn(console, "log").mockImplementation((m) => void out.push(String(m)));
+  const err = vi.spyOn(console, "error").mockImplementation((m) => void out.push(String(m)));
+  const base = ["--journal-only", "--fork", "file:" + forkFile, "--journal", jf, "--meta", mf, "--since", String(w.R), "--lost-at", String(T0 + 200)];
+  expect(await main(base, { JOURNAL_KEYS: K1 })).toBe(0); // dry run
+  expect(await main([...base, "--apply", "--reconcile-out", rf], { JOURNAL_KEYS: K1 })).toBe(0);
+  expect(statSync(rf).mode & 0o777).toBe(0o600);
+  expect(JSON.parse(readFileSync(rf, "utf8")).accounts_locked_out.sort()).toEqual([LOCK, Z].sort());
+  expect(await main(base, { JOURNAL_KEYS: K2 })).toBe(1);
+  expect(await main(base, {})).toBe(1);
+  expect(await main(["--journal-only"], {})).toBe(2);
+  expect(await main(base.map((a) => (a === String(T0 + 200) ? String(T0 + 200 + 5000) : a)), { JOURNAL_KEYS: K1 })).toBe(1); // lag refusal
+  log.mockRestore(); err.mockRestore();
+  const text = out.join("\n");
+  expect(text).not.toMatch(/acct_[a-z]+[0-9]{5}/);
+  expect(text).not.toContain(K1.slice(3));
+  expect(text).toContain("journal_incomplete");
+});

@@ -30,6 +30,7 @@ import { SCHEMA } from "../src/db";
 import { eraseAccountStatements } from "../src/accounts";
 import { checkpointStmt } from "../src/lifecycle";
 import type { DbClient } from "../src/types";
+import { crossCheck, bumpJournalSeq, decryptAll, rowsOf, type JournalRecord } from "./journal-restore";
 
 type Row = Record<string, unknown>;
 type Stmt = { sql: string; args: unknown[] };
@@ -393,6 +394,8 @@ export interface RunInput {
   apply?: boolean;
   /** The dry-run counts file, required with `apply`. */
   countsFile?: CountsFile;
+  /** Decrypted security-journal records (cross-check only: the source stays authoritative). */
+  journal?: JournalRecord[];
 }
 
 export interface RunResult {
@@ -402,6 +405,11 @@ export interface RunResult {
 }
 
 export async function run(i: RunInput): Promise<RunResult> {
+  if (i.journal) {
+    // A journaled change the readable source does not reflect = wrong or corrupt source: STOP before anything is planned or written.
+    const unmatched = await crossCheck(i.source, i.journal, i.since);
+    if (unmatched > 0) throw new Error(`journal_unmatched: ${unmatched} journal record(s) are not reflected in the source (wrong or corrupt source); nothing was changed`);
+  }
   const plan = await buildPlan(i.source, i.fork, i.since);
   if (!i.apply) return { counts: plan.counts, applied: false, exitCode: plan.counts.replay_blocked > 0 ? 1 : 0 };
 
@@ -413,6 +421,7 @@ export async function run(i: RunInput): Promise<RunResult> {
 
   for (const st of SCHEMA.filter((x) => FORK_ENSURE.some((n) => x.includes(n)))) await i.fork.execute(st);
   const counts = { ...plan.counts };
+  if (i.journal) await bumpJournalSeq(i.fork, Math.max(0, ...i.journal.map((r) => r.seq)));
   for (const op of plan.ops) await i.fork.batch(op.stmts, "write");
   for (const d of plan.deletes) {
     try {
@@ -440,7 +449,7 @@ export async function main(argv: string[], env: Record<string, string | undefine
   const fork = arg(argv, "fork");
   const since = Number(arg(argv, "since"));
   if (!source || !fork || !Number.isInteger(since) || since <= 0) {
-    console.error("usage: restore-merge.ts --source <url> --fork <url> --since <epoch s> [--counts-out f.json] [--apply --counts f.json]");
+    console.error("usage: restore-merge.ts --source <url> --fork <url> --since <epoch s> [--counts-out f.json] [--apply --counts f.json] [--journal export.json (+ JOURNAL_KEYS env)]");
     return 2;
   }
   const apply = argv.includes("--apply");
@@ -454,6 +463,7 @@ export async function main(argv: string[], env: Record<string, string | undefine
       since,
       apply,
       countsFile: countsPath ? (JSON.parse(readFileSync(countsPath, "utf8")) as CountsFile) : undefined,
+      journal: arg(argv, "journal") ? await decryptAll(rowsOf(readFileSync(arg(argv, "journal")!, "utf8")), env.JOURNAL_KEYS ?? "") : undefined,
     });
     console.log(JSON.stringify({ mode: r.applied ? "applied" : "dry-run", counts: r.counts }, null, 2));
     const out = arg(argv, "counts-out");
