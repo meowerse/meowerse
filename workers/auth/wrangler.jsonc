@@ -68,12 +68,11 @@
   },
   // Daily housekeeping (src/housekeeping.ts): bounded deletes of expired audit/ticket/session/access-token rows and refresh-token/auth-code rows 30d past family expiry.
   // Every 5 minutes: lifecycle outbox drain + recipient verification + alerts (src/lifecycle.ts; a no-op while LIFECYCLE_EVENTS is off).
-  // Security journal (src/journal.ts): a SEPARATE D1 database, bound ONLY to this Worker. database_id is a PLACEHOLDER: the owner
-  // creates the database (`wrangler d1 create meowerse-auth-journal`), applies journal-d1.sql, and replaces the id in a PR before
-  // deploying (docs/runbooks/lifecycle-activation.md Phase J). Secret JOURNAL_KEY (`<kid>:<base64url 32 bytes>`) is set with
+  // Security journal (src/journal.ts): a SEPARATE D1 database, bound ONLY to this Worker. database created and schema (journal-d1.sql)
+  // applied 2026-12-11 (docs/runbooks/lifecycle-activation.md Phase J1); the id is not a secret. Secret JOURNAL_KEY (`<kid>:<base64url 32 bytes>`) is set with
   // `wrangler secret put JOURNAL_KEY`; its only other copy lives in the owner's password manager, never in .env or the repo.
   "d1_databases": [
-    { "binding": "JOURNAL_DB", "database_name": "meowerse-auth-journal", "database_id": "00000000-0000-0000-0000-000000000000" }
+    { "binding": "JOURNAL_DB", "database_name": "meowerse-auth-journal", "database_id": "147d9f84-ffec-4f43-ac57-e0fdadb8e322" }
   ],
   "triggers": { "crons": ["17 3 * * *", "*/5 * * * *"] },
   // Custom domain — Cloudflare provisions cert + DNS.
