@@ -407,7 +407,7 @@ export interface RunResult {
 export async function run(i: RunInput): Promise<RunResult> {
   if (i.journal) {
     // A journaled change the readable source does not reflect = wrong or corrupt source: STOP before anything is planned or written.
-    const unmatched = await crossCheck(i.source, i.journal, i.since);
+    const unmatched = await crossCheck(readOnly(i.source), i.journal, i.since);
     if (unmatched > 0) throw new Error(`journal_unmatched: ${unmatched} journal record(s) are not reflected in the source (wrong or corrupt source); nothing was changed`);
   }
   const plan = await buildPlan(i.source, i.fork, i.since);

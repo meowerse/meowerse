@@ -156,6 +156,9 @@ test("JR2 lag, stale checkpoint, no checkpoint and a missing record all REFUSE w
   expect(await refuse(meta, gapped)).toContain("1 record(s) missing inside the checkpointed range");
   expect(await refuse(meta, recs.filter((r) => r.seq !== Math.max(...recs.map((x) => x.seq))))).toContain("newest checkpointed record is missing");
   expect(checkCompleteness(recs, meta, w.R, T0 + 200 + 900).ok).toBe(true); // exactly 15 minutes is inside the budget
+  // a quiet period before R: the export holds only the anchor record and what followed it, and nothing is missing: no false incident
+  expect(checkCompleteness(recs.filter((r) => r.seq >= 4), meta, w.R, T0 + 200).ok).toBe(true);
+  expect(checkCompleteness([], meta, w.R, T0 + 200).ok).toBe(true);
   const forced = await journalOnlyRestore({ fork: w.fork, records: gapped, meta, since: w.R, lostAt: T0 + 200, apply: true, acceptGap: "INC-1" });
   expect(forced).toMatchObject({ applied: true, incident: true });
   expect((await rowsIn(w.fork, "SELECT 1 FROM audit_log WHERE event = 'restore.journal_incident'"))).toHaveLength(1);

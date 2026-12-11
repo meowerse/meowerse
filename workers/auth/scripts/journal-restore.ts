@@ -5,8 +5,8 @@
  *  - SOURCE READABLE: restore-merge.ts calls `crossCheck()` (a journal record the source does not reflect = wrong or corrupt source = STOP).
  *  - SOURCE LOST (`--journal-only`): rebuild the security state of a fork (a Turso restore at R) from the journal alone:
  *      bun workers/auth/scripts/journal-restore.ts --fork <url> --journal journal.json --meta meta.json --since <R> --lost-at <L> [--apply]
- *    Export (ciphertext only, SELECT only):
- *      bunx wrangler d1 execute meowerse-auth-journal --remote --json --command "SELECT id, seq, at, kind, kid, iv, ct FROM journal WHERE at >= <R-300> ORDER BY seq" > journal.json
+ *    Export (ciphertext only, SELECT only; anchored on the last record BEFORE the window, so the contiguity proof has no lower-boundary hole):
+ *      bunx wrangler d1 execute meowerse-auth-journal --remote --json --command "SELECT id, seq, at, kind, kid, iv, ct FROM journal WHERE seq >= (SELECT COALESCE(MAX(seq), 0) FROM journal WHERE at < <R-300>) ORDER BY seq" > journal.json
  *      bunx wrangler d1 execute meowerse-auth-journal --remote --json --command "SELECT k, v FROM journal_meta" > meta.json
  *    Tokens: FORK_AUTH_TOKEN, JOURNAL_KEYS (`k1:…,k2:…`, pasted by the owner from the password manager; never printed or stored).
  *
@@ -92,9 +92,7 @@ export function checkCompleteness(records: JournalRecord[], meta: JournalMeta, s
     if (meta.complete_through < since) reasons.push("journal_incomplete: checkpoint older than the restore point");
     if (meta.complete_through < lostAt - LAG_BUDGET_S) reasons.push("journal_incomplete: checkpoint lags the loss time by more than 15 minutes");
     const seqs = [...new Set(records.map((r) => r.seq).filter((q) => q > meta.floor_seq && q <= meta.complete_seq))];
-    if (seqs.length === 0) {
-      if (meta.complete_seq > meta.floor_seq && records.length > 0) reasons.push("journal_gap: records exist but none lies below the checkpoint");
-    } else {
+    if (seqs.length > 0) {
       const lo = Math.min(...seqs);
       const hi = Math.max(...seqs);
       if (hi !== meta.complete_seq) reasons.push("journal_gap: the newest checkpointed record is missing");

@@ -117,6 +117,11 @@ describe("H7 Auth restore, source LOST: journal only", () => {
     expect(r).toMatchObject({ applied: true, incident: false });
     expect(r.counts).toMatchObject({ acct_deleted_replayed: 1, password_disabled: 1, accounts_locked_out: 1 });
     expect(r.reconcile.accounts_locked_out).toEqual([CAROL]);
+    // REPLAY IS IDEMPOTENT: applying the same journal again changes no restored security state
+    const digest = async () => JSON.stringify(await Promise.all(["accounts", "account_tombstones", "account_revocations", "password_credentials", "telegram_links", "consents", "oauth_clients", "oauth_client_secrets", "sessions", "rp_session_revocations", "access_tokens", "refresh_tokens"].map(async (t) => (await fork.execute(`SELECT * FROM ${t} ORDER BY 1, 2`)).rows)));
+    const once = await digest();
+    expect(await journalOnlyRestore({ fork, records, meta, since: R, lostAt, apply: true })).toMatchObject({ applied: true });
+    expect(await digest()).toBe(once);
     w.cutOver(fork);
     // every Auth session is dead: the old Auth sessions cannot mint codes any more
     expect((await w.signIn(carolAuth.raw)).cookie).toBeNull();
@@ -141,6 +146,28 @@ describe("H7 Auth restore, source LOST: journal only", () => {
     expect(w.rows("SELECT sub FROM erased_subjects")).toEqual([{ sub: BOB }]);
     expect((await fork.execute("SELECT redirect_uri FROM oauth_client_redirect_uris WHERE client_id = 'mw_meowsenger'")).rows).toHaveLength(1);
     void T0;
+  });
+});
+
+describe("duplicate delivery", () => {
+  test("a crash between the D1 copy and the Turso delete leaves ONE D1 row after the retry, and the checkpoint still proves it", async () => {
+    const { aliceAuth } = await world();
+    let boom = true;
+    w.cutOver({
+      execute: (s) => {
+        if (boom && String(typeof s === "string" ? s : s.sql).startsWith("DELETE FROM journal_pending")) { boom = false; throw new Error("lost connection"); }
+        return w.raw.execute(s);
+      },
+      batch: (s, m) => w.raw.batch(s, m),
+    });
+    expect((await w.authCall("/api/account/sessions/revoke-all", { sess: aliceAuth.raw, body: { csrf: aliceAuth.csrf }, ctx: true })).status).toBe(200);
+    await w.flush();
+    expect(w.journal!.q("SELECT id FROM journal")).toHaveLength(1);
+    expect(await w.nA("journal_pending")).toBe(1);
+    await w.journalCron(); // retry: INSERT OR IGNORE, then the delete lands
+    expect(w.journal!.q("SELECT id FROM journal")).toHaveLength(1);
+    expect(await w.nA("journal_pending")).toBe(0);
+    expect(Number(w.journal!.q("SELECT v FROM journal_meta WHERE k = 'complete_seq'")[0]!.v)).toBe(1);
   });
 });
 

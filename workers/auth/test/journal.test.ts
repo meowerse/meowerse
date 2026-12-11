@@ -6,7 +6,7 @@ import { deleteClient } from "../src/dashboard";
 import { unlinkTelegram } from "../src/telegram";
 import { mintSessionIds } from "../src/session";
 import { seedDeleteConfirmation } from "./helpers";
-import { flushJournal, advanceCheckpoint, purgeJournal, scheduledJournal, FLUSH_BATCH } from "../src/journal";
+import { flushJournal, advanceCheckpoint, purgeJournal, scheduledJournal, journalStmt, FLUSH_BATCH } from "../src/journal";
 import { parseJournalKey, parseKeyRing, sealRecord, openRecord, b64u } from "../src/journalCrypto";
 import { dailyAlert } from "../src/lifecycle";
 import { d1Fake } from "./journalD1";
@@ -99,6 +99,20 @@ test("JW1 without the journal table the security batch fails atomically (Phase J
   await expect(revokeAllForAccount(w.s.db, { accountId: ALICE, current: { sessionIdHash: a1.hash, newSession: { idHash: ns.idHash, csrf: ns.csrf } }, now: T0, lifecycle: false })).rejects.toThrow();
   expect(await w.s.n("account_revocations")).toBe(0);
   expect(await w.s.n("sessions WHERE account_id = ? AND revoked_at IS NOT NULL", [ALICE])).toBe(0);
+});
+
+test("JW1 SAFETY ASSUMPTION: a batch that already inserted its record and then fails rolls the seq counter back (no hole); the next commit is exactly +1", async () => {
+  const w = await world();
+  const counter = async () => Number((await w.s.q("SELECT seq FROM sqlite_sequence WHERE name = 'journal_pending'"))[0]!.seq);
+  await w.s.db.batch([journalStmt("client_deleted", { c: "a" }, T0)], "write");
+  expect(await counter()).toBe(1);
+  await expect(w.s.db.batch([journalStmt("client_deleted", { c: "b" }, T0), { sql: "INSERT INTO audit_log (event) VALUES (NULL)", args: [] }], "write")).rejects.toThrow();
+  expect(await counter()).toBe(1);
+  expect(await w.pend()).toHaveLength(1);
+  await w.s.db.batch([journalStmt("client_deleted", { c: "c" }, T0)], "write");
+  expect((await w.pend()).map((r) => Number(r.seq))).toEqual([1, 2]);
+  await w.flush();
+  expect(await w.advance()).toBe("advanced"); // gapless: the checkpoint proves 1..2
 });
 
 // ---- JW2: idempotent flush ---------------------------------------------------------------------------------------------------

@@ -1,6 +1,6 @@
 # Security journal (encrypted, independent): operator runbook
 
-Design: `meowverse-design/2026-12-10-lifecycle-journal-and-activation.md` section 1, plus owner Addendum 7 (2026-12-10): a journal that is
+Design: the 2026-12-10 lifecycle journal and activation design (design repo), section 1, plus owner Addendum 7 (2026-12-10): a journal that is
 merely "recent" is NOT authoritative. Code: `workers/auth/src/journal*.ts`, restore `workers/auth/scripts/journal-restore.ts` (+ `--journal` in
 `restore-merge.ts`). **[OWNER]** = only the owner (or an agent after an explicit "go" for that step). Never put the key in `.env` or the repo.
 
@@ -50,15 +50,16 @@ are this rule, D1 Time Travel, and AEAD: tampering short of deletion fails decry
 | `journal_lag pending=<n>` | oldest pending row older than 30 min | D1 down / quota / key or binding wrong. Check `schema-preflight.ts --journal`. Operations are unaffected. |
 | `journal_stalled state=failed\|unconfigured` | the cron could not write the checkpoint, or binding/key missing | same |
 | `journal_gap missing=<n>` | D1 lacks seqs the checkpoint would cover (a copy was lost or a row deleted) | do NOT clear it by editing meta. Treat as incident; see `floor_seq` below. |
-| `journal_seq_regressed` | Auth's seq counter is below the checkpoint | Auth was restored without `journal-restore.ts`/`restore-merge.ts --journal` (the seq bump). Run the restore tooling or bump manually (below). |
+| `journal_seq_regressed` | Auth's seq counter is below the checkpoint | Auth was restored without `journal-restore.ts`/`restore-merge.ts --journal` (the seq bump). Run the restore tooling, or [OWNER] on the Auth DB: `UPDATE sqlite_sequence SET seq = MAX(seq, <highest seq in the journal>) WHERE name = 'journal_pending'` (take the value from `SELECT MAX(seq) FROM journal` on the journal D1; if the sqlite_sequence row is absent: `INSERT INTO sqlite_sequence (name, seq) VALUES ('journal_pending', <that value>)`). |
 
 `schema-preflight.ts --journal` is the on-demand metric: checkpoint age, pending count and oldest pending age.
 
 ## Restore (break-glass) - the journal fails CLOSED
 
-Export (agent, SELECT only, ciphertext): replace `<R-300>` with the restore point minus 300 seconds.
+Export (agent, SELECT only, ciphertext): replace `<R-300>` with the restore point minus 300 seconds. The export is anchored on the last record BEFORE that
+time, so the contiguity proof has no lower-boundary hole and a quiet period before R does not cause a false refusal.
 ```
-bunx wrangler d1 execute meowerse-auth-journal --remote --json --command "SELECT id, seq, at, kind, kid, iv, ct FROM journal WHERE at >= <R-300> ORDER BY seq" > journal.json
+bunx wrangler d1 execute meowerse-auth-journal --remote --json --command "SELECT id, seq, at, kind, kid, iv, ct FROM journal WHERE seq >= (SELECT COALESCE(MAX(seq), 0) FROM journal WHERE at < <R-300>) ORDER BY seq" > journal.json
 bunx wrangler d1 execute meowerse-auth-journal --remote --json --command "SELECT k, v FROM journal_meta" > meta.json
 ```
 **Source readable** (normal): add `--journal journal.json` (and `JOURNAL_KEYS`) to the `restore-merge.ts` runs. `journal_unmatched` = wrong/corrupt source: STOP.
