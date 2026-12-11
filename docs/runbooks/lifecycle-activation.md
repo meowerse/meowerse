@@ -27,7 +27,7 @@ requeue detail: [lifecycle-events.md](lifecycle-events.md). Everything below is 
 |---|---|---|---|
 | 0.1 | AGENT | `git fetch && git status` (clean, HEAD == `origin/master`). C1 and harness part 1 (H0-H4, H8) merged and green. C2 (maintenance UI) is a choice for Phase A (no gate is armed), required before any restore. | C1 or harness part 1 missing |
 | 0.2 | AGENT | Rollback targets: `bun workers/auth/scripts/schema-preflight.ts --versions` (the three newest deployments of each worker: deployment id, version id, time). Expected Auth `a39a1923`. Then `git log --oneline <live sha>..HEAD -- workers/auth apps/auth-web packages/auth-shared packages/ui packages/brand` and the same for meowsenger paths, so the owner sees **everything** that ships. `infra/deploy-state.json` is stale: do not use it. | live version cannot be determined |
-| 0.3 | AGENT | `bun workers/auth/scripts/schema-preflight.ts --expect-missing account_revocations,rp_session_revocations,idx_acct_rev_at,idx_rp_sess_rev_at`. Compares every `SCHEMA` table, column and index with prod Turso, then checks the Meowsenger client (`mw_3r2h7kHnfV_tOLGTTND4Yw`: confidential, first-party, `acct_system`, live), its recipient status (`none/pending/verified/disabled`) and that `LIFECYCLE_RECIPIENT_HOSTS` includes `meowsenger.alxnko.dev`. Exit 0 only on an exact match of the expected set. | any other difference; `client=NOT_ELIGIBLE` |
+| 0.3 | AGENT | `bun workers/auth/scripts/schema-preflight.ts --expect-missing account_revocations,rp_session_revocations,idx_acct_rev_at,idx_rp_sess_rev_at` (plus `journal_pending,idx_journal_pending_at` once C4 is on the commit being deployed, see Phase J). Compares every `SCHEMA` table, column and index with prod Turso, then checks the Meowsenger client (`mw_3r2h7kHnfV_tOLGTTND4Yw`: confidential, first-party, `acct_system`, live), its recipient status (`none/pending/verified/disabled`) and that `LIFECYCLE_RECIPIENT_HOSTS` includes `meowsenger.alxnko.dev`. Exit 0 only on an exact match of the expected set. | any other difference; `client=NOT_ELIGIBLE` |
 | 0.4 | AGENT | `bun workers/meowsenger/scripts/lifecycle-ops.ts schema --allow-missing lifecycle_inbox,erased_subjects,lifecycle_jobs,lifecycle_state,rp_logout_outbox,lifecycle_job_items,idx_sessions_user,lifecycle_jobs.parked_at` and the six fixed index names `idx_lifecycle_inbox_exp,idx_jobs_open_purge,idx_jobs_open_orphan,idx_jobs_open,idx_rp_logout_due,idx_job_items_due` (`schema_unexpected=` lists anything else). Prints the `database_id` from `wrangler.jsonc` and requires `SELECT COUNT(*) FROM users` > 0 (remote proof). | an unexpected difference (`schema_unexpected=`); `users=0` (not prod) |
 | 0.5 | AGENT | `bun workers/auth/scripts/schema-preflight.ts --flags --secrets`. Flags on HEAD: Auth `LIFECYCLE_EVENTS "0"`; Meowsenger `LIFECYCLE_RECEIVER "0"`, `RECONCILE "0"`, `ORPHAN_CLEANUP "0"`, `RESTORE_GATE ""`. Secrets by NAME: Auth `STATE_SECRET`; Meowsenger `OIDC_CLIENT_SECRET`. | any `DIFFERS` / `MISSING` |
 | 0.6 | OWNER | Approve the window. Have test identities **T1, T2, T3** ready (owner-created, credentials held by the owner) and one test chat between T1 and T2. | - |
@@ -66,19 +66,19 @@ Rollback for each row: the previous version, or a revert PR flipping the flag ba
 | B3 | OWNER | Meowsenger `LIFECYCLE_RECONCILE "dry"` | After >= 1 full cycle (`users/100` hours), collect `reconcile_dry checked= gone=` lines: **OWNER reviews the counts**. `"1"` is a separate irreversible decision, outside this runbook. |
 | B4 | OWNER | Meowsenger `LIFECYCLE_ORPHAN_CLEANUP "dry"` | `orphan_dry chats= rows=`: OWNER reviews. `"1"` is outside this runbook. |
 
-## Phase J: journal activation (prerequisites BEFORE C4 merges; deploy after)
+## Phase J: journal activation (C4, `security-journal.md` is the detailed runbook)
 
-Applies once C4 (security journal) is on master. Every Auth deploy then needs `journal_pending` in prod (the deploy-check), the
-`JOURNAL_KEY` secret (`preflight-auth.sh`) and a real D1 `database_id` in `wrangler.jsonc`. J1-J3 are additive and the live code
-ignores them, so they run first. **C4's merge precondition:** J1-J3 done and the real id is in the PR.
+C4 is on master once merged. Every Auth deploy then needs `journal_pending` in prod (the deploy-check: it is in `SCHEMA`), the `JOURNAL_KEY` secret
+and a real D1 `database_id` in `wrangler.jsonc` (both enforced by `preflight-auth.sh`). **If C4 is already on the commit you deploy in Phase A, Phase 0.3 `--expect-missing`
+gains `journal_pending,idx_journal_pending_at` and A1 also applies `schema-journal.sql`** (additive; the live code ignores it). J1-J3 are additive and run first.
 
 | # | Who | Action |
 |---|---|---|
-| J1 | OWNER | `bunx wrangler d1 create meowerse-auth-journal`; apply `workers/auth/journal-d1.sql` (from the C4 branch) with `--remote`; hand the `database_id` to the C4 builder. |
-| J2 | OWNER | Generate the key offline (`openssl rand -base64 32 \| tr '+/' '-_' \| tr -d '='`, form `k1:<key>`), `(cd workers/auth && bunx wrangler secret put JOURNAL_KEY)`; keep the vault copy. Never in `.env` or the repo. |
-| J3 | OWNER | `bun workers/auth/scripts/apply-sql.ts <C4 branch>/workers/auth/schema-journal.sql --apply`; then `schema-preflight.ts` must show nothing missing against the C4 branch's `SCHEMA`. |
-| J4 | OWNER | Orchestrator merges C4; OWNER deploys Auth from master (`deploy-auth.sh`). |
-| J5 | OWNER + AGENT | OWNER: T1 sign-out-everywhere. AGENT: `bunx wrangler d1 execute meowerse-auth-journal --remote --command "SELECT kind, COUNT(*) FROM journal GROUP BY kind"` shows `acct_revoked >= 1`; `complete_through` within 10 min of now; Turso `journal_pending` count 0. |
+| J1 | OWNER | `bunx wrangler d1 create meowerse-auth-journal`; `bunx wrangler d1 execute meowerse-auth-journal --remote --file workers/auth/journal-d1.sql`; put the `database_id` into `workers/auth/wrangler.jsonc` in a PR (the shipped value is a placeholder; nothing is created or applied by the build). |
+| J2 | OWNER | Generate the key offline (`printf 'k1:%s\n' "$(openssl rand -base64 32 \| tr '+/' '-_' \| tr -d '=')"`), store it in the password manager FIRST, then `(cd workers/auth && bunx wrangler secret put JOURNAL_KEY)`. Never in `.env` or the repo. |
+| J3 | OWNER | `bun workers/auth/scripts/apply-sql.ts workers/auth/schema-journal.sql`; then `schema-preflight.ts` must report `schema_diff=none`. |
+| J4 | OWNER | Orchestrator merges C4; OWNER deploys Auth from a clean fresh master (`deploy-auth.sh`). |
+| J5 | OWNER + AGENT | OWNER: T1 sign-out-everywhere. AGENT: `bun workers/auth/scripts/schema-preflight.ts --journal` (binding ok, `JOURNAL_KEY` present, D1 schema none, `journal_checkpoint age_s <= 900`, `journal_pending=0`) and `bunx wrangler d1 execute meowerse-auth-journal --remote --command "SELECT kind, COUNT(*) FROM journal GROUP BY kind"` shows `acct_revoked >= 1`. |
 
 Rollback: the previous Auth version. Pending rows stay (harmless); the D1 database stays.
 **Agent rule for the journal database:** agents send ONLY `SELECT` to `meowerse-auth-journal`, apart from the owner-approved J1 DDL (the `.env` token can write and delete there).
