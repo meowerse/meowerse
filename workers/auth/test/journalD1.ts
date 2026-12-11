@@ -1,3 +1,4 @@
+import { journalOnlyRestore, type JournalRestoreInput, type JournalRestoreResult } from "../scripts/journal-restore";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import type { D1Like, D1Stmt } from "../src/journal";
@@ -47,4 +48,10 @@ export function d1Fake() {
   };
   const q = (sql: string, ...a: unknown[]) => db.prepare(sql).all(...(a as never[])) as Record<string, unknown>[];
   return { d1, db, ctl, sent, q };
+}
+
+/** The operator flow: dry run, then apply with that dry run's counts file (journal-restore refuses `apply` without it). */
+export async function applyRestore(i: Omit<JournalRestoreInput, "apply" | "countsFile">): Promise<JournalRestoreResult> {
+  const dry = await journalOnlyRestore(i);
+  return journalOnlyRestore({ ...i, apply: true, countsFile: { fork: i.forkLabel ?? "fork", since: i.since, lostAt: i.lostAt, counts: dry.counts } });
 }

@@ -64,7 +64,7 @@ import { checkRateLimit } from "./ratelimit";
 import { turnstileGate } from "./turnstile";
 import { recordAudit, truncIp, uaHash } from "./audit";
 import { scheduledHousekeeping } from "./housekeeping";
-import { flushJournal, scheduledJournal, purgeJournal } from "./journal";
+import { flushJournal, scheduledJournal, purgeJournal, journalStmtCount } from "./journal";
 import { parseSessionRevocationsRequest, STATUS_RATE_LIMIT } from "@meowerse/auth-shared";
 import { lifecycleEnabled, drainOutbox, scheduledLifecycle, parseSubjectStatusBody, isLifecycleClient, subjectStatus, recordSessionRevocations, reportReceiverHealth } from "./lifecycle";
 
@@ -1495,12 +1495,14 @@ const PUBLIC_CORS = { "Access-Control-Allow-Origin": "*" };
  * fake db + fixed clock; production builds it from env once per request.
  */
 /**
- * Journal hook point (the only one in the router): after any state-changing request, copy pending journal rows off the response
+ * Journal hook point (the only one in the router): after a request that built a journal record, copy pending journal rows off the response
  * path. Best effort by design: it is never awaited, never throws, and a failure only leaves rows pending for the 5-minute cron.
  */
 export async function handle(req: Request, env: Env, deps: Deps, ctx?: ExecutionContext): Promise<Response> {
+  const built = journalStmtCount();
   const res = await route(req, env, deps, ctx);
-  if (ctx && env.JOURNAL_DB && req.method !== "GET" && req.method !== "HEAD" && req.method !== "OPTIONS") ctx.waitUntil(flushJournal(deps.getDb(), env));
+  // Only a request that built a journal record can have committed one (M2): other POSTs cost no Turso query.
+  if (ctx && env.JOURNAL_DB && journalStmtCount() !== built) ctx.waitUntil(flushJournal(deps.getDb(), env, undefined, { bumpAttempts: false }));
   return res;
 }
 

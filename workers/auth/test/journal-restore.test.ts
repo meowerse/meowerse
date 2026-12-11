@@ -14,9 +14,9 @@ import { hashPassword } from "../src/crypto";
 import { seedDeleteConfirmation } from "./helpers";
 import { flushJournal, advanceCheckpoint } from "../src/journal";
 import { b64u } from "../src/journalCrypto";
-import { d1Fake } from "./journalD1";
+import { d1Fake, applyRestore } from "./journalD1";
 import { checkCompleteness, crossCheck, decryptAll, journalOnlyRestore, main, parseMeta, rowsOf, COUNT_KEYS, type JournalMeta } from "../scripts/journal-restore";
-import { run as mergeRun } from "../scripts/restore-merge";
+import { run as mergeRun, main as mergeMain } from "../scripts/restore-merge";
 import type { DbClient } from "../src/types";
 
 vi.setConfig({ testTimeout: 60_000 });
@@ -90,7 +90,7 @@ test("JR1 journal-only: every post-R change is reflected, global invalidation ap
   const dry = await journalOnlyRestore({ fork: w.fork, records: recs, meta: w.meta(), since: w.R, lostAt: T0 + 200 });
   expect(dry.applied).toBe(false);
   expect((await rowsIn(w.fork, "SELECT 1 FROM accounts WHERE id = ?", [X]))).toHaveLength(1); // dry run writes nothing
-  const r = await journalOnlyRestore({ fork: w.fork, records: recs, meta: w.meta(), since: w.R, lostAt: T0 + 200, apply: true });
+  const r = await applyRestore({ fork: w.fork, records: recs, meta: w.meta(), since: w.R, lostAt: T0 + 200 });
   expect(r.applied).toBe(true);
   expect(r.incident).toBe(false);
   expect(r.counts).toMatchObject({ journal_records: 10, acct_deleted_replayed: 1, password_disabled: 2, accounts_locked_out: 2, telegram_unlinked: 1, consent_revoked: 1, client_deleted: 1, rp_sessions: 1, oauth_client_secrets_deleted: 2 });
@@ -118,14 +118,14 @@ test("JR1 journal-only: every post-R change is reflected, global invalidation ap
   expect(await rowsIn(f, "SELECT 1 FROM oauth_client_redirect_uris WHERE client_id = ?", [CLI])).toHaveLength(1);
   expect(await rowsIn(f, "SELECT 1 FROM oauth_clients WHERE client_id = ?", [RECIPIENT])).toHaveLength(1);
   // re-running is harmless (narrowing, idempotent)
-  expect((await journalOnlyRestore({ fork: f, records: recs, meta: w.meta(), since: w.R, lostAt: T0 + 200, apply: true })).applied).toBe(true);
+  expect((await applyRestore({ fork: f, records: recs, meta: w.meta(), since: w.R, lostAt: T0 + 200 })).applied).toBe(true);
 });
 
 test("JR1 the fork's journal sequence continues the journal's: new records get fresh seqs and the checkpoint proves them", async () => {
   const w = await scenario();
   const recs = await decryptAll(w.rows(), K1);
   const top = Math.max(...recs.map((r) => r.seq));
-  await journalOnlyRestore({ fork: w.fork, records: recs, meta: w.meta(), since: w.R, lostAt: T0 + 200, apply: true });
+  await applyRestore({ fork: w.fork, records: recs, meta: w.meta(), since: w.R, lostAt: T0 + 200 });
   const seqs = (await rowsIn(w.fork, "SELECT seq FROM journal_pending ORDER BY seq")).map((r) => Number(r.seq));
   expect(Math.min(...seqs)).toBeGreaterThan(top); // the replayed deletion's own record, above the journal's top
   // the live Worker on the fork flushes into the SAME journal DB and the checkpoint advances (no 'regressed')
@@ -142,7 +142,7 @@ test("JR2 lag, stale checkpoint, no checkpoint and a missing record all REFUSE w
   const meta = w.meta();
   const before = JSON.stringify(await rowsIn(w.fork, "SELECT * FROM accounts ORDER BY id"));
   const refuse = async (m: JournalMeta, r = recs, lostAt = T0 + 200) => {
-    const res = await journalOnlyRestore({ fork: w.fork, records: r, meta: m, since: w.R, lostAt, apply: true });
+    const res = await applyRestore({ fork: w.fork, records: r, meta: m, since: w.R, lostAt });
     expect(res.applied).toBe(false);
     expect(res.exitCode).toBe(1);
     expect(JSON.stringify(await rowsIn(w.fork, "SELECT * FROM accounts ORDER BY id"))).toBe(before);
@@ -154,14 +154,58 @@ test("JR2 lag, stale checkpoint, no checkpoint and a missing record all REFUSE w
   expect(await refuse({ ...meta, present: false, complete_seq: 0, complete_through: 0 })).toContain("no checkpoint");
   const gapped = recs.filter((r) => r.seq !== 3);
   expect(await refuse(meta, gapped)).toContain("1 record(s) missing inside the checkpointed range");
-  expect(await refuse(meta, recs.filter((r) => r.seq !== Math.max(...recs.map((x) => x.seq))))).toContain("newest checkpointed record is missing");
+  expect(await refuse(meta, recs.filter((r) => r.seq !== Math.max(...recs.map((x) => x.seq))))).toContain("record at the checkpoint is missing"); // M1
+  expect(await refuse(meta, [])).toContain("record at the checkpoint is missing"); // M1: every record deleted
   expect(checkCompleteness(recs, meta, w.R, T0 + 200 + 900).ok).toBe(true); // exactly 15 minutes is inside the budget
   // a quiet period before R: the export holds only the anchor record and what followed it, and nothing is missing: no false incident
   expect(checkCompleteness(recs.filter((r) => r.seq >= 4), meta, w.R, T0 + 200).ok).toBe(true);
-  expect(checkCompleteness([], meta, w.R, T0 + 200).ok).toBe(true);
-  const forced = await journalOnlyRestore({ fork: w.fork, records: gapped, meta, since: w.R, lostAt: T0 + 200, apply: true, acceptGap: "INC-1" });
+  expect(checkCompleteness([], { ...meta, complete_seq: 0 }, w.R, T0 + 200).ok).toBe(true); // nothing was ever journaled
+  const forced = await applyRestore({ fork: w.fork, records: gapped, meta, since: w.R, lostAt: T0 + 200, acceptGap: "INC-1" });
   expect(forced).toMatchObject({ applied: true, incident: true });
   expect((await rowsIn(w.fork, "SELECT 1 FROM audit_log WHERE event = 'restore.journal_incident'"))).toHaveLength(1);
+});
+
+test("M4/M6: apply without (or with a stale) counts file is refused; a swallowed flag is not an incident reference", async () => {
+  const w = await scenario();
+  const recs = await decryptAll(w.rows(), K1);
+  const base = { fork: w.fork, records: recs, meta: w.meta(), since: w.R, lostAt: T0 + 200 };
+  await expect(journalOnlyRestore({ ...base, apply: true })).rejects.toThrow("counts_required");
+  const dry = await journalOnlyRestore(base);
+  await expect(journalOnlyRestore({ ...base, apply: true, countsFile: { fork: "fork", since: w.R, lostAt: T0 + 201, counts: dry.counts } })).rejects.toThrow("counts_file_is_for_a_different");
+  await expect(journalOnlyRestore({ ...base, apply: true, countsFile: { fork: "fork", since: w.R, lostAt: T0 + 200, counts: { ...dry.counts, sessions_revoked: 99 } } })).rejects.toThrow("counts_changed_since_dry_run: sessions_revoked");
+  for (const bad of ["--apply", "", "x", "has space", "-x"]) await expect(journalOnlyRestore({ ...base, acceptGap: bad })).rejects.toThrow("accept_gap_ref_invalid");
+  expect(await rowsIn(w.fork, "SELECT 1 FROM sessions WHERE revoked_at IS NOT NULL")).toHaveLength(0); // nothing was written
+});
+
+test("I1: records the source legitimately no longer holds (8 d revocation retention) are not 'unmatched'; deletions still are", async () => {
+  const w = await scenario();
+  const recs = await decryptAll(w.rows(), K1);
+  await w.s.raw.execute("DELETE FROM account_revocations");
+  await w.s.raw.execute("DELETE FROM rp_session_revocations"); // what housekeeping does after REVOCATION_RETENTION_S
+  const tenDaysLater = T0 + 200 + 10 * 86400; // restore point R = 10 d back
+  expect(await crossCheck(w.s.raw, recs, w.R, tenDaysLater)).toBe(0);
+  expect(await crossCheck(w.s.raw, recs, w.R, T0 + 200)).toBeGreaterThan(0); // inside the retention they must still match
+  await w.s.raw.execute({ sql: "DELETE FROM account_tombstones WHERE account_id = ?", args: [X] });
+  expect(await crossCheck(w.s.raw, recs, w.R, tenDaysLater)).toBe(1); // a tombstone persists: still caught
+});
+
+test("I2: after a restore with a hole above the checkpoint the checkpoint stalls until floor_seq (= floor_seq_required) is set, then advances", async () => {
+  const w = await scenario();
+  const top0 = w.meta().complete_seq;
+  // three more changes reach D1, but the middle one is lost before the checkpoint covers them
+  for (const t of [1, 2, 3]) await w.s.raw.execute({ sql: "INSERT INTO journal_pending (id, at, kind, body) VALUES (?, ?, 'client_deleted', '{\"c\":\"h\"}')", args: [`jr_h${t}`, T0 + 210 + t] });
+  await flushJournal(w.s.db, w.s.env as never);
+  w.j.db.exec(`DELETE FROM journal WHERE seq = ${top0 + 2}`);
+  const recs = await decryptAll(w.rows(), K1);
+  const r = await applyRestore({ fork: w.fork, records: recs, meta: w.meta(), since: w.R, lostAt: T0 + 220 });
+  expect(r.applied).toBe(true);
+  expect(r.floorSeqRequired).toBe(top0 + 3);
+  // the restored Worker keeps journaling above the journal's top...
+  await flushJournal(w.fork, w.s.env as never);
+  expect(await advanceCheckpoint(w.fork, w.s.env as never, T0 + 300)).toBe("gap"); // ...but the old hole blocks the proof
+  w.j.db.exec(`INSERT INTO journal_meta (k, v) VALUES ('floor_seq', ${r.floorSeqRequired})`); // the mandatory post-restore step
+  expect(await advanceCheckpoint(w.fork, w.s.env as never, T0 + 300)).toBe("advanced");
+  expect(w.meta().complete_seq).toBeGreaterThan(top0 + 3);
 });
 
 // ---- JR3: source mode cross-check ------------------------------------------------------------------------------------------------------
@@ -185,6 +229,8 @@ test("JR3 source mode with a consistent journal merges, and bumps the fork's jou
   const dry = await mergeRun({ source: w.s.raw, fork: w.fork, sourceLabel: "s", forkLabel: "f", since: w.R, journal: recs });
   const applied = await mergeRun({ source: w.s.raw, fork: w.fork, sourceLabel: "s", forkLabel: "f", since: w.R, journal: recs, apply: true, countsFile: { source: "s", fork: "f", since: w.R, counts: dry.counts } });
   expect(applied.applied).toBe(true);
+  expect(dry.floorSeqRequired).toBe(Math.max(...recs.map((r) => r.seq))); // I2: printed as floor_seq_required=<n> by the CLI
+  expect(applied.floorSeqRequired).toBe(dry.floorSeqRequired);
   expect((await rowsIn(w.fork, "SELECT seq FROM sqlite_sequence WHERE name = 'journal_pending'"))[0]?.seq).toBeGreaterThanOrEqual(Math.max(...recs.map((r) => r.seq)));
 });
 
@@ -225,9 +271,19 @@ test("CLI: wrangler-shaped export files, reconcile file mode 0600, no ids or key
   const log = vi.spyOn(console, "log").mockImplementation((m) => void out.push(String(m)));
   const err = vi.spyOn(console, "error").mockImplementation((m) => void out.push(String(m)));
   const base = ["--journal-only", "--fork", "file:" + forkFile, "--journal", jf, "--meta", mf, "--since", String(w.R), "--lost-at", String(T0 + 200)];
-  expect(await main(base, { JOURNAL_KEYS: K1 })).toBe(0); // dry run
-  expect(await main([...base, "--apply", "--reconcile-out", rf], { JOURNAL_KEYS: K1 })).toBe(0);
+  const cf = join(dir, "counts.json");
+  expect(await main([...base, "--counts-out", cf], { JOURNAL_KEYS: K1 })).toBe(0); // dry run
+  expect(out.join("\n")).toMatch(/floor_seq_required=\d+/);
+  expect(await main([...base, "--apply"], { JOURNAL_KEYS: K1 })).toBe(2); // M4: --apply needs --counts
+  writeFileSync(rf, "old", { mode: 0o644 }); // M7: an EXISTING reconcile file is tightened too
+  expect(await main([...base, "--apply", "--counts", cf, "--reconcile-out", rf], { JOURNAL_KEYS: K1 })).toBe(0);
   expect(statSync(rf).mode & 0o777).toBe(0o600);
+  expect(out.join("\n")).toContain("MANDATORY NEXT STEP: set journal_meta.floor_seq");
+  expect(await main([...base, "--apply", "--counts", cf], { JOURNAL_KEYS: K1 })).toBe(1); // counts_changed_since_dry_run: the dry run is stale after an apply
+  expect(await main([...base, "--accept-gap", "--apply"], { JOURNAL_KEYS: K1 })).toBe(2); // M6: a swallowed flag is not an incident ref (and --apply needs --counts)
+  expect(await main(base.map((a) => (a === "file:" + forkFile ? "file:/nonexistent-dir/x.db" : a)), { JOURNAL_KEYS: K1 })).toBe(1);
+  expect(out.join("\n")).toContain("journal_restore_failed: restore_error");
+  expect(out.join("\n")).not.toContain("nonexistent"); // M7: driver text is never echoed
   expect(JSON.parse(readFileSync(rf, "utf8")).accounts_locked_out.sort()).toEqual([LOCK, Z].sort());
   expect(await main(base, { JOURNAL_KEYS: K2 })).toBe(1);
   expect(await main(base, {})).toBe(1);
@@ -238,4 +294,11 @@ test("CLI: wrangler-shaped export files, reconcile file mode 0600, no ids or key
   expect(text).not.toMatch(/acct_[a-z]+[0-9]{5}/);
   expect(text).not.toContain(K1.slice(3));
   expect(text).toContain("journal_incomplete");
+});
+
+test("M5: restore-merge refuses to run unless the journal decision is explicit (--journal or --no-journal)", async () => {
+  const err = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  expect(await mergeMain(["--source", "file:/x", "--fork", "file:/y", "--since", "5"], {})).toBe(2);
+  expect(err.mock.calls.join()).toContain("--no-journal");
+  err.mockRestore();
 });

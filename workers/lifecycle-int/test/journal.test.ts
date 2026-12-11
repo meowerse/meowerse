@@ -3,6 +3,7 @@ import { makeWorld, JOURNAL_K1, JOURNAL_K2, T0, type World } from "../src/world"
 import { hashPassword } from "../../auth/src/crypto";
 import { changePassword } from "../../auth/src/accounts";
 import { mintSessionIds } from "../../auth/src/session";
+import { applyRestore } from "../../auth/test/journalD1";
 import { decryptAll, journalOnlyRestore, parseMeta } from "../../auth/scripts/journal-restore";
 import { run as mergeRun } from "../../auth/scripts/restore-merge";
 import { CHEAP } from "../src/world";
@@ -107,20 +108,20 @@ describe("H7 Auth restore, source LOST: journal only", () => {
     const records = await decryptAll(exportRows(), keys);
     const meta = exportMeta();
     // an incomplete journal refuses (a record missing / checkpoint lagging) and writes nothing
-    const refused = await journalOnlyRestore({ fork, records: records.filter((x) => x.seq !== 2), meta, since: R, lostAt, apply: true });
+    const refused = await applyRestore({ fork, records: records.filter((x) => x.seq !== 2), meta, since: R, lostAt });
     expect(refused).toMatchObject({ applied: false, exitCode: 1 });
     expect((await fork.execute("SELECT 1 FROM sessions WHERE revoked_at IS NOT NULL")).rows).toHaveLength(0);
-    expect((await journalOnlyRestore({ fork, records, meta, since: R, lostAt: lostAt + 3600, apply: true })).exitCode).toBe(1); // 1 h lag > 15 min
+    expect((await applyRestore({ fork, records, meta, since: R, lostAt: lostAt + 3600 })).exitCode).toBe(1); // 1 h lag > 15 min
 
     w.advance(600_000);
-    const r = await journalOnlyRestore({ fork, records, meta, since: R, lostAt, apply: true });
+    const r = await applyRestore({ fork, records, meta, since: R, lostAt });
     expect(r).toMatchObject({ applied: true, incident: false });
     expect(r.counts).toMatchObject({ acct_deleted_replayed: 1, password_disabled: 1, accounts_locked_out: 1 });
     expect(r.reconcile.accounts_locked_out).toEqual([CAROL]);
     // REPLAY IS IDEMPOTENT: applying the same journal again changes no restored security state
     const digest = async () => JSON.stringify(await Promise.all(["accounts", "account_tombstones", "account_revocations", "password_credentials", "telegram_links", "consents", "oauth_clients", "oauth_client_secrets", "sessions", "rp_session_revocations", "access_tokens", "refresh_tokens"].map(async (t) => (await fork.execute(`SELECT * FROM ${t} ORDER BY 1, 2`)).rows)));
     const once = await digest();
-    expect(await journalOnlyRestore({ fork, records, meta, since: R, lostAt, apply: true })).toMatchObject({ applied: true });
+    expect(await applyRestore({ fork, records, meta, since: R, lostAt })).toMatchObject({ applied: true });
     expect(await digest()).toBe(once);
     w.cutOver(fork);
     // every Auth session is dead: the old Auth sessions cannot mint codes any more

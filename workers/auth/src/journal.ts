@@ -24,6 +24,8 @@ import { dailyAlert } from "./lifecycle";
 
 export const JOURNAL_RETENTION_S = 30 * 86400;
 export const JOURNAL_LAG_ALERT_S = 30 * 60;
+/** Restore refuses when the checkpoint lags the loss by more than this; alert before an operator discovers it at restore time. */
+export const CHECKPOINT_STALE_S = 900;
 export const FLUSH_BATCH = 100;
 const MAX_BATCHES_PER_RUN = 5;
 
@@ -45,7 +47,12 @@ const hex = (n: number): string => Array.from(crypto.getRandomValues(new Uint8Ar
  * The in-batch record. `guard` conditions it exactly like the change it describes (batches that do not abort as a whole).
  * Bodies carry identifiers only, never credential material (design §1.2).
  */
+let stmtsBuilt = 0;
+/** Monotone count of journal statements built in this isolate: the router flushes only when a request built one (M2). */
+export const journalStmtCount = (): number => stmtsBuilt;
+
 export function journalStmt(kind: JournalKind, body: Record<string, unknown>, now: number, guard?: Guard): { sql: string; args: unknown[] } {
+  stmtsBuilt++;
   return {
     sql: `INSERT INTO journal_pending (id, at, kind, body) SELECT ?, ?, ?, ? WHERE ${guard ? guard.sql : "1"}`,
     args: ["jr_" + hex(16), now, kind, JSON.stringify(body), ...(guard?.args ?? [])],
@@ -63,7 +70,7 @@ interface Pending {
 const logFail = (what: string, e: unknown): void => console.error(`journal_${what}_failed ${String((e as { message?: unknown } | null)?.message ?? "").slice(0, 80)}`);
 
 /** Copy up to FLUSH_BATCH oldest pending rows to D1, then delete them from Turso. Returns rows copied. Never throws. */
-export async function flushJournal(db: DbClient, env: Env, limit = FLUSH_BATCH): Promise<number> {
+export async function flushJournal(db: DbClient, env: Env, limit = FLUSH_BATCH, opts: { bumpAttempts?: boolean } = {}): Promise<number> {
   const d1 = d1Of(env);
   if (!d1 || !env.JOURNAL_KEY) return 0; // unconfigured: rows stay pending; the cron raises journal_stalled
   let rows: Pending[] = [];
@@ -82,7 +89,8 @@ export async function flushJournal(db: DbClient, env: Env, limit = FLUSH_BATCH):
     return rows.length;
   } catch (e) {
     logFail("flush", e);
-    if (rows.length) {
+    // The fast path (request-time) skips this write so a D1 outage does not also burn Turso write quota on every request; the cron counts attempts.
+    if (rows.length && opts.bumpAttempts !== false) {
       try {
         await db.execute({ sql: `UPDATE journal_pending SET attempts = attempts + 1 WHERE seq IN (${rows.map(() => "?").join(",")})`, args: rows.map((r) => r.seq) });
       } catch { /* the rows stay pending either way */ }
@@ -136,7 +144,8 @@ export async function purgeJournal(env: Env, now: number): Promise<void> {
   const d1 = d1Of(env);
   if (!d1) return;
   try {
-    await d1.prepare("DELETE FROM journal WHERE at < ?").bind(now - JOURNAL_RETENTION_S).run();
+    // The newest record is always kept: the restore requires the record at complete_seq (a quiet month must not look like a deletion).
+    await d1.prepare("DELETE FROM journal WHERE at < ? AND seq < (SELECT MAX(seq) FROM journal)").bind(now - JOURNAL_RETENTION_S).run();
   } catch (e) {
     logFail("retention", e);
   }
@@ -150,6 +159,13 @@ export async function scheduledJournal(deps: Deps, env: Env): Promise<void> {
     const alert = (key: string, text: string) => dailyAlert(deps, env, `lcalert:${key}`, `⚠ ${text}`, text);
     for (let i = 0; i < MAX_BATCHES_PER_RUN; i++) if ((await flushJournal(db, env)) < FLUSH_BATCH) break;
     const res = await advanceCheckpoint(db, env, now, alert);
+    if (res !== "advanced") {
+      // M3: the checkpoint itself is stale (a gap, regression or failed write keeps it from advancing while rows may not even be pending).
+      try {
+        const ct = (await d1Of(env)?.prepare("SELECT k, v FROM journal_meta").all<{ k: string; v: number }>())?.results.find((r) => r.k === "complete_through");
+        if (ct && now - Number(ct.v) > CHECKPOINT_STALE_S) await alert("journal_checkpoint_stale", `lifecycle_alert journal_checkpoint_stale age_s=${now - Number(ct.v)} state=${res}`);
+      } catch { /* D1 unreadable: journal_stalled below covers it */ }
+    }
     const pend = (await db.execute("SELECT COUNT(*) AS n, MIN(at) AS oldest FROM journal_pending")).rows[0];
     const n = Number(pend?.n ?? 0);
     if (n > 0 && now - Number(pend?.oldest) > JOURNAL_LAG_ALERT_S) await alert("journal_lag", `lifecycle_alert journal_lag pending=${n}`);

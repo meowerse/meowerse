@@ -294,7 +294,7 @@ test("JW6 only INSERT OR IGNORE journal / SELECT / journal_meta upsert / ONE bou
     /^INSERT OR IGNORE INTO journal \(id, seq, at, kind, kid, iv, ct\) VALUES/,
     /^SELECT /,
     /^INSERT INTO journal_meta \(k, v\) VALUES \('complete_(seq|through)', \?\) ON CONFLICT\(k\) DO UPDATE SET v = MAX\(v, excluded\.v\)$/,
-    /^DELETE FROM journal WHERE at < \?$/,
+    /^DELETE FROM journal WHERE at < \? AND seq < \(SELECT MAX\(seq\) FROM journal\)$/,
   ];
   expect(w.j.sent.length).toBeGreaterThan(3);
   for (const sql of w.j.sent) expect(allowed.some((re) => re.test(sql)), sql).toBe(true);
@@ -306,6 +306,11 @@ test("retention deletes only rows older than 30 days (bound computed in code)", 
   w.j.db.exec(`INSERT INTO journal VALUES ('a', 1, ${T0 - 31 * 86400}, 'k', 'k1', 'i', 'c'), ('b', 2, ${T0 - 29 * 86400}, 'k', 'k1', 'i', 'c')`);
   await purgeJournal(w.s.env as never, T0);
   expect(w.j.q("SELECT id FROM journal").map((r) => r.id)).toEqual(["b"]);
+  expect(w.j.q("SELECT id FROM journal")).toHaveLength(1);
+  // M1: the newest record survives retention even when it is old (a quiet month must not look like a deletion)
+  w.j.db.exec(`DELETE FROM journal; INSERT INTO journal VALUES ('old', 7, ${T0 - 90 * 86400}, 'k', 'k1', 'i', 'c')`);
+  await purgeJournal(w.s.env as never, T0);
+  expect(w.j.q("SELECT id FROM journal").map((r) => r.id)).toEqual(["old"]);
   await purgeJournal({} as never, T0); // unbound: no-op
   w.j.ctl.down = true;
   await purgeJournal(w.s.env as never, T0); // outage: logged, never thrown
@@ -323,4 +328,51 @@ test("the router kicks a best-effort flush after a state-changing request, never
   await Promise.all(w.s.waited);
   expect(await w.pend()).toHaveLength(0);
   expect(w.j.q("SELECT kind FROM journal ORDER BY seq").map((r) => r.kind)).toEqual(["client_deleted", "acct_revoked"]);
+});
+
+// ---- M2: flush only when the request built a journal record; no `attempts` write on the fast path ----------------------------
+
+test("M2 a POST that commits no journal record costs no journal query; one that does flushes; a D1 outage burns no Turso write on the fast path", async () => {
+  const w = await world();
+  const sess = await w.s.session(ALICE);
+  const csrf = await w.s.accountCsrf(sess.raw);
+  const seen: string[] = [];
+  w.s.ctl.fault = (_k, stmts) => { for (const s of stmts) if (/journal_pending/.test(s.sql)) seen.push(s.sql.split(" ").slice(0, 3).join(" ")); };
+  expect((await w.s.call("/api/account/sessions/revoke-all", { sess: sess.raw, body: { csrf: "wrong" }, ctx: true })).status).toBe(403);
+  await Promise.all(w.s.waited);
+  expect(seen).toEqual([]); // rejected before any journal statement: no flush, no query
+  // D1 down + a real journaled change: the flush runs, fails, and issues NO UPDATE journal_pending
+  w.j.ctl.down = true;
+  expect((await w.s.call("/api/account/sessions/revoke-all", { sess: sess.raw, body: { csrf }, ctx: true })).status).toBe(200);
+  await Promise.all(w.s.waited);
+  expect(seen.some((s) => s.startsWith("SELECT seq,"))).toBe(true);
+  expect(seen.some((s) => s.startsWith("UPDATE journal_pending"))).toBe(false);
+  expect(Number((await w.pend())[0] && (await w.s.q("SELECT attempts FROM journal_pending"))[0]!.attempts)).toBe(0);
+  // the cron backstop DOES count attempts
+  await scheduledJournal(w.s.deps, w.s.env as never);
+  expect(Number((await w.s.q("SELECT attempts FROM journal_pending"))[0]!.attempts)).toBe(1);
+});
+
+// ---- M3: a checkpoint that stops advancing alerts before an operator finds out at restore time ---------------------------------
+
+test("M3 checkpoint older than 15 minutes that cannot advance raises ONE journal_checkpoint_stale alert per day", async () => {
+  const w = await world();
+  await change(w, T0);
+  await w.flush();
+  expect(await w.advance(T0 + 10)).toBe("advanced");
+  await change(w, T0 + 20);
+  await w.flush();
+  w.j.db.exec("DELETE FROM journal WHERE seq = 2"); // a hole: the checkpoint can no longer advance
+  w.s.setClock(T0 + 10 + 901);
+  await scheduledJournal(w.s.deps, w.s.env as never);
+  await scheduledJournal(w.s.deps, w.s.env as never);
+  expect(w.alerts().filter((t) => t.includes("journal_checkpoint_stale"))).toHaveLength(1);
+  expect(w.alerts().find((t) => t.includes("journal_checkpoint_stale"))).toMatch(/age_s=901 state=gap/);
+  const w2 = await world();
+  await change(w2, T0);
+  await w2.flush();
+  expect(await w2.advance(T0 + 10)).toBe("advanced");
+  w2.s.setClock(T0 + 10 + 899);
+  await scheduledJournal(w2.s.deps, w2.s.env as never);
+  expect(w2.alerts().filter((t) => t.includes("journal_checkpoint_stale"))).toHaveLength(0);
 });

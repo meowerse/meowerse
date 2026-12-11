@@ -24,7 +24,8 @@
  * Output is COUNTS ONLY. Account ids needing support reconciliation (password disabled, locked out) go ONLY to `--reconcile-out`
  * (mode 0600). Replay is narrowing-only and idempotent: records are replayed from `at > R - 120 s` (the commit-skew margin).
  */
-import { readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, readFileSync, writeFileSync } from "node:fs";
+import { REVOCATION_RETENTION_S } from "@meowerse/auth-shared";
 import { createClient } from "@libsql/client";
 import { SCHEMA } from "../src/db";
 import { eraseAccountStatements } from "../src/accounts";
@@ -92,10 +93,11 @@ export function checkCompleteness(records: JournalRecord[], meta: JournalMeta, s
     if (meta.complete_through < since) reasons.push("journal_incomplete: checkpoint older than the restore point");
     if (meta.complete_through < lostAt - LAG_BUDGET_S) reasons.push("journal_incomplete: checkpoint lags the loss time by more than 15 minutes");
     const seqs = [...new Set(records.map((r) => r.seq).filter((q) => q > meta.floor_seq && q <= meta.complete_seq))];
+    // M1: the record AT the checkpoint must be present (retention always keeps the newest record), so deleting the newest/all records is refused.
+    if (meta.complete_seq > meta.floor_seq && !seqs.includes(meta.complete_seq)) reasons.push("journal_gap: the record at the checkpoint is missing");
     if (seqs.length > 0) {
       const lo = Math.min(...seqs);
       const hi = Math.max(...seqs);
-      if (hi !== meta.complete_seq) reasons.push("journal_gap: the newest checkpointed record is missing");
       if (seqs.length !== hi - lo + 1) reasons.push(`journal_gap: ${hi - lo + 1 - seqs.length} record(s) missing inside the checkpointed range`);
     }
   }
@@ -114,10 +116,13 @@ async function one(db: DbClient, sql: string, args: unknown[]): Promise<Row | un
 }
 
 /** Number of records after R that the (readable) source does NOT reflect: wrong or corrupt source. */
-export async function crossCheck(source: DbClient, records: JournalRecord[], since: number): Promise<number> {
+export async function crossCheck(source: DbClient, records: JournalRecord[], since: number, now: number = Math.floor(Date.now() / 1000)): Promise<number> {
   let unmatched = 0;
   for (const r of records) {
     if (r.at <= since) continue;
+    // Housekeeping purges account_revocations / rp_session_revocations after REVOCATION_RETENTION_S (8 d) while the journal keeps 30 d:
+    // an older record cannot be matched against a live source and is skipped (a tombstone, unlink, consent and client deletion persist).
+    if ((r.kind === "acct_revoked" || r.kind === "rp_session_revoked") && r.at < now - REVOCATION_RETENTION_S) continue;
     const a = String(r.body.a ?? "");
     const c = String(r.body.c ?? "");
     let ok = true;
@@ -191,7 +196,19 @@ export interface JournalRestoreInput {
   apply?: boolean;
   /** `--accept-gap <incident-ref>`: proceed despite an unproven window. */
   acceptGap?: string;
+  /** M4: the dry-run counts file, required with `apply` (same discipline as restore-merge). */
+  countsFile?: CountsFile;
+  /** Identity of the fork for the counts-file binding (URL, never a token). */
+  forkLabel?: string;
 }
+export interface CountsFile {
+  fork: string;
+  since: number;
+  lostAt: number;
+  counts: Counts;
+}
+/** An incident reference: a ticket-like token. Anything starting with `-` (a swallowed flag such as `--apply`) is refused. */
+export const INCIDENT_REF = /^[A-Za-z0-9][A-Za-z0-9._:\/-]{2,63}$/;
 export interface JournalRestoreResult {
   counts: Counts;
   applied: boolean;
@@ -199,16 +216,20 @@ export interface JournalRestoreResult {
   /** Fixed-string refusal reasons (empty when the proof held). */
   refused: string[];
   exitCode: number;
+  /** I2: the journal's top seq. After ANY restore the owner MUST set journal_meta.floor_seq to it (holes above complete_seq otherwise stall the checkpoint forever). */
+  floorSeqRequired: number;
   /** Account ids for support reconciliation: written ONLY to --reconcile-out. */
   reconcile: { password_disabled: string[]; accounts_locked_out: string[] };
 }
 
 export async function journalOnlyRestore(i: JournalRestoreInput): Promise<JournalRestoreResult> {
+  if (i.acceptGap !== undefined && !INCIDENT_REF.test(i.acceptGap)) throw new Error("accept_gap_ref_invalid");
   const counts = Object.fromEntries(COUNT_KEYS.map((k) => [k, 0])) as Counts;
+  const floorSeqRequired = Math.max(i.meta.complete_seq, ...i.records.map((r) => r.seq), 0);
   const reconcile = { password_disabled: [] as string[], accounts_locked_out: [] as string[] };
   const proof = checkCompleteness(i.records, i.meta, i.since, i.lostAt);
   counts.journal_records = i.records.length;
-  if (!proof.ok && !i.acceptGap) return { counts, applied: false, incident: false, refused: proof.reasons, exitCode: 1, reconcile };
+  if (!proof.ok && !i.acceptGap) return { counts, applied: false, incident: false, refused: proof.reasons, exitCode: 1, floorSeqRequired, reconcile };
   const incident = !proof.ok;
 
   const plan: { key: keyof Counts | null; stmts: Stmt[] }[] = [];
@@ -280,8 +301,13 @@ export async function journalOnlyRestore(i: JournalRestoreInput): Promise<Journa
     }
   }
 
-  if (!i.apply) return { counts, applied: false, incident, refused: proof.ok ? [] : proof.reasons, exitCode: 0, reconcile };
+  if (!i.apply) return { counts, applied: false, incident, refused: proof.ok ? [] : proof.reasons, exitCode: 0, floorSeqRequired, reconcile };
 
+  const c = i.countsFile;
+  if (!c) throw new Error("counts_required: run the dry-run first and pass its --counts file");
+  if (c.fork !== (i.forkLabel ?? "fork") || c.since !== i.since || c.lostAt !== i.lostAt) throw new Error("counts_file_is_for_a_different_fork_or_window");
+  const diff = COUNT_KEYS.filter((k) => c.counts[k] !== counts[k]);
+  if (diff.length) throw new Error(`counts_changed_since_dry_run: ${diff.join(",")}`);
   await bumpJournalSeq(f, top);
   for (const p of plan) await f.batch(p.stmts, "write");
   for (const d of deletes) {
@@ -290,7 +316,7 @@ export async function journalOnlyRestore(i: JournalRestoreInput): Promise<Journa
     await f.batch(eraseAccountStatements(d.accountId, { ipTrunc: null, uaHash: null }, d.at, true, "account.delete_replayed"), "write");
   }
   await f.execute({ sql: "INSERT INTO audit_log (event) VALUES (?)", args: [incident ? "restore.journal_incident" : "restore.journal"] });
-  return { counts, applied: true, incident, refused: proof.ok ? [] : proof.reasons, exitCode: 0, reconcile };
+  return { counts, applied: true, incident, refused: proof.ok ? [] : proof.reasons, exitCode: 0, floorSeqRequired, reconcile };
 }
 
 // ---- CLI ------------------------------------------------------------------------------------------------------------------------
@@ -306,8 +332,10 @@ export async function main(argv: string[], env: Record<string, string | undefine
   const mf = arg(argv, "meta");
   const since = Number(arg(argv, "since"));
   const lostAt = Number(arg(argv, "lost-at"));
-  if (!argv.includes("--journal-only") || !fork || !jf || !mf || !Number.isInteger(since) || since <= 0 || !Number.isInteger(lostAt) || lostAt <= 0) {
-    console.error("usage: journal-restore.ts --journal-only --fork <url> --journal j.json --meta m.json --since <R> --lost-at <L> [--accept-gap <incident-ref>] [--reconcile-out f] [--apply]");
+  const apply = argv.includes("--apply");
+  const countsPath = arg(argv, "counts");
+  if (!argv.includes("--journal-only") || !fork || !jf || !mf || !Number.isInteger(since) || since <= 0 || !Number.isInteger(lostAt) || lostAt <= 0 || (apply && !countsPath)) {
+    console.error("usage: journal-restore.ts --journal-only --fork <url> --journal j.json --meta m.json --since <R> --lost-at <L> [--accept-gap <incident-ref>] [--reconcile-out f] [--counts-out c.json | --apply --counts c.json]");
     return 2;
   }
   try {
@@ -315,16 +343,26 @@ export async function main(argv: string[], env: Record<string, string | undefine
     const records = await decryptAll(rowsOf(readFileSync(jf, "utf8")), env.JOURNAL_KEYS);
     const r = await journalOnlyRestore({
       fork: createClient({ url: fork, authToken: env.FORK_AUTH_TOKEN }) as unknown as DbClient,
-      records, meta: parseMeta(readFileSync(mf, "utf8")), since, lostAt, apply: argv.includes("--apply"), acceptGap: arg(argv, "accept-gap"),
+      forkLabel: fork, records, meta: parseMeta(readFileSync(mf, "utf8")), since, lostAt, apply, acceptGap: arg(argv, "accept-gap"),
+      countsFile: countsPath ? (JSON.parse(readFileSync(countsPath, "utf8")) as CountsFile) : undefined,
     });
     console.log(JSON.stringify({ mode: r.applied ? "applied" : "dry-run", incident: r.incident, refused: r.refused, counts: r.counts }, null, 2));
+    console.log(`floor_seq_required=${r.floorSeqRequired}`);
     const out = arg(argv, "reconcile-out");
-    if (out && r.exitCode === 0) writeFileSync(out, JSON.stringify(r.reconcile, null, 2), { mode: 0o600 });
+    if (out && r.exitCode === 0) {
+      writeFileSync(out, JSON.stringify(r.reconcile, null, 2), { mode: 0o600 });
+      chmodSync(out, 0o600); // `mode` only applies when the file is created
+    }
+    const cout = arg(argv, "counts-out");
+    if (cout && !r.applied && r.exitCode === 0) writeFileSync(cout, JSON.stringify({ fork, since, lostAt, counts: r.counts } satisfies CountsFile, null, 2));
     if (r.refused.length && r.exitCode !== 0) console.error("journal_restore_refused: nothing was written; see `refused`. Declare an incident with --accept-gap <ref> only after the owner decided.");
     if (r.incident) console.error("INCIDENT: the journal could not prove completeness. Do NOT reopen authenticated access until the owner signs off the reconciliation of the unproven window.");
+    if (r.applied) console.error(`MANDATORY NEXT STEP: set journal_meta.floor_seq to ${r.floorSeqRequired} on the journal D1 (docs/runbooks/security-journal.md); without it the checkpoint can stall forever.`);
     return r.exitCode;
   } catch (e) {
-    console.error(`journal_restore_failed: ${(e as Error).message}`); // fixed strings only: never a key, id or ciphertext
+    // Fixed codes only: a libSQL/driver message could carry a URL or SQL, and key errors must never echo input.
+    const code = /^(journal_[a-z0-9_]+|counts_[a-z_]+|accept_gap_ref_invalid)/.exec((e as Error).message)?.[0] ?? "restore_error";
+    console.error(`journal_restore_failed: ${code}`);
     return 1;
   }
 }

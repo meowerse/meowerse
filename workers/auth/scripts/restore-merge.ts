@@ -399,6 +399,8 @@ export interface RunInput {
 }
 
 export interface RunResult {
+  /** I2: set journal_meta.floor_seq to this after the restore (only when a journal was supplied). */
+  floorSeqRequired?: number;
   counts: Counts;
   applied: boolean;
   exitCode: number;
@@ -411,7 +413,7 @@ export async function run(i: RunInput): Promise<RunResult> {
     if (unmatched > 0) throw new Error(`journal_unmatched: ${unmatched} journal record(s) are not reflected in the source (wrong or corrupt source); nothing was changed`);
   }
   const plan = await buildPlan(i.source, i.fork, i.since);
-  if (!i.apply) return { counts: plan.counts, applied: false, exitCode: plan.counts.replay_blocked > 0 ? 1 : 0 };
+  if (!i.apply) return { counts: plan.counts, applied: false, exitCode: plan.counts.replay_blocked > 0 ? 1 : 0, floorSeqRequired: i.journal ? Math.max(0, ...i.journal.map((r) => r.seq)) : undefined };
 
   const c = i.countsFile;
   if (!c) throw new Error("apply_requires_counts_file: run the dry-run first and pass its --counts file");
@@ -434,7 +436,7 @@ export async function run(i: RunInput): Promise<RunResult> {
     }
   }
   await i.fork.execute({ sql: "INSERT INTO audit_log (event) VALUES (?)", args: ["restore.merge"] });
-  return { counts, applied: true, exitCode: counts.replay_blocked > 0 ? 1 : 0 };
+  return { counts, applied: true, exitCode: counts.replay_blocked > 0 ? 1 : 0, floorSeqRequired: i.journal ? Math.max(0, ...i.journal.map((r) => r.seq)) : undefined };
 }
 
 // ---- CLI ----------------------------------------------------------------------------------------------------------------
@@ -449,7 +451,12 @@ export async function main(argv: string[], env: Record<string, string | undefine
   const fork = arg(argv, "fork");
   const since = Number(arg(argv, "since"));
   if (!source || !fork || !Number.isInteger(since) || since <= 0) {
-    console.error("usage: restore-merge.ts --source <url> --fork <url> --since <epoch s> [--counts-out f.json] [--apply --counts f.json] [--journal export.json (+ JOURNAL_KEYS env)]");
+    console.error("usage: restore-merge.ts --source <url> --fork <url> --since <epoch s> [--counts-out f.json] [--apply --counts f.json] (--journal export.json (+ JOURNAL_KEYS env) | --no-journal)");
+    return 2;
+  }
+  // M5: omitting the journal must be a decision, not an accident: pass --journal <export> (a journal exists) or --no-journal (none was ever deployed).
+  if (!arg(argv, "journal") && !argv.includes("--no-journal")) {
+    console.error("restore_merge_failed: pass --journal <export.json> (+ JOURNAL_KEYS) when a security journal exists, or --no-journal when none was deployed");
     return 2;
   }
   const apply = argv.includes("--apply");
@@ -466,6 +473,8 @@ export async function main(argv: string[], env: Record<string, string | undefine
       journal: arg(argv, "journal") ? await decryptAll(rowsOf(readFileSync(arg(argv, "journal")!, "utf8")), env.JOURNAL_KEYS ?? "") : undefined,
     });
     console.log(JSON.stringify({ mode: r.applied ? "applied" : "dry-run", counts: r.counts }, null, 2));
+    if (r.floorSeqRequired !== undefined) console.log(`floor_seq_required=${r.floorSeqRequired}`);
+    if (r.applied && r.floorSeqRequired !== undefined) console.error(`MANDATORY NEXT STEP: set journal_meta.floor_seq to ${r.floorSeqRequired} on the journal D1 (docs/runbooks/security-journal.md); without it the checkpoint can stall forever.`);
     const out = arg(argv, "counts-out");
     if (out && !r.applied) writeFileSync(out, JSON.stringify({ source, fork, since, counts: r.counts } satisfies CountsFile, null, 2));
     if (r.counts.replay_blocked > 0) console.error("replay_blocked: a deletion could not be replayed (owned active client); resolve and re-run");

@@ -101,7 +101,8 @@ tokens, changed passwords, unlinked Telegram, revoked consents, rotated client s
 4. Dry run (writes nothing; prints counts per row type, never an account id; exit code is non-zero if any deletion is blocked):
    ```
    SOURCE_AUTH_TOKEN=... FORK_AUTH_TOKEN=... bun workers/auth/scripts/restore-merge.ts \
-     --source <source url> --fork <fork url> --since <R, epoch seconds> --counts-out counts.json
+     --source <source url> --fork <fork url> --since <R, epoch seconds> --counts-out counts.json \
+     --journal journal.json        # or --no-journal ONLY when no security journal was ever deployed (the script refuses to guess)
    ```
    Read the counts.
    * `replay_blocked` > 0: a deleted account still owns an ACTIVE OAuth client in the source. Resolve that (soft-delete the client in
@@ -114,8 +115,9 @@ tokens, changed passwords, unlinked Telegram, revoked consents, rotated client s
      a login later than `--since + 60 s` (wrong restore point).
 5. Apply (refuses without the dry-run `counts.json` for the SAME source, fork and R, and when a fresh plan no longer matches it):
    ```
-   ... restore-merge.ts --source <source url> --fork <fork url> --since <R> --apply --counts counts.json
+   ... restore-merge.ts --source <source url> --fork <fork url> --since <R> --apply --counts counts.json --journal journal.json
    ```
+   With a journal the script prints `floor_seq_required=<n>`: setting `journal_meta.floor_seq` to it is a mandatory step (`security-journal.md`).
    Source wins for security state only; the fork stays the data-recovery copy. A replayed deletion runs the exact deletion
    batch (audit `account.delete_replayed`) and re-enqueues the `purge` event, which receivers handle idempotently. A partial apply needs
    a new dry run. Re-running against the merged fork BEFORE cut-over changes nothing (the plan is empty apart from the informational
