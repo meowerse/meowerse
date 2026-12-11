@@ -38,6 +38,10 @@ export interface Env {
    *  before the worker; the router hands unmatched paths here so page routes + the
    *  Astro 404 render. Unbound in tests ⇒ the handler falls back to the JSON 404. */
   ASSETS?: Fetcher;
+  /** Security journal (D1 `meowerse-auth-journal`), bound ONLY to this Worker. Unbound/unset: records stay pending in Auth's DB, an alert fires, handlers are unaffected. */
+  JOURNAL_DB?: D1Database;
+  /** Worker SECRET `<kid>:<base64url 32 bytes>`: AES-256-GCM key of the security journal. Never in .env or the repo. */
+  JOURNAL_KEY?: string;
 }
 
 /**

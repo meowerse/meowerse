@@ -1,5 +1,6 @@
 import { effectiveScope, isSubset } from "@meowerse/auth-shared";
 import { accountPresent } from "./codeguard";
+import { journalStmt } from "./journal";
 import type { DbClient } from "./types";
 
 export type ConsentAction = "silent" | "prompt" | "verify_upgrade";
@@ -115,10 +116,11 @@ export async function listGrants(db: DbClient, accountId: string): Promise<Grant
 }
 
 /** Revoke a user's grant to an app: drop consent + kill that app's live tokens for this user. */
-export async function revokeGrant(db: DbClient, accountId: string, clientId: string): Promise<boolean> {
+export async function revokeGrant(db: DbClient, accountId: string, clientId: string, now: number = Math.floor(Date.now() / 1000)): Promise<boolean> {
   // Three independent writes known up front (not a CAS) → ONE batch round-trip.
   const res = await db.batch([
     { sql: "DELETE FROM consents WHERE account_id = ? AND client_id = ?", args: [accountId, clientId] },
+    journalStmt("consent_revoked", { a: accountId, c: clientId }, now, { sql: "changes() > 0", args: [] }), // iff a consent row existed
     { sql: "UPDATE access_tokens SET revoked_at = datetime('now') WHERE account_id = ? AND client_id = ?", args: [accountId, clientId] },
     // DELETE (not "mark used") so the revoked grant's refresh attempt is a plain invalid_grant, not a false reuse alarm.
     { sql: "DELETE FROM refresh_tokens WHERE account_id = ? AND client_id = ?", args: [accountId, clientId] },

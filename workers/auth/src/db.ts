@@ -234,6 +234,17 @@ export const SCHEMA: string[] = [
     PRIMARY KEY (client_id, session_id)
   )`,
   `CREATE INDEX IF NOT EXISTS idx_rp_sess_rev_at ON rp_session_revocations(revoked_at)`,
+  // --- Security journal outbox (design 2026-12-10 §1.2 + Addendum 7). Written in the SAME batch as the change. `seq` is
+  // AUTOINCREMENT: monotonic in commit order, rolled back with an aborted batch, never reused (the completeness proof).
+  `CREATE TABLE IF NOT EXISTS journal_pending (
+    seq      INTEGER PRIMARY KEY AUTOINCREMENT,
+    id       TEXT NOT NULL UNIQUE,
+    at       INTEGER NOT NULL,
+    kind     TEXT NOT NULL,
+    body     TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_journal_pending_at ON journal_pending(at)`,
 ];
 
 /**
@@ -338,6 +349,11 @@ export function prodDeps(env: Env): Deps {
  * idempotent; mirrors the two tables above). Apply BEFORE deploying this worker: password change, sign-out-everywhere and
  * account deletion write `account_revocations` in their own batch UNCONDITIONALLY and fail without it. The file carries the
  * ordered verify-or-STOP checks. NOT run by this change: the owner applies it.
+ *
+ * PROD ONE-SHOT (security journal outbox, design 2026-12-10 §1.2): `workers/auth/schema-journal.sql` (additive, idempotent; mirrors
+ * `journal_pending` above). Apply BEFORE deploying this worker: password change, sign-out-everywhere, account deletion, Telegram unlink,
+ * consent revoke, client delete and RP session reports write it in their own batch and fail atomically without it. The D1 side is
+ * `workers/auth/journal-d1.sql` (separate database, owner-created). NOT run by this change: the owner applies both.
  *
  * PROD ONE-SHOT (Telegram sign-in code confirmation; additive, idempotent). Apply BEFORE deploying the auth
  * worker that writes it (/tg/start inserts a row here and fails closed without the table):

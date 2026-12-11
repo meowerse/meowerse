@@ -3,6 +3,7 @@ import { hashPassword, sha256Hex } from "./crypto";
 import { randomId } from "./security";
 import { accountPresent, guardedInsert, type Guard, type Stmt } from "./codeguard";
 import type { DbClient } from "./types";
+import { journalStmt } from "./journal";
 
 const CLIENT_TYPES = new Set(["public", "confidential"]);
 const NAME_RE = /^[a-z0-9][a-z0-9-]{2,39}$/; // stable key for IaC upsert
@@ -243,15 +244,19 @@ function safeArray(v: unknown): string[] {
 }
 
 /** Soft-delete a client (owner-scoped) and cascade-revoke its grants. Returns false if not owned/found. */
-export async function deleteClient(db: DbClient, ownerId: string, clientId: string): Promise<boolean> {
-  const upd = await db.execute({
-    sql: "UPDATE oauth_clients SET status = 'disabled', deleted_at = datetime('now') WHERE client_id = ? AND owner_account_id = ? AND deleted_at IS NULL",
-    args: [clientId, ownerId],
-  });
-  if ((upd.rowsAffected ?? 0) !== 1) return false;
-  await db.execute({ sql: "DELETE FROM consents WHERE client_id = ?", args: [clientId] });
-  await db.execute({ sql: "UPDATE access_tokens SET revoked_at = datetime('now') WHERE client_id = ?", args: [clientId] });
-  return true;
+export async function deleteClient(db: DbClient, ownerId: string, clientId: string, now: number = Math.floor(Date.now() / 1000)): Promise<boolean> {
+  // ONE atomic batch (was three executes). The record directly follows the CAS (changes() = 1); the cascade is guarded by ownership.
+  const owned = "client_id = ? AND owner_account_id = ? AND deleted_at IS NOT NULL";
+  const res = await db.batch([
+    {
+      sql: "UPDATE oauth_clients SET status = 'disabled', deleted_at = datetime('now') WHERE client_id = ? AND owner_account_id = ? AND deleted_at IS NULL",
+      args: [clientId, ownerId],
+    },
+    journalStmt("client_deleted", { c: clientId }, now, { sql: "changes() = 1", args: [] }),
+    { sql: `DELETE FROM consents WHERE client_id IN (SELECT client_id FROM oauth_clients WHERE ${owned})`, args: [clientId, ownerId] },
+    { sql: `UPDATE access_tokens SET revoked_at = datetime('now') WHERE client_id IN (SELECT client_id FROM oauth_clients WHERE ${owned})`, args: [clientId, ownerId] },
+  ], "write");
+  return (res[0]?.rowsAffected ?? 0) === 1;
 }
 
 /** Edit an existing owned client: redirect URIs, scopes, verified-only, display name (spec R15). */

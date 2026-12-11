@@ -57,6 +57,7 @@ export const COVERAGE: Record<string, "replay" | `ignore:${string}`> = {
   management_tokens: "replay",
   rp_session_revocations: "replay",
   lifecycle_outbox: "replay",
+  journal_pending: "ignore:journal queue; forked rows re-flush under their original id (INSERT OR IGNORE); scripts/journal-restore.ts bumps the fork's seq counter past the journal's",
   rate_limits: "ignore:abuse counters only; no access decision reads them",
   audit_log: "ignore:evidence, not state; the replayed deletion writes its own account.delete_replayed row",
   lifecycle_recipients: "ignore:operator-managed registration (runbook SQL); status never widens access to an account",
