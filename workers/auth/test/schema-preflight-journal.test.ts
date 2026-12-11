@@ -9,13 +9,15 @@ import { d1Fake } from "./journalD1";
 
 const REAL_ROOT = new URL("../../../", import.meta.url).pathname;
 const REAL_ID = "11111111-2222-3333-4444-555555555555";
+const SHIPPED_ID = "147d9f84-ffec-4f43-ac57-e0fdadb8e322";
+const PLACEHOLDER_ID = "00000000-0000-0000-0000-000000000000";
 const now = () => Math.floor(Date.now() / 1000);
 
-/** A temp repo root with Auth's real config (placeholder id replaced), the shipped journal DDL, and one other worker. */
+/** A temp repo root with Auth's real config (journal database_id replaced), the shipped journal DDL, and one other worker. */
 function root(o: { id?: string; other?: string } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "jpf-"));
   for (const d of ["workers/auth", "workers/meowsenger"]) mkdirSync(join(dir, d), { recursive: true });
-  writeFileSync(join(dir, "workers/auth/wrangler.jsonc"), readFileSync(join(REAL_ROOT, "workers/auth/wrangler.jsonc"), "utf8").replace("00000000-0000-0000-0000-000000000000", o.id ?? REAL_ID));
+  writeFileSync(join(dir, "workers/auth/wrangler.jsonc"), readFileSync(join(REAL_ROOT, "workers/auth/wrangler.jsonc"), "utf8").replace(SHIPPED_ID, o.id ?? REAL_ID));
   writeFileSync(join(dir, "workers/auth/journal-d1.sql"), readFileSync(join(REAL_ROOT, "workers/auth/journal-d1.sql"), "utf8"));
   writeFileSync(join(dir, "workers/meowsenger/wrangler.jsonc"), o.other ?? '{ "name": "meowsenger" }');
   return dir + "/";
@@ -39,10 +41,17 @@ async function exec(rootDir: string, o: { secrets?: boolean; meta?: Record<strin
   return { code, text: lines.join("\n"), sent };
 }
 
-test("the shipped config carries the placeholder id: --journal fails until the owner provisions the database", async () => {
-  const r = await exec(REAL_ROOT);
+test("a config still carrying the placeholder id: --journal fails (synthetic fixture)", async () => {
+  const r = await exec(root({ id: PLACEHOLDER_ID }));
   expect(r.code).toBe(1);
   expect(r.text).toContain("journal_binding=PLACEHOLDER_ID");
+});
+
+test("the shipped config has a real (non-placeholder, UUID-shaped) journal database_id", () => {
+  const cfg = readFileSync(join(REAL_ROOT, "workers/auth/wrangler.jsonc"), "utf8");
+  const id = /"binding":\s*"JOURNAL_DB"[^}]*"database_id":\s*"([^"]*)"/.exec(cfg)?.[1];
+  expect(id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+  expect(id).not.toBe(PLACEHOLDER_ID);
 });
 
 test("a provisioned journal passes: binding, secret NAME, remote schema, fresh checkpoint; only SELECT/secret-list reach wrangler", async () => {
