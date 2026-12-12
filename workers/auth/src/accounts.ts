@@ -4,6 +4,7 @@ import { randomId } from "./security";
 import { IDLE_TTL, ABSOLUTE_TTL } from "./session";
 import { accountPresent, allOf, sessionLive, guardedInsert, type Guard } from "./codeguard";
 import { enqueueStmt, checkpointStmt } from "./lifecycle";
+import { journalStmt } from "./journal";
 import type { DbClient } from "./types";
 
 const USERNAME_RE = /^[a-zA-Z0-9_]{3,32}$/;
@@ -213,6 +214,9 @@ export async function changePassword(
       checkpointStmt(i.accountId, ns.now, ours),
       // The logout event commits iff the password change did (guarded like every statement above), so a loser of the race enqueues nothing.
       ...(i.lifecycle ? [enqueueStmt("logout", i.accountId, ns.now, ours)] : []),
+      // Journal records last, same guard: a loser of the race writes none (design 2026-12-10 §1.2).
+      journalStmt("acct_revoked", { a: i.accountId, rb: ns.now }, ns.now, ours),
+      journalStmt("password_changed", { a: i.accountId }, ns.now, ours),
     ],
     "write",
   );
@@ -342,6 +346,8 @@ export function eraseAccountStatements(
   });
   // After the audit row: reaching here means every guard above held, so the purge row exists iff the deletion committed (I1).
   if (enqueue) stmts.push(enqueueStmt("purge", accountId, at));
+  // The batch aborts as a whole (tombstone PK / active-client guard), so this record commits iff the deletion did.
+  stmts.push(journalStmt("acct_deleted", { a: accountId }, at));
   return stmts;
 }
 
@@ -429,6 +435,7 @@ export async function revokeAllForAccount(db: DbClient, i: RevokeAllInput): Prom
   );
   stmts.push(checkpointStmt(i.accountId, i.now));
   if (i.lifecycle) stmts.push(enqueueStmt("logout", i.accountId, i.now));
+  stmts.push(journalStmt("acct_revoked", { a: i.accountId, rb: i.now }, i.now));
   stmts.push({
     sql: "INSERT INTO audit_log (event, account_id, ip_trunc, ua_hash) VALUES ('sessions.revoke_all', ?, ?, ?)",
     args: [i.accountId, i.audit?.ipTrunc ?? null, i.audit?.uaHash ?? null],

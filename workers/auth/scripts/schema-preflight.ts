@@ -10,9 +10,12 @@
  *   ... --account <id> [--require-session]   counts for one test identity (sessions created <10 min, revocation rows, tombstones)
  *   ... --rp-revocations <client_id>  count of rp_session_revocations for a client
  *   ... --post-deploy <issuer>        openid-configuration 200 and unauthenticated session-revocations answers 401 invalid_client
+ *   ... --journal                     security journal (design 2026-12-10 §1 + Addendum 7): D1 binding present with a REAL database_id and bound by no other Worker,
+ *                                     JOURNAL_KEY secret name present, remote journal D1 schema equals journal-d1.sql (SELECT only), checkpoint age,
+ *                                     and (with DATABASE_URL) the Turso journal_pending count / oldest age. Fails on a placeholder id.
  *   ... --versions | --flags | --secrets   deployed versions, wrangler.jsonc flags on HEAD, Worker secret NAMES (no database needed)
  */
-import { readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { createClient } from "@libsql/client";
 import { SCHEMA } from "../src/db";
@@ -62,6 +65,58 @@ const FLAGS: [string, string, string, string][] = [
 ];
 const SECRETS: [string, string][] = [["auth", "STATE_SECRET"], ["meowsenger", "OIDC_CLIENT_SECRET"]];
 
+export const JOURNAL_DB_NAME = "meowerse-auth-journal";
+const PLACEHOLDER_ID = "00000000-0000-0000-0000-000000000000";
+/** The D1 database may be bound by the Auth Worker ONLY (design §1.1). Pure: takes the config texts. */
+export function journalBindingProblems(authConfig: string, others: { file: string; text: string }[]): string[] {
+  const out: string[] = [];
+  const m = /"d1_databases"\s*:\s*\[([^\]]*)\]/.exec(authConfig.replace(/\/\/[^\n]*/g, ""));
+  const entry = m ? /\{[^}]*"binding"\s*:\s*"JOURNAL_DB"[^}]*\}/.exec(m[1]!)?.[0] : undefined;
+  if (!entry) out.push("journal_binding=MISSING");
+  else {
+    if (!new RegExp(`"database_name"\\s*:\\s*"${JOURNAL_DB_NAME}"`).test(entry)) out.push("journal_binding=WRONG_DATABASE_NAME");
+    const id = /"database_id"\s*:\s*"([^"]*)"/.exec(entry)?.[1];
+    if (!id || id === PLACEHOLDER_ID) out.push("journal_binding=PLACEHOLDER_ID (owner creates the database and puts the real id in wrangler.jsonc)");
+  }
+  for (const o of others) if (o.text.includes(JOURNAL_DB_NAME)) out.push(`journal_bound_elsewhere=${o.file}`);
+  return out;
+}
+
+/** SELECT-only wrapper for the remote journal database (the only statements an agent may send there, runbook agent rule). */
+function d1Select(d: Deps, sql: string): Record<string, unknown>[] {
+  if (!/^\s*select\b/i.test(sql) || sql.includes(";")) throw new Error("preflight_read_only: refused a non-SELECT statement");
+  const raw = JSON.parse(d.wrangler("auth", ["d1", "execute", JOURNAL_DB_NAME, "--remote", "--json", "--command", sql])) as { results?: Record<string, unknown>[] }[] | Record<string, unknown>[];
+  return Array.isArray(raw) && raw[0] && "results" in raw[0] ? (raw as { results?: Record<string, unknown>[] }[]).flatMap((x) => x.results ?? []) : (raw as Record<string, unknown>[]);
+}
+
+async function journalChecks(d: Deps, out: (l: string) => void, fail: (l: string) => void): Promise<void> {
+  const authCfg = readFileSync(`${d.rootDir}workers/auth/wrangler.jsonc`, "utf8");
+  const others = readdirSync(`${d.rootDir}workers`, { withFileTypes: true })
+    .filter((e) => e.isDirectory() && e.name !== "auth")
+    .flatMap((e) => ["wrangler.jsonc", "wrangler.toml", "wrangler.json"].map((f) => `workers/${e.name}/${f}`))
+    .filter((f) => existsSync(`${d.rootDir}${f}`))
+    .map((f) => ({ file: f, text: readFileSync(`${d.rootDir}${f}`, "utf8") }));
+  const problems = journalBindingProblems(authCfg, others);
+  if (problems.length) for (const p of problems) fail(p);
+  else out("journal_binding=ok (bound only by auth)");
+  const listed = /"name"\s*:\s*"JOURNAL_KEY"/.test(d.wrangler("auth", ["secret", "list"]));
+  (listed ? out : fail)(`secret auth.JOURNAL_KEY ${listed ? "present" : "MISSING"}`);
+  const ddl = readFileSync(`${d.rootDir}workers/auth/journal-d1.sql`, "utf8").replace(/--[^\n]*/g, "").split(";").map((s) => s.trim()).filter(Boolean);
+  const remote = schemaOf(d1Select(d, "SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL AND type IN ('table','index') AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'").map((r) => String(r.sql)));
+  const diff = schemaDiff(schemaOf(ddl), remote);
+  (diff.length ? fail : out)(`journal_d1_schema_diff=${diff.length ? diff.join(",") : "none"}`);
+  const meta = new Map(d1Select(d, "SELECT k, v FROM journal_meta").map((r) => [String(r.k), Number(r.v)]));
+  const through = meta.get("complete_through");
+  const age = through === undefined ? undefined : Math.floor(Date.now() / 1000) - through;
+  (age !== undefined && age <= 900 ? out : fail)(`journal_checkpoint complete_seq=${meta.get("complete_seq") ?? "none"} age_s=${age ?? "none"}${age !== undefined && age <= 900 ? "" : " STALE (> 15 min) or never advanced"}`);
+  if (d.db) {
+    const p = (await d.db.execute("SELECT COUNT(*) AS n, MIN(at) AS oldest FROM journal_pending")).rows[0];
+    const n = Number(p?.n ?? 0);
+    const lag = n > 0 ? Math.floor(Date.now() / 1000) - Number(p?.oldest) : 0;
+    (lag <= 1800 ? out : fail)(`journal_pending=${n} oldest_age_s=${lag}`);
+  }
+}
+
 export type Wrangler = (worker: "auth" | "meowsenger", args: string[]) => string;
 export const realWrangler: Wrangler = (worker, args) => {
   const r = spawnSync("bunx", ["wrangler", ...args], { cwd: `${root}workers/${worker}`, encoding: "utf8" });
@@ -82,7 +137,7 @@ export async function run(argv: string[], d: Deps): Promise<number> {
   const rpClient = flagVal(argv, "--rp-revocations");
   const issuer = flagVal(argv, "--post-deploy");
   const dbSide = argv.includes("--probe") || !!account || !!rpClient;
-  const noDb = !!issuer || ["--versions", "--flags", "--secrets"].some((f) => argv.includes(f));
+  const noDb = !!issuer || ["--versions", "--flags", "--secrets", "--journal"].some((f) => argv.includes(f));
   const needDb = dbSide || !noDb;
 
   if (issuer) {
@@ -106,6 +161,7 @@ export async function run(argv: string[], d: Deps): Promise<number> {
       (listed ? out : fail)(`secret ${w}.${name} ${listed ? "present" : "MISSING"}`);
     }
   }
+  if (argv.includes("--journal")) await journalChecks(d, out, fail);
   if (argv.includes("--versions")) {
     for (const w of ["auth", "meowsenger"] as const) {
       const list = JSON.parse(d.wrangler(w, ["deployments", "list", "--json"])) as { id: string; created_on: string; versions?: { version_id: string }[] }[];

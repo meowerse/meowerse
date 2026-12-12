@@ -200,15 +200,15 @@ test("CLI: dry-run writes the counts file with NO account ids; apply without --c
   const log = vi.spyOn(console, "log").mockImplementation(() => {});
   const err = vi.spyOn(console, "error").mockImplementation(() => {});
   try {
-    expect(await main(["--source", src, "--fork", frk, "--since", "5", "--counts-out", out], {})).toBe(0);
+    expect(await main(["--no-journal", "--source", src, "--fork", frk, "--since", "5", "--counts-out", out], {})).toBe(0);
     expect(JSON.parse(readFileSync(out, "utf8"))).toMatchObject({ source: src, fork: frk, since: 5 });
     expect(readFileSync(out, "utf8")).not.toContain("acct_");
     expect(log.mock.calls.flat().join("\n")).not.toContain("acct_");
-    expect(await main(["--source", src, "--fork", frk, "--since", "5", "--apply"], {})).toBe(1);
+    expect(await main(["--no-journal", "--source", src, "--fork", frk, "--since", "5", "--apply"], {})).toBe(1);
     expect(err.mock.calls.flat().join("\n")).toContain("apply_requires_counts_file");
     expect(await main(["--source", src], {})).toBe(2);
     writeFileSync(join(dir, "ok"), "");
-    expect(await main(["--source", src, "--fork", frk, "--since", "5", "--apply", "--counts", out], {})).toBe(0);
+    expect(await main(["--no-journal", "--source", src, "--fork", frk, "--since", "5", "--apply", "--counts", out], {})).toBe(0);
   } finally {
     log.mockRestore();
     err.mockRestore();

@@ -2,6 +2,7 @@ import { LIFECYCLE_TYP, EVT, LIFECYCLE_TOKEN_TTL, parseSubjectStatusRequest, typ
 import type { Deps } from "./db";
 import type { DbClient, Env } from "./types";
 import type { Guard } from "./codeguard";
+import { journalStmt } from "./journal";
 import { parseSigningKeys, getActiveKey } from "./keys";
 import { signJwt } from "./jwt";
 import { issuerOf } from "./oidc";
@@ -392,12 +393,11 @@ export async function subjectStatus(db: DbClient, clientId: string, body: Subjec
   return { gone, deleted_at, revoked_before, revoked_sessions };
 }
 
-/** Idempotent: a repeated report of the same session keeps the first `revoked_at`. */
-export async function recordSessionRevocations(db: DbClient, clientId: string, sessions: string[], revokedAt: number): Promise<void> {
-  await db.batch(
-    sessions.map((id) => ({ sql: "INSERT OR IGNORE INTO rp_session_revocations (client_id, session_id, revoked_at) VALUES (?, ?, ?)", args: [clientId, id, revokedAt] })),
-    "write",
-  );
+/** Idempotent: a repeated report of the same session keeps the first `revoked_at`. One journal record per <=100 ids, same batch. */
+export async function recordSessionRevocations(db: DbClient, clientId: string, sessions: string[], revokedAt: number, now: number = revokedAt): Promise<void> {
+  const stmts: Stmt[] = sessions.map((id) => ({ sql: "INSERT OR IGNORE INTO rp_session_revocations (client_id, session_id, revoked_at) VALUES (?, ?, ?)", args: [clientId, id, revokedAt] }));
+  for (let i = 0; i < sessions.length; i += 100) stmts.push(journalStmt("rp_session_revoked", { c: clientId, s: sessions.slice(i, i + 100) }, now));
+  await db.batch(stmts, "write");
 }
 
 /** The subset of `subs` that no longer exists as an account. */
@@ -425,7 +425,7 @@ export async function reportReceiverHealth(deps: Deps, env: Env, clientId: strin
   }
 }
 
-async function dailyAlert(deps: Deps, env: Env, bucket: string, text: string, logLine: string): Promise<void> {
+export async function dailyAlert(deps: Deps, env: Env, bucket: string, text: string, logLine: string): Promise<void> {
   const rl = await checkRateLimit(deps.getDb(), bucket, { limit: 1, windowSec: DAY, now: nowOf(deps) });
   if (!rl.allowed) return;
   // A failed send must not burn the day's slot (the limiter allowed exactly one, so the row is ours to release).

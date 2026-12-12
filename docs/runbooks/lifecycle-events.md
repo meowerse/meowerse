@@ -101,7 +101,8 @@ tokens, changed passwords, unlinked Telegram, revoked consents, rotated client s
 4. Dry run (writes nothing; prints counts per row type, never an account id; exit code is non-zero if any deletion is blocked):
    ```
    SOURCE_AUTH_TOKEN=... FORK_AUTH_TOKEN=... bun workers/auth/scripts/restore-merge.ts \
-     --source <source url> --fork <fork url> --since <R, epoch seconds> --counts-out counts.json
+     --source <source url> --fork <fork url> --since <R, epoch seconds> --counts-out counts.json \
+     --journal journal.json        # or --no-journal ONLY when no security journal was ever deployed (the script refuses to guess)
    ```
    Read the counts.
    * `replay_blocked` > 0: a deleted account still owns an ACTIVE OAuth client in the source. Resolve that (soft-delete the client in
@@ -114,8 +115,9 @@ tokens, changed passwords, unlinked Telegram, revoked consents, rotated client s
      a login later than `--since + 60 s` (wrong restore point).
 5. Apply (refuses without the dry-run `counts.json` for the SAME source, fork and R, and when a fresh plan no longer matches it):
    ```
-   ... restore-merge.ts --source <source url> --fork <fork url> --since <R> --apply --counts counts.json
+   ... restore-merge.ts --source <source url> --fork <fork url> --since <R> --apply --counts counts.json --journal journal.json
    ```
+   With a journal the script prints `floor_seq_required=<n>`: setting `journal_meta.floor_seq` to it is a mandatory step (`security-journal.md`).
    Source wins for security state only; the fork stays the data-recovery copy. A replayed deletion runs the exact deletion
    batch (audit `account.delete_replayed`) and re-enqueues the `purge` event, which receivers handle idempotently. A partial apply needs
    a new dry run. Re-running against the merged fork BEFORE cut-over changes nothing (the plan is empty apart from the informational
@@ -124,16 +126,21 @@ tokens, changed passwords, unlinked Telegram, revoked consents, rotated client s
    logins than the frozen source and the script refuses; do not work around that (a re-run would sign everyone out). Then restore the
    Meowsenger side per its section below.
 
-**Losing the source database is a SECURITY INCIDENT, not an accepted residual** (owner decision Q1, design 2026-12-10 section 1.6;
-the security journal that closes most of this is a separate change). Until the journal exists, nothing outside Turso records deletions
-or revocations made after R, so the system must fail closed: account reconciliation and session invalidation come BEFORE any
-authenticated access is restored. If the source is unreadable or destroyed:
+**Losing the source database is a SECURITY INCIDENT, not an accepted residual** (owner decision Q1, design 2026-12-10 section 1.6 + Addendum 7).
+With the encrypted security journal (`docs/runbooks/security-journal.md`) the restore is `workers/auth/scripts/journal-restore.ts --journal-only`:
+it REFUSES (exit 1, nothing written) unless the journal proves completeness (checkpoint within 15 min of the loss and contiguous seqs), and it
+always applies the global invalidation and deletes every OAuth client SECRET (registrations, ownership and redirect URIs are kept). Full
+procedure, key handling and the incident flag: `security-journal.md` "Restore". When the source IS readable, pass `--journal <export.json>` to
+`restore-merge.ts`: any journaled change the source does not reflect (wrong or corrupt source) aborts with `journal_unmatched` before anything is written.
+
+Before the journal is deployed and proven (Phase J), or when it reports a gap and the owner declares an incident, do it by hand:
 
 1. Restore the fork. Do NOT reopen access yet.
 2. Global invalidation by hand-run SQL on the fork: every `sessions.revoked_at = now`; delete all `refresh_tokens`; revoke all
    `access_tokens`; delete `oauth_codes`, `login_requests`, `login_tickets`, `login_ticket_ctx`, `account_delete_confirmations`;
-   revoke all `management_tokens`; delete all `oauth_client_secrets` (**PROPOSED, pending the owner decision OQ3 (not decided)**: fail closed; system clients re-provisioned
-   by the owner, third-party owners rotate via the dashboard; the alternative leaves secrets rotated in the uncertain window valid).
+   revoke all `management_tokens`; delete all `oauth_client_secrets` (**owner decision, Addendum 7**: restoring without the original
+   Auth DB revokes and rotates uncertain OAuth client secrets while keeping registrations, ownership and redirect config; system
+   clients are re-provisioned by the owner, third-party owners rotate via the dashboard).
 3. Re-delete the accounts known to be deleted since R, from support records and from Meowsenger `erased_subjects`.
 4. Disable the password of every account with a known password change since R.
 5. Cut Auth over to the fork, re-provision the Meowsenger client secret (`wrangler secret put OIDC_CLIENT_SECRET`), then arm the
@@ -145,6 +152,10 @@ authenticated access is restored. If the source is unreadable or destroyed:
 `OPS_ALERT_CHAT_ID` (Telegram) receives: undelivered > 24 h (once), dead (escalation repeats daily), receiver health
 reports, and (new) once a day when a receiver reports parked jobs / dead items (counts and categories only, `lifecycle_alert receiver_parked`).
 Without it alerts are log lines (`lifecycle_alert ...`). No subject ids appear in alert text.
+
+Security-journal alerts (run whatever `LIFECYCLE_EVENTS` says; at most one per kind per day; counts only): `journal_lag pending=<n>` (oldest pending row
+> 30 min), `journal_stalled state=<failed|unconfigured>` (D1 or key unusable), `journal_gap missing=<n>` (D1 lacks a seq the checkpoint would
+cover), `journal_seq_regressed` (Auth's seq counter is below the checkpoint: a restore without the bump). See `security-journal.md`.
 
 # Meowsenger receiver (consumer) — operator runbook
 

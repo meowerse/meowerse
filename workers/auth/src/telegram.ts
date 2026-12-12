@@ -4,6 +4,7 @@ import { sha256Hex, hmacSha256Hex } from "./crypto";
 export { internalConfirmString } from "@meowerse/auth-shared";
 import { randomId } from "./security";
 import { accountPresent } from "./codeguard";
+import { journalStmt } from "./journal";
 import type { DbClient } from "./types";
 
 const enc = new TextEncoder();
@@ -450,7 +451,11 @@ export async function getTelegramLink(db: DbClient, accountId: string): Promise<
 }
 
 /** Unlink Telegram: removes verified status and bumps identity_epoch so any armed silent grant can't fire (§10/#9). */
-export async function unlinkTelegram(db: DbClient, accountId: string): Promise<void> {
-  await db.execute({ sql: "DELETE FROM telegram_links WHERE account_id = ?", args: [accountId] });
-  await db.execute({ sql: "UPDATE accounts SET verified = 0, identity_epoch = identity_epoch + 1 WHERE id = ?", args: [accountId] });
+export async function unlinkTelegram(db: DbClient, accountId: string, now: number = Math.floor(Date.now() / 1000)): Promise<void> {
+  // ONE atomic batch (was two executes). The record sits right after the DELETE so changes() is its row count: no link, no record.
+  await db.batch([
+    { sql: "DELETE FROM telegram_links WHERE account_id = ?", args: [accountId] },
+    journalStmt("telegram_unlinked", { a: accountId }, now, { sql: "changes() > 0", args: [] }),
+    { sql: "UPDATE accounts SET verified = 0, identity_epoch = identity_epoch + 1 WHERE id = ?", args: [accountId] },
+  ], "write");
 }

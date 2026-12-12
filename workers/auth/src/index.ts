@@ -64,6 +64,7 @@ import { checkRateLimit } from "./ratelimit";
 import { turnstileGate } from "./turnstile";
 import { recordAudit, truncIp, uaHash } from "./audit";
 import { scheduledHousekeeping } from "./housekeeping";
+import { flushJournal, scheduledJournal, purgeJournal, journalStmtCount } from "./journal";
 import { parseSessionRevocationsRequest, STATUS_RATE_LIMIT } from "@meowerse/auth-shared";
 import { lifecycleEnabled, drainOutbox, scheduledLifecycle, parseSubjectStatusBody, isLifecycleClient, subjectStatus, recordSessionRevocations, reportReceiverHealth } from "./lifecycle";
 
@@ -1184,7 +1185,7 @@ function handleSessionRevocations(req: Request, deps: Deps, cors: Record<string,
     const body = parseSessionRevocationsRequest(raw, now(deps));
     if (!body) return json({ error: "invalid_request" }, 400, noStore);
     if (!(await checkRateLimit(db, `lcsessrev:${clientId}`, { limit: STATUS_RATE_LIMIT.sessionRevocations, windowSec: 3600, now: now(deps) })).allowed) return tooMany("rate_limited", 3600, noStore);
-    await recordSessionRevocations(db, clientId, body.sessions, body.revoked_at);
+    await recordSessionRevocations(db, clientId, body.sessions, body.revoked_at, now(deps));
     return new Response(null, { status: 204, headers: noStore });
   });
 }
@@ -1225,7 +1226,7 @@ async function handleDev(req: Request, env: Env, deps: Deps, cors: Record<string
     return res.ok ? json(res, 200, { ...cors, ...securityHeaders() }) : json({ error: res.error }, 400, cors);
   }
   if (sub === "clients/delete") {
-    const deleted = await deleteClient(db, session.accountId, p.client_id ?? "");
+    const deleted = await deleteClient(db, session.accountId, p.client_id ?? "", now(deps));
     if (deleted) await recordAudit(deps, req, { event: "client.delete", accountId: session.accountId, clientId: p.client_id });
     return json({ ok: deleted }, 200, cors);
   }
@@ -1390,7 +1391,7 @@ async function handleAccount(req: Request, env: Env, deps: Deps, cors: Record<st
     return json({ ok: true, csrf: fresh.csrf }, 200, { ...cors, ...securityHeaders(), "Set-Cookie": hostCookie(SESS_COOKIE, fresh.rawId, { maxAge: 30 * 24 * 3600 }) });
   }
   if (sub === "grants/revoke") {
-    const revoked = await revokeGrant(db, accountId, p.client_id ?? "");
+    const revoked = await revokeGrant(db, accountId, p.client_id ?? "", now(deps));
     if (revoked) await recordAudit(deps, req, { event: "consent.revoke", accountId, clientId: p.client_id });
     return json({ ok: true }, 200, cors);
   }
@@ -1400,7 +1401,7 @@ async function handleAccount(req: Request, env: Env, deps: Deps, cors: Record<st
     // Removing a login method needs fresh authentication (recent login or the current password), like account deletion.
     const stale = await requireFreshAuth(req, deps, cors, session, accountId, info, p.current_password ?? "");
     if (stale) return stale;
-    await unlinkTelegram(db, accountId);
+    await unlinkTelegram(db, accountId, now(deps));
     await recordAudit(deps, req, { event: "telegram.unlink", accountId });
     return json({ ok: true }, 200, cors);
   }
@@ -1493,7 +1494,19 @@ const PUBLIC_CORS = { "Access-Control-Allow-Origin": "*" };
  * Thin DI router (mirrors workers/api). `deps` is injectable so tests pass a
  * fake db + fixed clock; production builds it from env once per request.
  */
+/**
+ * Journal hook point (the only one in the router): after a request that built a journal record, copy pending journal rows off the response
+ * path. Best effort by design: it is never awaited, never throws, and a failure only leaves rows pending for the 5-minute cron.
+ */
 export async function handle(req: Request, env: Env, deps: Deps, ctx?: ExecutionContext): Promise<Response> {
+  const built = journalStmtCount();
+  const res = await route(req, env, deps, ctx);
+  // Only a request that built a journal record can have committed one (M2): other POSTs cost no Turso query.
+  if (ctx && env.JOURNAL_DB && journalStmtCount() !== built) ctx.waitUntil(flushJournal(deps.getDb(), env, undefined, { bumpAttempts: false }));
+  return res;
+}
+
+async function route(req: Request, env: Env, deps: Deps, ctx?: ExecutionContext): Promise<Response> {
   const url = new URL(req.url);
   const cors = corsHeaders(req.headers.get("Origin"), env);
   if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
@@ -1621,6 +1634,8 @@ export default {
    */
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     cachedDeps ??= prodDeps(env);
-    ctx.waitUntil(controller.cron === LIFECYCLE_CRON ? scheduledLifecycle(cachedDeps, env) : scheduledHousekeeping(cachedDeps));
+    const deps = cachedDeps;
+    // The journal backstop runs on every 5-minute tick regardless of LIFECYCLE_EVENTS; its retention rides the daily sweep.
+    ctx.waitUntil(controller.cron === LIFECYCLE_CRON ? Promise.all([scheduledLifecycle(deps, env), scheduledJournal(deps, env)]) : Promise.all([scheduledHousekeeping(deps), purgeJournal(env, Math.floor(Date.now() / 1000))]));
   },
 };
