@@ -273,3 +273,21 @@ test("restore refuses legacy callbacks and retains the original pending purge ex
   expect((await run({ ...apply, countsFile: { ...apply.countsFile, counts: again.counts } })).exitCode).toBe(0);
   expect((await fork.execute("SELECT event_id FROM lifecycle_outbox WHERE kind = 'purge'")).rows).toEqual(pending);
 });
+
+test("restore preserves the source operator's requeue of an event marked dead at backup", async () => {
+  const { s, fork, R } = await twoDbs();
+  for (const db of [s.db, fork]) await db.execute({
+    sql: `INSERT INTO lifecycle_outbox (event_id, recipient, kind, sub, toe, state, attempts, next_attempt_at, deadline_at, created_at)
+          VALUES ('evt_test', ?, 'purge', ?, 10, 'dead', 20, 30, 40, 10)`,
+    args: [RECIPIENT, X],
+  });
+  await s.db.execute("UPDATE lifecycle_outbox SET state = 'pending', attempts = 0, next_attempt_at = 200, deadline_at = 900 WHERE event_id = 'evt_test'");
+  const input = { source: s.db, fork, since: R, ...labels };
+  const dry = await run(input);
+  expect(dry.counts.lifecycle_outbox).toBe(1);
+  expect((await run({ ...input, apply: true, countsFile: { source: "src", fork: "fork", since: R, counts: dry.counts } })).exitCode).toBe(0);
+  expect((await fork.execute("SELECT * FROM lifecycle_outbox WHERE event_id = 'evt_test'")).rows[0]).toMatchObject({
+    state: "pending", attempts: 0, next_attempt_at: 200, deadline_at: 900,
+  });
+  expect((await run(input)).counts.lifecycle_outbox).toBe(0);
+});

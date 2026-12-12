@@ -370,10 +370,21 @@ export async function buildPlan(sourceDb: DbClient, forkDb: DbClient, since: num
   }
 
   // 13. Undelivered events are not lost: copy pending/dead outbox rows the fork lacks.
-  const fOb = new Set(F.lifecycle_outbox!.map((r) => String(r.event_id)));
+  const fOb = indexBy(F.lifecycle_outbox!, (r) => String(r.event_id));
+  const retryFields = ["state", "attempts", "next_attempt_at", "deadline_at", "lease_owner", "lease_until", "last_status", "last_error", "alerted_at", "escalated_at", "delivered_at"];
   for (const r of S.lifecycle_outbox!) {
-    // Retain the original id and retry state, even when the fork already has a tombstone.
-    if ((r.state !== "pending" && r.state !== "dead") || fOb.has(String(r.event_id))) continue;
+    if (r.state !== "pending" && r.state !== "dead") continue;
+    const f = fOb.get(String(r.event_id));
+    if (f) {
+      if (["recipient", "kind", "sub", "toe", "created_at"].some((field) => f[field] !== r[field])) throw new Error("restore_event_identity_mismatch");
+      // Take the retry schedule from the frozen source, including a post-backup operator requeue.
+      if (retryFields.some((field) => f[field] !== r[field])) add("lifecycle_outbox", {
+        sql: `UPDATE lifecycle_outbox SET ${retryFields.map((field) => field + " = ?").join(", ")} WHERE event_id = ?`,
+        args: [...retryFields.map((field) => r[field]), r.event_id],
+      });
+      continue;
+    }
+    // Retain the original id and retry state even when the fork already has a tombstone.
     const cols = Object.keys(r);
     add("lifecycle_outbox", { sql: `INSERT OR IGNORE INTO lifecycle_outbox (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`, args: cols.map((c) => r[c]) });
   }

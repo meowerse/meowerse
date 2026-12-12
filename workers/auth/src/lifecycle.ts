@@ -85,6 +85,14 @@ export interface DrainResult {
   dead: number;
 }
 
+/** Replaying an account deletion fills missing recipient obligations, once per recipient. */
+export function replayPurgeStmt(sub: string, at: number): Stmt {
+  return enqueueStmt("purge", sub, at, {
+    sql: "NOT EXISTS (SELECT 1 FROM lifecycle_outbox o WHERE o.recipient = r.client_id AND o.kind = 'purge' AND o.sub = ?)",
+    args: [sub],
+  });
+}
+
 const nowOf = (deps: Deps): number => (deps.clock ? deps.clock() : Math.floor(Date.now() / 1000));
 
 /** URI allow-list (SSRF guard): https only, and the host must be listed in LIFECYCLE_RECIPIENT_HOSTS. */

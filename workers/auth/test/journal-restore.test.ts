@@ -302,3 +302,22 @@ test("M5: restore-merge refuses to run unless the journal decision is explicit (
   expect(err.mock.calls.join()).toContain("--no-journal");
   err.mockRestore();
 });
+
+test("journal-only recovery enqueues both purges once for a signup deleted after the backup", async () => {
+  const w = await scenario();
+  const id = "mw_1659b4776b90452887c1b7ee8992af02";
+  await w.fork.execute({ sql: `INSERT INTO oauth_clients (client_id, name, owner_account_id, client_type, allowed_scopes)
+    VALUES (?, 'quiz', 'acct_system', 'confidential', '["openid"]')`, args: [id] });
+  await w.fork.execute({ sql: "INSERT INTO oauth_client_redirect_uris VALUES (?, 'https://quiz.alxnko.dev/api/auth/callback')", args: [id] });
+  await w.fork.execute({ sql: `INSERT INTO lifecycle_recipients (client_id, logout_uri, events_uri, status, created_at)
+    VALUES (?, 'https://quiz-lc.alxnko.dev/oidc/backchannel-logout', 'https://quiz-lc.alxnko.dev/oidc/security-events', 'verified', 1)`, args: [id] });
+  const records = await decryptAll(w.rows(), K1);
+  const sub = "acct_postbackup1";
+  records[0]!.body.a = sub;
+  const input = { fork: w.fork, records, meta: w.meta(), since: w.R, lostAt: T0 + 200 };
+  for (let i = 0; i < 2; i++) {
+    expect((await applyRestore(input)).exitCode).toBe(0);
+    const rows = await rowsIn(w.fork, "SELECT recipient FROM lifecycle_outbox WHERE kind='purge' AND sub=?", [sub]);
+    expect(rows.map((r) => r.recipient).sort()).toEqual([RECIPIENT, id].sort());
+  }
+});

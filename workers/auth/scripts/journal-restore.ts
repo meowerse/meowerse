@@ -30,7 +30,7 @@ import { createClient } from "@libsql/client";
 import { SCHEMA } from "../src/db";
 import { restoreRecipients } from "./restore-recipients";
 import { eraseAccountStatements } from "../src/accounts";
-import { checkpointStmt } from "../src/lifecycle";
+import { checkpointStmt, replayPurgeStmt } from "../src/lifecycle";
 import { JOURNAL_KINDS, openRecord, parseKeyRing, type SealedRecord } from "../src/journalCrypto";
 import type { DbClient } from "../src/types";
 
@@ -259,7 +259,7 @@ export async function journalOnlyRestore(i: JournalRestoreInput): Promise<Journa
         counts.acct_deleted_replayed++;
         handled.add(a);
       } else {
-        plan.push({ key: "acct_deleted_tombstoned", stmts: [{ sql: "INSERT OR IGNORE INTO account_tombstones (account_id, deleted_at) VALUES (?, ?)", args: [a, r.at] }, checkpointStmt(a, r.at)] });
+        plan.push({ key: "acct_deleted_tombstoned", stmts: [{ sql: "INSERT OR IGNORE INTO account_tombstones (account_id, deleted_at) VALUES (?, ?)", args: [a, r.at] }, checkpointStmt(a, r.at), replayPurgeStmt(a, r.at)] });
         counts.acct_deleted_tombstoned++;
       }
     } else if (r.kind === "acct_revoked") {
