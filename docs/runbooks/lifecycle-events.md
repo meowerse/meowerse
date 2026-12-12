@@ -319,3 +319,17 @@ Log lines: `bcl_reject <code>`, `set_reject <code>`, `lifecycle_logout sessions=
 * After a purge, messages in surviving rooms keep their bodies; the sender becomes `del_<12 chars>`, a different id per room, shown as "Deleted account". Reactions and send-dedupe rows are deleted. A room nobody remains in is deleted with its message log (direct chats too).
 * Future attachment features must delete a purged sender's objects in surviving rooms (spec 8.3).
 * Plain "log out" at Auth does not propagate (no `sid` binding); only account-wide revocations (password change, sign out everywhere, "not me", deletion) do. Meowsenger's OWN local logouts are reported to Auth (`/lifecycle/session-revocations`) so a restore can replay them.
+
+### Updating and restoring registrations
+
+Use only the production callback from the policy in each system client. Move loopback
+to a separate development client. Replace the retired MeowQuiz staging callback and
+remove the legacy Meowsenger and loopback callbacks in a single guarded transaction.
+Do not remove grants or rotate secrets during this change.
+
+Before restore, check each service with the registrar dry run and preflight. Resolve
+`restore_recipient_ineligible`, `restore_recipient_missing` or `restore_recipient_mismatch`
+on the isolated fork before cutover. Confirm each callback, receiver pair and delivery
+status against the live inventory. Never promote an unverified receiver to make a restore
+pass. With only the journal, compare the fork against the independent service inventory,
+including any registration created after the backup. Repeat the dry run after repairs.

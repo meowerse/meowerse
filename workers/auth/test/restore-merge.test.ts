@@ -250,3 +250,26 @@ test("direction guard: swapped --source/--fork, a fork that took traffic after c
   for (let i = 0; i < 400; i++) await f2.fork.execute("INSERT INTO audit_log (event) VALUES ('password.change')");
   await expect(buildPlan(f2.s.raw, f2.fork, f2.R)).rejects.toThrow(/fork_newer_than_source/);
 });
+
+test("restore refuses legacy callbacks and retains the original pending purge exactly once on replay", async () => {
+  const { s, fork, R } = await twoDbs();
+  const now = T0 + 100;
+  await deleteAccount(s.db, X, undefined, await seedDeleteConfirmation(s.db, X, now), { now });
+  const pending = (await s.raw.execute("SELECT event_id FROM lifecycle_outbox WHERE kind = 'purge'")).rows;
+  expect(pending).toHaveLength(1);
+  const input = { source: s.raw, fork, since: R, ...labels };
+  const dry = await run(input);
+  const apply = { ...input, apply: true, countsFile: { source: "src", fork: "fork", since: R, counts: dry.counts } };
+  const setCallback = (uri: string) => fork.execute({ sql: "UPDATE oauth_client_redirect_uris SET redirect_uri = ? WHERE client_id = ?", args: [uri, RECIPIENT] });
+  await setCallback("https://meowsenger.alxnko.eu.org/auth/callback");
+  await expect(run(apply)).rejects.toThrow("restore_recipient_ineligible");
+  expect((await fork.execute({ sql: "SELECT 1 FROM accounts WHERE id = ?", args: [X] })).rows).toHaveLength(1);
+  await setCallback("https://meowsenger.alxnko.dev/auth/callback");
+  expect((await run(apply)).exitCode).toBe(0);
+  expect((await fork.execute("SELECT event_id FROM lifecycle_outbox WHERE kind = 'purge'")).rows).toEqual(pending);
+  await fork.execute("DELETE FROM lifecycle_outbox");
+  const again = await run(input);
+  expect(again.counts.lifecycle_outbox).toBe(1);
+  expect((await run({ ...apply, countsFile: { ...apply.countsFile, counts: again.counts } })).exitCode).toBe(0);
+  expect((await fork.execute("SELECT event_id FROM lifecycle_outbox WHERE kind = 'purge'")).rows).toEqual(pending);
+});

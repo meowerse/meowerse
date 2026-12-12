@@ -28,6 +28,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { createClient } from "@libsql/client";
 import { SCHEMA } from "../src/db";
 import { eraseAccountStatements } from "../src/accounts";
+import { restoreRecipients } from "./restore-recipients";
 import { checkpointStmt } from "../src/lifecycle";
 import type { DbClient } from "../src/types";
 import { crossCheck, bumpJournalSeq, decryptAll, rowsOf, type JournalRecord } from "./journal-restore";
@@ -61,7 +62,7 @@ export const COVERAGE: Record<string, "replay" | `ignore:${string}`> = {
   journal_pending: "ignore:journal queue; forked rows re-flush under their original id (INSERT OR IGNORE); scripts/journal-restore.ts bumps the fork's seq counter past the journal's",
   rate_limits: "ignore:abuse counters only; no access decision reads them",
   audit_log: "ignore:evidence, not state; the replayed deletion writes its own account.delete_replayed row",
-  lifecycle_recipients: "ignore:operator-managed registration (runbook SQL); status never widens access to an account",
+  lifecycle_recipients: "ignore:operator-managed registration checked separately by restoreRecipients; never auto-promote on restore",
 };
 
 export const COUNT_KEYS = [
@@ -129,6 +130,10 @@ async function assertDirection(src: DbClient, fork: DbClient, since: number): Pr
 export async function buildPlan(sourceDb: DbClient, forkDb: DbClient, since: number): Promise<Plan> {
   const src = readOnly(sourceDb);
   await assertDirection(src, forkDb, since);
+  // Operator-managed registrations are never copied implicitly. A fork from before a
+  // callback change must be repaired before the merge can replay any deletions.
+  const expected = await restoreRecipients(src);
+  if (expected !== await restoreRecipients(forkDb)) throw new Error("restore_recipient_mismatch");
   // shortcut: whole tables are loaded into memory (Auth is small; break-glass tool), upgrade to keyed/paged reads if Auth outgrows ~1e6 rows per table.
   const names = Object.entries(COVERAGE).filter(([, v]) => v === "replay").map(([k]) => k);
   const S: Record<string, Row[]> = {};
@@ -365,11 +370,10 @@ export async function buildPlan(sourceDb: DbClient, forkDb: DbClient, since: num
   }
 
   // 13. Undelivered events are not lost: copy pending/dead outbox rows the fork lacks.
-  const fTomb = new Set(F.account_tombstones!.map((r) => String(r.account_id)));
   const fOb = new Set(F.lifecycle_outbox!.map((r) => String(r.event_id)));
   for (const r of S.lifecycle_outbox!) {
-    // A replayed deletion re-enqueues its own purge; copying the source's one too would double-send.
-    if ((r.state !== "pending" && r.state !== "dead") || fOb.has(String(r.event_id)) || (r.kind === "purge" && (D.has(String(r.sub)) || fTomb.has(String(r.sub))))) continue;
+    // Retain the original id and retry state, even when the fork already has a tombstone.
+    if ((r.state !== "pending" && r.state !== "dead") || fOb.has(String(r.event_id))) continue;
     const cols = Object.keys(r);
     add("lifecycle_outbox", { sql: `INSERT OR IGNORE INTO lifecycle_outbox (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`, args: cols.map((c) => r[c]) });
   }
@@ -435,6 +439,7 @@ export async function run(i: RunInput): Promise<RunResult> {
       counts.replay_blocked++; // never skipped silently: surfaced here and in the exit code
     }
   }
+  if (await restoreRecipients(readOnly(i.source)) !== await restoreRecipients(i.fork)) throw new Error("restore_recipient_mismatch");
   await i.fork.execute({ sql: "INSERT INTO audit_log (event) VALUES (?)", args: ["restore.merge"] });
   return { counts, applied: true, exitCode: counts.replay_blocked > 0 ? 1 : 0, floorSeqRequired: i.journal ? Math.max(0, ...i.journal.map((r) => r.seq)) : undefined };
 }

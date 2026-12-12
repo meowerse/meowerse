@@ -345,7 +345,14 @@ export function eraseAccountStatements(
     args: [auditEvent, accountId, null, audit.ipTrunc, audit.uaHash],
   });
   // After the audit row: reaching here means every guard above held, so the purge row exists iff the deletion committed (I1).
-  if (enqueue) stmts.push(enqueueStmt("purge", accountId, at));
+  if (enqueue) {
+    // Restore copies outstanding purges first. Fill only missing recipients in the deletion batch.
+    const guard = auditEvent === "account.delete_replayed" ? {
+      sql: "NOT EXISTS (SELECT 1 FROM lifecycle_outbox o WHERE o.recipient = r.client_id AND o.kind = 'purge' AND o.sub = ? AND o.state IN ('pending','dead'))",
+      args: [accountId],
+    } : undefined;
+    stmts.push(enqueueStmt("purge", accountId, at, guard));
+  }
   // The batch aborts as a whole (tombstone PK / active-client guard), so this record commits iff the deletion did.
   stmts.push(journalStmt("acct_deleted", { a: accountId }, at));
   return stmts;

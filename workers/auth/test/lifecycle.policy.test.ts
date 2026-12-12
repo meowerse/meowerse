@@ -1,7 +1,16 @@
 import { test, expect } from "vitest";
 import { stack } from "./lstack";
 import { isLifecycleClient } from "../src/lifecycle";
-import { services } from "../src/lifecycle-policy";
+import { updateClient, upsertClientByName } from "../src/dashboard";
+import { meowsengerClient } from "../../meowsenger/auth.config";
+import { enqueueStmt } from "../src/lifecycle";
+import { RECIPIENT } from "./lstack";
+import type { DbClient } from "../src/types";
+
+const services = [
+  { id: RECIPIENT, callback: "https://meowsenger.alxnko.dev/auth/callback", host: "meowsenger.alxnko.dev" },
+  { id: "mw_1659b4776b90452887c1b7ee8992af02", callback: "https://quiz.alxnko.dev/api/auth/callback", host: "quiz-lc.alxnko.dev" },
+] as const;
 
 for (const { id, host, callback } of [...services, { id: "mw_other", host: services[0].host, callback: services[0].callback }]) {
   test(`lifecycle trust and prior consent are independent for ${id}`, async () => {
@@ -41,3 +50,32 @@ for (const { id, host, callback } of [...services, { id: "mw_other", host: servi
     expect(await authorize("openid offline_access")).toBe("https://web/consent");
   });
 }
+
+test("production manifest and both maintenance paths never expose an empty redirect set", async () => {
+  const s = await stack();
+  await s.recipient();
+  expect(meowsengerClient.redirectUris).toEqual([services[0].callback]);
+  const writeBoundary = async () => {
+    const inserted = await s.db.execute(enqueueStmt("purge", "acct_alice0001", 500));
+    expect(inserted.rowsAffected).toBe(1);
+  };
+  const db: DbClient = {
+    execute: async (stmt) => {
+      const result = await s.db.execute(stmt);
+      if (/^(DELETE|INSERT|UPDATE)/.test(typeof stmt === "string" ? stmt : stmt.sql)) await writeBoundary();
+      return result;
+    },
+    batch: async (stmts, mode) => {
+      const result = await s.db.batch(stmts, mode);
+      await writeBoundary();
+      return result;
+    },
+  };
+  const input = { name: "recv", clientType: "confidential", redirectUris: [...meowsengerClient.redirectUris], allowedScopes: ["openid"] };
+  expect(await updateClient(db, "acct_system", { clientId: RECIPIENT, redirectUris: input.redirectUris })).toEqual({ ok: true });
+  expect(await upsertClientByName(db, "acct_system", input)).toMatchObject({ unchanged: false });
+  const wrong = ["https://quiz.alxnko.dev/api/auth/callback"];
+  expect(await updateClient(db, "acct_system", { clientId: RECIPIENT, redirectUris: wrong })).toMatchObject({ error: "invalid_redirect_uri" });
+  expect(await upsertClientByName(db, "acct_system", { ...input, redirectUris: wrong })).toMatchObject({ error: "invalid_redirect_uri" });
+  expect(await isLifecycleClient(db, RECIPIENT)).toBe(true);
+});

@@ -5,17 +5,9 @@ export const meowsengerClient = defineAuthClient({
   name: "meowsenger",
   displayName: "meowsenger",
   clientType: "confidential",
-  redirectUris: [
-    "https://meowsenger.alxnko.dev/auth/callback",
-    "https://meowsenger.alxnko.eu.org/auth/callback",
-    // dev (`wrangler dev`): auth only registers http for literal loopback, not "localhost"
-    "http://127.0.0.1:8787/auth/callback",
-  ],
-  postLogoutRedirectUris: [
-    "https://meowsenger.alxnko.dev",
-    "https://meowsenger.alxnko.eu.org",
-    "http://127.0.0.1:8787",
-  ],
+  // Use separate developer clients for loopback. Production is a lifecycle recipient.
+  redirectUris: ["https://meowsenger.alxnko.dev/auth/callback"],
+  postLogoutRedirectUris: ["https://meowsenger.alxnko.dev"],
   scopes: ["openid", "profile", "verified"],
   allowOfflineAccess: true,
 });

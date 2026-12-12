@@ -131,3 +131,18 @@ test("--flags matches HEAD wrangler.jsonc and fails on a flipped flag; --secrets
 test("no database configured is an error, not a silent pass", async () => {
   await expect(exec(["--deploy-check"], undefined)).rejects.toThrow(/preflight_no_db/);
 });
+
+test("Quiz registration and preflight pin its distinct app and receiver hosts", async () => {
+  const { registerRecipient } = await import("../scripts/apply-sql");
+  const raw = await prod({ client: false });
+  const id = "mw_1659b4776b90452887c1b7ee8992af02";
+  await raw.execute({ sql: `INSERT INTO oauth_clients (client_id, name, owner_account_id, client_type, allowed_scopes, first_party)
+    VALUES (?, 'quiz', 'acct_system', 'confidential', '["openid","offline_access"]', 0)`, args: [id] });
+  await raw.execute({ sql: "INSERT INTO oauth_client_redirect_uris VALUES (?, 'https://quiz.alxnko.dev/api/auth/callback')", args: [id] });
+  const db = raw as unknown as Parameters<typeof registerRecipient>[0];
+  expect(await registerRecipient(db, id, "quiz.alxnko.dev", true, () => {})).toBe(1);
+  expect(await registerRecipient(db, id, "quiz-lc.alxnko.dev", true, () => {})).toBe(0);
+  expect((await exec(["--client", id], raw)).code).toBe(0);
+  await raw.execute("UPDATE lifecycle_recipients SET events_uri = 'https://quiz.alxnko.dev/oidc/security-events'");
+  expect((await exec(["--client", id], raw)).code).toBe(1);
+});

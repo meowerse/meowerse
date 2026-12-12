@@ -1,3 +1,4 @@
+import { serviceFor } from "./lifecycle-policy";
 import { CATALOG } from "@meowerse/auth-shared";
 import { hashPassword, sha256Hex } from "./crypto";
 import { randomId } from "./security";
@@ -259,6 +260,24 @@ export async function deleteClient(db: DbClient, ownerId: string, clientId: stri
   return (res[0]?.rowsAffected ?? 0) === 1;
 }
 
+// Replace callbacks inside the same write transaction as the metadata. A concurrent
+// deletion or credential revocation must never see a temporary empty callback list.
+function replaceRedirects(clientId: string, ownerId: string, uris: string[]): Stmt[] {
+  const owned = "SELECT client_id FROM oauth_clients WHERE client_id = ? AND owner_account_id = ? AND deleted_at IS NULL";
+  return [
+    { sql: `DELETE FROM oauth_client_redirect_uris WHERE client_id IN (${owned})`, args: [clientId, ownerId] },
+    ...[...new Set(uris)].map((uri) => ({
+      sql: `INSERT INTO oauth_client_redirect_uris (client_id, redirect_uri) SELECT client_id, ? FROM (${owned})`,
+      args: [uri, clientId, ownerId],
+    })),
+  ];
+}
+
+function callbackAllowed(clientId: string, uris: string[]): boolean {
+  const service = serviceFor(clientId);
+  return !service || (uris.length === 1 && uris[0] === service.callback);
+}
+
 /** Edit an existing owned client: redirect URIs, scopes, verified-only, display name (spec R15). */
 export async function updateClient(
   db: DbClient,
@@ -278,17 +297,18 @@ export async function updateClient(
   }
   if (i.redirectUris) {
     if (i.redirectUris.length === 0) return { ok: false, error: "redirect_uri_required" };
+    if (!callbackAllowed(i.clientId, i.redirectUris)) return { ok: false, error: "invalid_redirect_uri" };
     for (const u of i.redirectUris) if (!isRegisterableRedirect(u)) return { ok: false, error: "invalid_redirect_uri" };
   }
   const scopes = i.allowedScopes ? normalizeScopes(i.allowedScopes) : undefined;
-  await db.execute({
+  const metadata: Stmt = {
     sql: `UPDATE oauth_clients SET
             allowed_scopes = COALESCE(?, allowed_scopes),
             verified_only = COALESCE(?, verified_only),
             allow_offline_access = COALESCE(?, allow_offline_access),
             display_name = COALESCE(?, display_name),
             updated_at = datetime('now')
-          WHERE client_id = ? AND owner_account_id = ?`,
+          WHERE client_id = ? AND owner_account_id = ? AND deleted_at IS NULL`,
     args: [
       scopes ? JSON.stringify(scopes) : null,
       i.verifiedOnly === undefined ? null : i.verifiedOnly ? 1 : 0,
@@ -297,13 +317,9 @@ export async function updateClient(
       i.clientId,
       ownerId,
     ],
-  });
-  if (i.redirectUris) {
-    await db.execute({ sql: "DELETE FROM oauth_client_redirect_uris WHERE client_id = ?", args: [i.clientId] });
-    for (const u of i.redirectUris) {
-      await db.execute({ sql: "INSERT INTO oauth_client_redirect_uris (client_id, redirect_uri) VALUES (?, ?)", args: [i.clientId, u] });
-    }
-  }
+  };
+  const redirects = i.redirectUris ? replaceRedirects(i.clientId, ownerId, i.redirectUris) : [];
+  await db.batch([metadata, ...redirects], "write");
   return { ok: true };
 }
 
@@ -383,6 +399,7 @@ export async function upsertClientByName(
   const current = await db.execute({ sql: "SELECT redirect_uri FROM oauth_client_redirect_uris WHERE client_id = ?", args: [clientId] });
   const curUris = current.rows.map((x) => String(x.redirect_uri)).sort();
   const wantUris = [...(i.redirectUris ?? [])].sort();
+  if (!callbackAllowed(clientId, wantUris)) return { error: "invalid_redirect_uri" };
   const sameUris = curUris.length === wantUris.length && curUris.every((u, idx) => u === wantUris[idx]);
   const sameScopes = JSON.stringify(safeArray(row.allowed_scopes)) === JSON.stringify(scopes);
   const sameFlags =
@@ -391,13 +408,12 @@ export async function upsertClientByName(
     String(row.display_name ?? "") === (i.displayName ?? i.name);
   if (sameUris && sameScopes && sameFlags) return { created: false, unchanged: true, clientId };
 
-  await db.execute({
-    sql: "UPDATE oauth_clients SET allowed_scopes = ?, verified_only = ?, allow_offline_access = ?, display_name = ?, updated_at = datetime('now') WHERE client_id = ?",
-    args: [JSON.stringify(scopes), i.verifiedOnly ? 1 : 0, i.allowOfflineAccess ? 1 : 0, i.displayName ?? i.name, clientId],
-  });
-  await db.execute({ sql: "DELETE FROM oauth_client_redirect_uris WHERE client_id = ?", args: [clientId] });
-  for (const uri of i.redirectUris ?? []) {
-    await db.execute({ sql: "INSERT INTO oauth_client_redirect_uris (client_id, redirect_uri) VALUES (?, ?)", args: [clientId, uri] });
-  }
+  await db.batch([
+    {
+      sql: "UPDATE oauth_clients SET allowed_scopes = ?, verified_only = ?, allow_offline_access = ?, display_name = ?, updated_at = datetime('now') WHERE client_id = ? AND owner_account_id = ? AND deleted_at IS NULL",
+      args: [JSON.stringify(scopes), i.verifiedOnly ? 1 : 0, i.allowOfflineAccess ? 1 : 0, i.displayName ?? i.name, clientId, ownerId],
+    },
+    ...(sameUris ? [] : replaceRedirects(clientId, ownerId, wantUris)),
+  ], "write");
   return { created: false, unchanged: false, clientId };
 }

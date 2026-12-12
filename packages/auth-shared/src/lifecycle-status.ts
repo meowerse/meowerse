@@ -4,7 +4,7 @@ import { SUB_RE } from "./lifecycle";
  * Auth <-> lifecycle-recipient read/report contract (design 2026-12-09-lifecycle-completion §3). ONE source of truth for
  * the Auth worker (request validation) and the Meowsenger worker (request building, response typing). Pure: no I/O.
  *
- * Both endpoints authenticate with HTTP Basic as a confidential, first-party, system-owned, live OAuth client that has a
+ * Both endpoints authenticate with HTTP Basic as a confidential, explicitly approved, system-owned, live OAuth client that has a
  * `lifecycle_recipients` row in ANY status (pending | verified | disabled), so disabling event delivery never disables
  * restore protection. Errors: 400 invalid_request, 401 invalid_client, 429 (Retry-After), 503 temporarily_unavailable.
  * Never a false 200. Timestamps are epoch SECONDS.

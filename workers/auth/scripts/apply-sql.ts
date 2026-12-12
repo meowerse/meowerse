@@ -84,7 +84,7 @@ export async function registerRecipient(db: WriteDb, clientId: string, host: str
     args: [`https://${host}/oidc/backchannel-logout`, `https://${host}/oidc/security-events`, randomBytes(32).toString("base64url"), clientId],
   });
   out(`inserted ${r.rowsAffected}`);
-  return r.rowsAffected === 1 ? 0 : 1; // 0 rows = client not first-party/system/confidential/live: STOP
+  return r.rowsAffected === 1 ? 0 : 1; // 0 rows = eligibility changed during registration: STOP
 }
 
 export async function main(argv: string[], db: WriteDb, out: (l: string) => void): Promise<number> {
