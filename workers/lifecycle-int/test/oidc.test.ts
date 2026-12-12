@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "vitest";
-import { makeWorld, type World, AUTH, MW } from "../src/world";
+import { makeWorld, CID, type World, AUTH, MW } from "../src/world";
 
 const ALICE = "acct_alice0000001";
 const CAROL = "acct_carol0000003";
@@ -14,7 +14,7 @@ describe("H1 OIDC login through the real Auth and Meowsenger handlers", () => {
     const a = await w.authSession(ALICE);
     const r = await w.signIn(a.raw);
     expect(r.authorize.status).toBe(302);
-    expect(new URL(r.authorize.headers.get("Location")!).origin).toBe(MW);
+    expect(r.authorize.headers.get("Location")).toBe("https://web.test/consent");
     expect(r.res.status).toBe(302);
     expect(r.res.headers.get("Location")).toBe(`${MW}/app`);
     expect(r.cookie).toMatch(/^__Host-mw_session=/);
@@ -26,7 +26,7 @@ describe("H1 OIDC login through the real Auth and Meowsenger handlers", () => {
     expect(me.status).toBe(200);
     expect(JSON.stringify(await me.json())).toContain(ALICE);
     // The Auth side recorded a real code exchange for the Meowsenger client.
-    expect(await w.nA("oauth_codes WHERE client_id = ? AND consumed_at IS NOT NULL", ["mw_meowsenger"])).toBe(1);
+    expect(await w.nA("oauth_codes WHERE client_id = ? AND consumed_at IS NOT NULL", [CID])).toBe(1);
   });
 
   test("an erased sub is refused at the callback: no user row, no session, no cookie (receiver flag off: unconditional)", async () => {

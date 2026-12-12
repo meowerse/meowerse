@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { createAuthClient } from "@meowerse/auth";
 import { SCHEMA, SEED, type Deps as AuthDeps } from "../../auth/src/db";
 import { handle as authHandle } from "../../auth/src/index";
+import { eligibleClient } from "../../auth/src/lifecycle-policy";
 import { scheduledLifecycle as authCron } from "../../auth/src/lifecycle";
 import { scheduledHousekeeping as authHousekeeping } from "../../auth/src/housekeeping";
 import { hashPassword } from "../../auth/src/crypto";
@@ -27,8 +28,8 @@ import type { DbClient as MwDb, Env as MwEnv, Row } from "../../meowsenger/src/t
  * joined by a single host-routed `fetch`. Only Durable Objects and Telegram/Turnstile are faked (see README in the PR body).
  */
 export const AUTH = "https://auth.test";
-export const MW = "https://meowsenger.test";
-export const CID = "mw_meowsenger";
+export const MW = "https://meowsenger.alxnko.dev";
+export const CID = "mw_3r2h7kHnfV_tOLGTTND4Yw";
 export const SECRET = "mws_harness_secret";
 export const T0 = Date.UTC(2026, 11, 10, 12, 0, 0);
 export const DAY = 86_400_000;
@@ -72,7 +73,7 @@ export async function makeWorld(o: WorldOpts = {}) {
   const keys = await genSigningKeys();
   const authEnv: Record<string, string> = {
     AUTH_SIGNING_KEYS: JSON.stringify(keys), STATE_SECRET: "s", ISSUER: AUTH, WEB_ORIGIN: "https://web.test", CORS_ORIGINS: "https://web.test",
-    RESOURCE_AUD: "https://api.test", SKIP_MIGRATIONS: "1", ACCOUNT_DELETE_ENABLED: "1", LIFECYCLE_EVENTS: "0", LIFECYCLE_RECIPIENT_HOSTS: "meowsenger.test",
+    RESOURCE_AUD: "https://api.test", SKIP_MIGRATIONS: "1", ACCOUNT_DELETE_ENABLED: "1", LIFECYCLE_EVENTS: "0", LIFECYCLE_RECIPIENT_HOSTS: "meowsenger.alxnko.dev",
     ...o.authFlags,
   };
   const journal = o.journal ? d1Fake() : undefined;
@@ -153,11 +154,11 @@ export async function makeWorld(o: WorldOpts = {}) {
     });
     return { raw: s.rawId, hash: s.idHash, csrf: s.csrf };
   }
-  /** The Meowsenger confidential client (first party, system owned) and, unless "none", its lifecycle_recipients row. */
+  /** The Meowsenger confidential client (system owned, explicit consent) and, unless "none", its lifecycle_recipients row. */
   async function registerMeowsenger(status: NonNullable<WorldOpts["recipient"]> = o.recipient ?? "pending") {
     await authDb.execute({
       sql: `INSERT OR REPLACE INTO oauth_clients (client_id, name, owner_account_id, client_type, display_name, allowed_scopes, allow_offline_access, first_party, status)
-            VALUES (?, 'meowsenger', 'acct_system', 'confidential', 'Meowsenger', '["openid","profile","verified","offline_access"]', 1, 1, 'active')`,
+            VALUES (?, 'meowsenger', 'acct_system', 'confidential', 'Meowsenger', '["openid","profile","verified","offline_access"]', 1, 0, 'active')`,
       args: [CID],
     });
     await authDb.execute({ sql: "INSERT OR REPLACE INTO oauth_client_redirect_uris (client_id, redirect_uri) VALUES (?, ?)", args: [CID, `${MW}/auth/callback`] });
@@ -166,8 +167,8 @@ export async function makeWorld(o: WorldOpts = {}) {
       // The runbook's guarded INSERT ... SELECT ("Register a recipient"), with a fresh verify_state.
       await authDb.execute({
         sql: `INSERT INTO lifecycle_recipients (client_id, logout_uri, events_uri, status, verify_state, verified_at, created_at)
-              SELECT client_id, ?, ?, ?, ?, NULL, ? FROM oauth_clients
-              WHERE client_id = ? AND first_party = 1 AND owner_account_id = 'acct_system' AND client_type = 'confidential' AND deleted_at IS NULL`,
+              SELECT client_id, ?, ?, ?, ?, NULL, ? FROM oauth_clients c
+              WHERE c.client_id = ? AND ${eligibleClient}`,
         args: [`${MW}/oidc/backchannel-logout`, `${MW}/oidc/security-events`, status, "v".repeat(43), nowS(), CID],
       });
     }
@@ -199,7 +200,13 @@ export async function makeWorld(o: WorldOpts = {}) {
     const txn = "__Host-mw_txn=" + /__Host-mw_txn=([^;]+)/.exec(login.headers.get("Set-Cookie") ?? "")![1];
     const authorizeUrl = new URL(login.headers.get("Location")!);
     const authorize = await authCall(authorizeUrl.pathname + authorizeUrl.search, { sess: authSess });
-    const loc = authorize.headers.get("Location")!;
+    let loc = authorize.headers.get("Location")!;
+    if (loc === "https://web.test/consent") {
+      const cookie = /__Host-mw_tkt=[^;]+/.exec(authorize.headers.get("Set-Cookie") ?? "")![0];
+      const { csrf } = await (await authCall("/api/account", { sess: authSess })).json() as { csrf: string };
+      const granted = await authCall("/consent", { sess: authSess, cookie, body: { decision: "allow", csrf } });
+      loc = ((await granted.json()) as { redirect: string }).redirect;
+    }
     const cb = new URL(loc);
     const res = await mwHandle(new Request(MW + cb.pathname + cb.search, { headers: { Cookie: txn, Accept: "application/json" } }), mwEnv, mwDeps);
     void o2;

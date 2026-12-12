@@ -62,7 +62,7 @@
     // and the /lifecycle/* read/report endpoints are always on (design 2026-12-09), so rolling this back never weakens restore protection.
     "LIFECYCLE_EVENTS": "0",
     // Hosts a lifecycle recipient URI may point at (https only). A URI elsewhere is never fetched (SSRF guard).
-    "LIFECYCLE_RECIPIENT_HOSTS": "meowsenger.alxnko.dev",
+    "LIFECYCLE_RECIPIENT_HOSTS": "meowsenger.alxnko.dev,quiz-lc.alxnko.dev",
     // Telegram chat id for lifecycle ops alerts (sent by the auth bot token). Empty = alerts are log-only.
     "OPS_ALERT_CHAT_ID": ""
   },

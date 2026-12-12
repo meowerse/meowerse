@@ -1,3 +1,4 @@
+import { eligibleClient, approvedEndpoints } from "./lifecycle-policy";
 import { LIFECYCLE_TYP, EVT, LIFECYCLE_TOKEN_TTL, parseSubjectStatusRequest, type SubjectStatusRequest, type SubjectStatusResponse } from "@meowerse/auth-shared";
 import type { Deps } from "./db";
 import type { DbClient, Env } from "./types";
@@ -44,7 +45,7 @@ export function checkpointStmt(accountId: string, toe: number, guard?: Guard): S
 }
 
 /**
- * One outbox row per verified, live, first-party recipient that subscribed to this event class. Pure builder, used INSIDE
+ * One outbox row per verified, live, approved recipient that subscribed to this event class. Pure builder, used INSIDE
  * the revoking/deleting batch so the row commits if and only if the revocation did (I1). `guard` conditions the insert
  * for batches that do not abort as a whole (changePassword). `col` is a fixed literal, never user input.
  */
@@ -55,7 +56,7 @@ export function enqueueStmt(kind: "logout" | "purge", sub: string, toe: number, 
           SELECT 'evt_' || lower(hex(randomblob(16))), r.client_id, ?, ?, ?, ?, ? + ${DEADLINE_SECONDS}, ?
           FROM lifecycle_recipients r JOIN oauth_clients c ON c.client_id = r.client_id
           WHERE r.status = 'verified' AND r.${col} IS NOT NULL
-            AND c.deleted_at IS NULL AND c.status = 'active' AND c.first_party = 1${guard ? ` AND ${guard.sql}` : ""}`,
+            AND ${eligibleClient} AND ${approvedEndpoints}${guard ? ` AND ${guard.sql}` : ""}`,
     args: [kind, sub, toe, toe, toe, toe, ...(guard?.args ?? [])],
   };
 }
@@ -124,17 +125,20 @@ async function buildToken(row: OutboxRow, rcp: Recipient, env: Env, signing: { k
 
 type Outcome = { ok: true; status: number } | { ok: false; status: number; error: string };
 
-async function deliverOne(row: OutboxRow, env: Env, deps: Deps, rcps: Map<string, Recipient | null>, signing: () => Promise<{ kid: string; key: CryptoKey }>, now: number, db: DbClient): Promise<Outcome> {
-  let rcp = rcps.get(row.recipient);
-  if (rcp === undefined) {
-    const r = (await db.execute({ sql: "SELECT client_id, logout_uri, events_uri, status, verify_state FROM lifecycle_recipients WHERE client_id = ?", args: [row.recipient] })).rows[0];
-    rcp = r
-      ? { client_id: String(r.client_id), logout_uri: r.logout_uri == null ? null : String(r.logout_uri), events_uri: r.events_uri == null ? null : String(r.events_uri), status: String(r.status), verify_state: r.verify_state == null ? null : String(r.verify_state) }
-      : null;
-    rcps.set(row.recipient, rcp);
-  }
+async function deliverOne(row: OutboxRow, env: Env, deps: Deps, signing: () => Promise<{ kid: string; key: CryptoKey }>, now: number, db: DbClient): Promise<Outcome> {
+  const r = (await db.execute({
+    sql: `SELECT r.client_id, r.logout_uri, r.events_uri, r.status, r.verify_state, ${approvedEndpoints} AS approved
+          FROM lifecycle_recipients r JOIN oauth_clients c ON c.client_id = r.client_id
+          WHERE r.client_id = ? AND ${eligibleClient}`,
+    args: [row.recipient],
+  })).rows[0];
   const fail = (error: string, status = 0): Outcome => ({ ok: false, status, error });
-  if (!rcp) return fail("no_recipient");
+  if (!r) return fail("no_recipient");
+  if (Number(r.approved) !== 1) return fail("uri_denied");
+  const rcp: Recipient = {
+    client_id: String(r.client_id), logout_uri: String(r.logout_uri), events_uri: String(r.events_uri),
+    status: String(r.status), verify_state: r.verify_state == null ? null : String(r.verify_state),
+  };
   if (rcp.status === "disabled") return fail("disabled");
   if (rcp.status === "pending" && row.kind !== "verify") return fail("not_verified");
   const uri = row.kind === "logout" ? rcp.logout_uri : rcp.events_uri;
@@ -202,7 +206,6 @@ export async function drainOutbox(deps: Deps, env: Env, opts: { sub?: string; li
     result.claimed = claimed.length;
     if (claimed.length === 0) return result;
 
-    const rcps = new Map<string, Recipient | null>();
     let signingMemo: Promise<{ kid: string; key: CryptoKey }> | undefined;
     const signing = () => (signingMemo ??= getActiveKey(parseSigningKeys(env.AUTH_SIGNING_KEYS ?? "[]")));
     const rand = deps.random ?? Math.random;
@@ -242,7 +245,7 @@ export async function drainOutbox(deps: Deps, env: Env, opts: { sub?: string; li
         claimed.slice(i, i + DELIVER_CONCURRENCY).map(async (row) => {
           let out: Outcome;
           try {
-            out = await deliverOne(row, env, deps, rcps, signing, now, db);
+            out = await deliverOne(row, env, deps, signing, now, db);
           } catch {
             out = { ok: false, status: 0, error: "build_failed" };
           }
@@ -264,8 +267,8 @@ export async function verifyRecipients(deps: Deps, env: Env): Promise<void> {
     await deps.getDb().execute({
       sql: `INSERT INTO lifecycle_outbox (event_id, recipient, kind, sub, toe, next_attempt_at, deadline_at, created_at)
             SELECT 'evt_' || lower(hex(randomblob(16))), r.client_id, 'verify', '', ?1, ?1, ?1 + ${DEADLINE_SECONDS}, ?1
-            FROM lifecycle_recipients r
-            WHERE r.status = 'pending' AND r.events_uri IS NOT NULL
+            FROM lifecycle_recipients r JOIN oauth_clients c ON c.client_id = r.client_id
+            WHERE r.status = 'pending' AND ${eligibleClient} AND ${approvedEndpoints}
               AND NOT EXISTS (SELECT 1 FROM lifecycle_outbox o WHERE o.recipient = r.client_id AND o.kind = 'verify' AND o.state = 'pending')
             LIMIT 3`,
       args: [now],
@@ -358,7 +361,7 @@ export const parseSubjectStatusBody = parseSubjectStatusRequest;
 
 /**
  * Client gate for the two lifecycle read/report endpoints (design §3.1): the caller already passed authenticateClient +
- * confidential; this adds first-party, system-owned, live, and a `lifecycle_recipients` row in ANY status. Disabling event
+ * confidential; this adds approved, system-owned, live, and a `lifecycle_recipients` row in ANY status. Disabling event
  * delivery (the documented rollback) must not disable restore protection.
  */
 export async function isLifecycleClient(db: DbClient, clientId: string): Promise<boolean> {
@@ -366,7 +369,7 @@ export async function isLifecycleClient(db: DbClient, clientId: string): Promise
     (
       await db.execute({
         sql: `SELECT 1 FROM lifecycle_recipients r JOIN oauth_clients c ON c.client_id = r.client_id
-              WHERE r.client_id = ? AND c.client_type = 'confidential' AND c.first_party = 1 AND c.owner_account_id = 'acct_system' AND c.deleted_at IS NULL`,
+              WHERE r.client_id = ? AND ${eligibleClient} AND ${approvedEndpoints}`,
         args: [clientId],
       })
     ).rows.length > 0

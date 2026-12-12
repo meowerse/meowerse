@@ -10,6 +10,7 @@
  * CREATE [UNIQUE] INDEX IF NOT EXISTS, ALTER TABLE <t> ADD COLUMN. A "duplicate column name" error is treated as already applied.
  * STOP CHECK 0 runs first: the three WP3 tables must exist.
  */
+import { eligibleClient, approvedEndpoints, serviceFor } from "../src/lifecycle-policy";
 import { readFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { createClient } from "@libsql/client";
@@ -63,13 +64,23 @@ export async function applySql(db: WriteDb, text: string, apply: boolean, out: (
 /** Idempotent. Prints `inserted 1`, `exists status=<s>` or fails; never the verify_state. */
 export async function registerRecipient(db: WriteDb, clientId: string, host: string, apply: boolean, out: (l: string) => void): Promise<number> {
   if (!/^mw_[A-Za-z0-9_-]{4,64}$/.test(clientId) || !/^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/.test(host)) { out("refused: bad client id or host"); return 1; }
-  const have = (await db.execute({ sql: "SELECT status FROM lifecycle_recipients WHERE client_id = ?", args: [clientId] })).rows[0];
-  if (have) { out(`exists status=${String(have.status)}`); return 0; }
+  if (serviceFor(clientId)?.host !== host) { out("refused: unapproved service or host"); return 1; }
+  const have = (await db.execute({
+    sql: `SELECT r.status, ${approvedEndpoints} AS approved FROM oauth_clients c
+          LEFT JOIN lifecycle_recipients r ON r.client_id = c.client_id WHERE c.client_id = ? AND ${eligibleClient}`,
+    args: [clientId],
+  })).rows[0];
+  if (!have) { out("refused: ineligible client"); return 1; }
+  if (have.status != null) {
+    if (Number(have.approved) !== 1) { out("refused: recipient endpoints differ"); return 1; }
+    out(`exists status=${String(have.status)}`);
+    return 0;
+  }
   if (!apply) { out("dry run: would insert 1 pending recipient; re-run with --apply"); return 0; }
   const r = await db.execute({
     sql: `INSERT INTO lifecycle_recipients (client_id, logout_uri, events_uri, status, verify_state, created_at)
-          SELECT client_id, ?, ?, 'pending', ?, unixepoch() FROM oauth_clients
-          WHERE client_id = ? AND first_party = 1 AND owner_account_id = 'acct_system' AND client_type = 'confidential' AND deleted_at IS NULL`,
+          SELECT client_id, ?, ?, 'pending', ?, unixepoch() FROM oauth_clients c
+          WHERE c.client_id = ? AND ${eligibleClient}`,
     args: [`https://${host}/oidc/backchannel-logout`, `https://${host}/oidc/security-events`, randomBytes(32).toString("base64url"), clientId],
   });
   out(`inserted ${r.rowsAffected}`);

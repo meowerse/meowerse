@@ -1,5 +1,5 @@
 import { test, expect, vi } from "vitest";
-import { stack, type Stack } from "./lstack";
+import { stack, RECIPIENT, SECRET, type Stack } from "./lstack";
 
 vi.setConfig({ testTimeout: 30_000 });
 
@@ -138,7 +138,7 @@ test("revoke of a refresh token while the DB is down: 503 + Retry-After, then th
   let failing = 3; // the three in-request attempts
   s.ctl.fault = (kind) => { if (kind === "batch" && failing > 0) { failing--; throw Object.assign(new Error("fetch failed"), { code: "FETCH_FAILED" }); } };
   vi.spyOn(console, "error").mockImplementation(() => {});
-  const r = await s.call("/token/revoke", { basic: ["mw_recv", "mws_recv_secret"], ctx: true, body: { token: tokA.refresh_token, token_type_hint: "refresh_token" } });
+  const r = await s.call("/token/revoke", { basic: [RECIPIENT, SECRET], ctx: true, body: { token: tokA.refresh_token, token_type_hint: "refresh_token" } });
   expect(r.status).toBe(503);
   expect(r.headers.get("Retry-After")).toBe("5");
   expect(await err(r)).toBe("temporarily_unavailable");
@@ -156,13 +156,13 @@ test("revoke of an access token while the DB is down: 503, background retry; int
   s.ctl.fault = (kind) => { if (kind === "execute" && failing > 0) { failing--; throw Object.assign(new Error("fetch failed"), { code: "FETCH_FAILED" }); } };
   vi.spyOn(console, "error").mockImplementation(() => {});
   // the first execute of the request is the confidential-client auth read, which fails with a plain 500 (never a success)
-  await expect(s.call("/token/revoke", { basic: ["mw_recv", "mws_recv_secret"], ctx: true, body: { token: tokA.access_token } })).rejects.toThrow();
+  await expect(s.call("/token/revoke", { basic: [RECIPIENT, SECRET], ctx: true, body: { token: tokA.access_token } })).rejects.toThrow();
   s.ctl.fault = (kind, stmts) => { if (kind === "execute" && stmts.some((x) => /UPDATE access_tokens SET revoked_at/.test(x.sql))) throw new Error("outage"); };
-  const r = await s.call("/token/revoke", { basic: ["mw_recv", "mws_recv_secret"], ctx: true, body: { token: tokA.access_token } });
+  const r = await s.call("/token/revoke", { basic: [RECIPIENT, SECRET], ctx: true, body: { token: tokA.access_token } });
   expect(r.status).toBe(503);
   expect(s.waited.length).toBe(1);
   s.ctl.fault = (kind, stmts) => { if (kind === "execute" && stmts.some((x) => /FROM access_tokens WHERE jti/.test(x.sql))) throw new Error("outage"); };
-  const i = await s.call("/token/introspect", { basic: ["mw_recv", "mws_recv_secret"], body: { token: tokA.access_token } });
+  const i = await s.call("/token/introspect", { basic: [RECIPIENT, SECRET], body: { token: tokA.access_token } });
   expect(i.status).toBe(503);
   s.ctl.fault = undefined;
   await Promise.all(s.waited);
@@ -172,7 +172,7 @@ test("revoke of an access token while the DB is down: 503, background retry; int
 test("revoke with an unknown / foreign / malformed token stays 200 {} (RFC 7009), and a raw jti is not accepted", async () => {
   const { s, tokA } = await world();
   for (const token of ["rt_nope", "garbage", "a.b.c", "at_xxxx"]) {
-    const r = await s.call("/token/revoke", { basic: ["mw_recv", "mws_recv_secret"], body: { token } });
+    const r = await s.call("/token/revoke", { basic: [RECIPIENT, SECRET], body: { token } });
     expect(r.status).toBe(200);
     expect(await r.text()).toBe("{}");
   }

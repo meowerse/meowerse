@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "vitest";
-import { makeWorld, JOURNAL_K1, JOURNAL_K2, T0, type World } from "../src/world";
+import { makeWorld, CID, JOURNAL_K1, JOURNAL_K2, T0, type World } from "../src/world";
 import { hashPassword } from "../../auth/src/crypto";
 import { changePassword } from "../../auth/src/accounts";
 import { mintSessionIds } from "../../auth/src/session";
@@ -136,7 +136,7 @@ describe("H7 Auth restore, source LOST: journal only", () => {
     expect(await session(cookies.alice)).toBe(503);
     // OWNER re-provisions: a new secret in the fork's dashboard + wrangler secret put on Meowsenger
     const fresh = "mws_reprovisioned_secret";
-    await fork.execute({ sql: "INSERT INTO oauth_client_secrets (client_id, secret_phc) VALUES (?, ?)", args: ["mw_meowsenger", await hashPassword(fresh, CHEAP)] });
+    await fork.execute({ sql: "INSERT INTO oauth_client_secrets (client_id, secret_phc) VALUES (?, ?)", args: [CID, await hashPassword(fresh, CHEAP)] });
     w.w.secret = fresh;
     w.mwEnv.OIDC_CLIENT_SECRET = fresh;
     await runGate();
@@ -145,7 +145,7 @@ describe("H7 Auth restore, source LOST: journal only", () => {
     // Alice (untouched account) signs in again; Bob stays gone and erased; registrations survived the secret purge
     expect(await w.authed((await w.signIn((await w.authSession(ALICE)).raw)).cookie!)).toBe(true);
     expect(w.rows("SELECT sub FROM erased_subjects")).toEqual([{ sub: BOB }]);
-    expect((await fork.execute("SELECT redirect_uri FROM oauth_client_redirect_uris WHERE client_id = 'mw_meowsenger'")).rows).toHaveLength(1);
+    expect((await fork.execute({ sql: "SELECT redirect_uri FROM oauth_client_redirect_uris WHERE client_id = ?", args: [CID] })).rows).toHaveLength(1);
     void T0;
   });
 });

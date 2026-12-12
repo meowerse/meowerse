@@ -16,13 +16,13 @@ import { verifyLogoutToken, verifySecurityEvent, type JwksSource } from "../../.
  */
 export const T0 = 1_000_000;
 export const ISS = "https://iss";
-export const REDIRECT = "https://rp.example/cb";
+export const REDIRECT = "https://meowsenger.alxnko.dev/auth/callback";
 export const VERIFIER = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 export const CHALLENGE = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
-export const RECIPIENT = "mw_recv";
+export const RECIPIENT = "mw_3r2h7kHnfV_tOLGTTND4Yw";
 export const SECRET = "mws_recv_secret";
-export const LOGOUT_URI = "https://recv.example/oidc/backchannel-logout";
-export const EVENTS_URI = "https://recv.example/oidc/security-events";
+export const LOGOUT_URI = "https://meowsenger.alxnko.dev/oidc/backchannel-logout";
+export const EVENTS_URI = "https://meowsenger.alxnko.dev/oidc/security-events";
 
 /** mulberry32: the seeded PRNG the fault suite injects as deps.random. */
 export function mulberry32(seed: number): () => number {
@@ -72,7 +72,7 @@ export async function stack(opts: StackOpts = {}) {
   const env: Record<string, string> = {
     AUTH_SIGNING_KEYS: JSON.stringify(keys), STATE_SECRET: "s", ISSUER: ISS, WEB_ORIGIN: "https://web", CORS_ORIGINS: "https://web",
     RESOURCE_AUD: "https://api", SKIP_MIGRATIONS: "1", ACCOUNT_DELETE_ENABLED: "1",
-    LIFECYCLE_EVENTS: opts.lifecycle === false ? "0" : "1", LIFECYCLE_RECIPIENT_HOSTS: "recv.example",
+    LIFECYCLE_EVENTS: opts.lifecycle === false ? "0" : "1", LIFECYCLE_RECIPIENT_HOSTS: "meowsenger.alxnko.dev",
     ...opts.env,
   };
   let clock = T0;
@@ -119,11 +119,11 @@ export async function stack(opts: StackOpts = {}) {
     });
     return { raw: s.rawId, hash: s.idHash, csrf: s.csrf };
   }
-  /** The first-party confidential client that is both an RP (offline_access) and the lifecycle recipient. */
+  /** The official confidential client that is both an RP (offline_access) and the lifecycle recipient. */
   async function recipient(o: { status?: "pending" | "verified" | "disabled"; logout?: string | null; events?: string | null; verifyState?: string | null } = {}) {
     await raw.execute({
       sql: `INSERT OR REPLACE INTO oauth_clients (client_id, name, owner_account_id, client_type, display_name, allowed_scopes, allow_offline_access, first_party, status)
-            VALUES (?, 'recv', 'acct_system', 'confidential', 'Recv', '["openid","profile","offline_access"]', 1, 1, 'active')`,
+            VALUES (?, 'recv', 'acct_system', 'confidential', 'Recv', '["openid","profile","offline_access"]', 1, 0, 'active')`,
       args: [RECIPIENT],
     });
     await raw.execute({ sql: "INSERT OR REPLACE INTO oauth_client_redirect_uris (client_id, redirect_uri) VALUES (?, ?)", args: [RECIPIENT, REDIRECT] });
@@ -141,11 +141,18 @@ export async function stack(opts: StackOpts = {}) {
       state: "st", code_challenge: CHALLENGE, code_challenge_method: "S256", nonce: "nonce-1",
     }).toString();
   }
-  /** Silent (first-party) authorize through the real router -> a fresh code bound to this session. */
+  /** Authorize through the real router, granting initial consent -> a fresh code bound to this session. */
   async function getCode(sessRaw: string): Promise<string> {
     const a = await call(authorizeUrl(), { sess: sessRaw });
     expect(a.status).toBe(302);
-    const code = new URL(a.headers.get("Location")!).searchParams.get("code");
+    let location = a.headers.get("Location")!;
+    if (location === "https://web/consent") {
+      const ticket = cookieValue(a.headers.get("Set-Cookie"), "__Host-mw_tkt");
+      const approved = await call("/consent", { sess: sessRaw, cookie: `__Host-mw_tkt=${ticket}`, body: { decision: "allow", csrf: await accountCsrf(sessRaw) } });
+      expect(approved.status).toBe(200);
+      location = ((await approved.json()) as { redirect: string }).redirect;
+    }
+    const code = new URL(location).searchParams.get("code");
     expect(code).toBeTruthy();
     return code!;
   }

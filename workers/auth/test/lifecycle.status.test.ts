@@ -39,10 +39,10 @@ test("subject-status: public client, wrong secret, non-recipient, no auth, non-B
     await s.raw.execute({ sql: "UPDATE lifecycle_recipients SET status = ?", args: [st] });
     expect((await status(s, { subs: [A] })).status, st).toBe(200);
   }
-  for (const mut of ["UPDATE oauth_clients SET first_party = 0", "UPDATE oauth_clients SET owner_account_id = 'acct_alice0001'", "UPDATE oauth_clients SET deleted_at = datetime('now')"]) {
+  for (const mut of ["UPDATE oauth_clients SET status = 'disabled'", "UPDATE oauth_clients SET owner_account_id = 'acct_alice0001'", "UPDATE oauth_clients SET deleted_at = datetime('now')"]) {
     await s.raw.execute(mut);
     expect((await status(s, { subs: [A] })).status, mut).toBe(401);
-    await s.raw.execute({ sql: "UPDATE oauth_clients SET first_party = 1, owner_account_id = 'acct_system', deleted_at = NULL WHERE client_id = ?", args: [RECIPIENT] });
+    await s.raw.execute({ sql: "UPDATE oauth_clients SET status = 'active', owner_account_id = 'acct_system', deleted_at = NULL WHERE client_id = ?", args: [RECIPIENT] });
   }
   await s.raw.execute({ sql: "UPDATE oauth_clients SET client_type = 'public' WHERE client_id = ?", args: [RECIPIENT] });
   expect((await status(s, { subs: [A] })).status).toBe(401);

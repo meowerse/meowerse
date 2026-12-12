@@ -19,7 +19,7 @@ Design: `meowverse-design/2026-12-09-lifecycle-completion-design.md` (§2.1, §3
 * **Tombstone** `account_tombstones`: written on EVERY deletion (it used to need the flag). Kept 400 days.
 * **`POST /lifecycle/subject-status`** (extended, backward compatible) answers `gone`, `deleted_at`, `revoked_before`,
   `revoked_sessions`; **`POST /lifecycle/session-revocations`** stores a client's locally revoked session ids (idempotent, 204, 8 d).
-  Both authenticate a confidential, first-party, system-owned, live client with a `lifecycle_recipients` row in ANY status
+  Both authenticate a confidential, explicitly approved, system-owned, live client with a `lifecycle_recipients` row in ANY status
   (`pending`, `verified` or `disabled`), so disabling a recipient (the rollback below) never disables restore protection. The
   exact request/response contract is code: `packages/auth-shared/src/lifecycle-status.ts` (+ its test). Rate limits per client per hour:
   30 default, 120 for `"purpose":"restore"` bodies, 600 for session reports.
@@ -53,17 +53,20 @@ the tombstone or `/lifecycle/*`. There is no other Auth flag in this change; no 
 
 ## Register a recipient (spec 4.3)
 
-Use the guarded INSERT ... SELECT with a fresh random `verify_state` (43+ url-safe characters; `openssl rand -base64 32 | tr '+/' '-_' | tr -d '='`).
-Without `verify_state` the verification event cannot be built and the recipient never verifies.
+Only the confidential, active, system-owned clients listed in `workers/auth/src/lifecycle-policy.ts` qualify.
+Each needs exactly its approved production callback. Review the redirect set, allowed scopes and backend
+secret custody before registration. Use the registrar for a dry run, then repeat with `--apply`.
+It creates a fresh verification state without printing it and rejects mismatched endpoints on reruns.
 
-```sql
-INSERT INTO lifecycle_recipients (client_id, logout_uri, events_uri, status, verify_state, created_at)
-SELECT client_id, 'https://<host>/oidc/backchannel-logout', 'https://<host>/oidc/security-events', 'pending', '<random verify_state>', unixepoch()
-FROM oauth_clients
-WHERE client_id = '<client_id>' AND first_party = 1 AND owner_account_id = 'acct_system'
-  AND client_type = 'confidential' AND deleted_at IS NULL;
+```sh
+bun workers/auth/scripts/apply-sql.ts --register-recipient mw_3r2h7kHnfV_tOLGTTND4Yw meowsenger.alxnko.dev
+bun workers/auth/scripts/apply-sql.ts --register-recipient mw_1659b4776b90452887c1b7ee8992af02 quiz-lc.alxnko.dev
 ```
-The WHERE enforces first-party, system-owned, confidential and live. Zero rows inserted: stop and investigate.
+
+Registration grants no OAuth scopes. Both clients require ordinary consent even with a legacy
+`first_party=1`. Existing grants still cover their approved scopes. Never elevate that flag to
+repair a failed preflight. Check `schema-preflight.ts --client <client_id>` before activation.
+
 Hosts must be on `LIFECYCLE_RECIPIENT_HOSTS`. The cron sends one verification event; the endpoint must echo the state.
 Status becomes `verified` on success. Only `verified` recipients get events.
 
