@@ -146,9 +146,12 @@ Before the journal is deployed and proven (Phase J), or when it reports a gap an
    clients are re-provisioned by the owner, third-party owners rotate via the dashboard).
 3. Re-delete the accounts known to be deleted since R, from support records and from Meowsenger `erased_subjects`.
 4. Disable the password of every account with a known password change since R.
-5. Cut Auth over to the fork, re-provision distinct secrets for every live confidential system client, including Meowsenger and MeowQuiz (`wrangler secret put OIDC_CLIENT_SECRET` on each corresponding Worker). Verify sign-in and refresh on each, then arm the
-   Meowsenger restore gate with NO D1 restore and NO `drained_at` (all sessions invalidated): `restored_to` = R in ms.
-6. Only then reopen.
+5. Keep public access closed. Set and deploy the Meowsenger restore gate variable, then cut Auth over to the fork.
+   The owner must reissue distinct secrets for every live confidential system client, including Meowsenger and MeowQuiz
+   (`wrangler secret put OIDC_CLIENT_SECRET` on each corresponding Worker).
+6. Arm the Meowsenger restore gate with NO D1 restore and NO `drained_at` (invalidate all sessions). Set `restored_to` to R in ms.
+   Wait for `phase` to reach `done` before testing sign-in. The gate returns HTTP 503 on login and callback requests during reconciliation.
+7. Verify sign-in, code exchange and refresh for each client through maintenance access. Reopen public access only after all checks pass.
 
 ## Alerts
 

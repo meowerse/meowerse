@@ -86,9 +86,13 @@ Without it, any hole above `complete_seq` (a record that reached D1 out of order
   deletions, account-wide revocations, password disabling (`password_disabled`; the old password must never work again), unlinks, consent revocations, client deletions and RP session
   revocations. Replay covers `at > R - 120 s` (commit skew) and is narrowing-only and idempotent. stdout shows COUNTS only; ids of accounts needing support reconciliation
   (`accounts_locked_out`, `password_disabled`) go ONLY to `--reconcile-out` (mode 0600, also enforced on an existing file). Errors print a fixed code only (`journal_restore_failed: <code>`), never driver text.
-* After the merge: set the Meowsenger gate var and deploy; cut Auth over to the fork; [OWNER] re-issues a separate secret for every active confidential system client, including Meowsenger and MeowQuiz (dashboard rotate on the fork, then
-  `wrangler secret put OIDC_CLIENT_SECRET` on each respective Worker). Verify code exchange and refresh for each before reopening. Until then the Meowsenger gate stalls closed on `auth_rejected`; arm the gate with NO D1 restore and NO `drained_at`
-  (`restored_to = R * 1000`); third-party client owners rotate their secrets via the dashboard (owner notice). Use `restore_gate` per `lifecycle-events.md`.
+* After the merge, keep public access closed and follow the restore gate procedure in `lifecycle-events.md` in this order.
+  1. Set and deploy the Meowsenger gate variable, then cut Auth over to the fork.
+  2. [OWNER] Rotate a separate secret on the fork for every active confidential system client, including Meowsenger and MeowQuiz.
+     Install each with `wrangler secret put OIDC_CLIENT_SECRET` on the corresponding Worker. Notify third-party owners to rotate their secrets via the dashboard.
+  3. Arm the gate with NO D1 restore and NO `drained_at` (`restored_to = R * 1000`). Wait for `phase` to reach `done`.
+     An `auth_rejected` error blocks reconciliation. Check the replacement credentials and leave the gate in place.
+  4. Verify sign-in, code exchange and refresh on each system client through maintenance access before reopening public access.
 
 ## Residuals (stated, not hidden)
 
