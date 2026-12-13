@@ -116,6 +116,7 @@ test("--flags matches HEAD wrangler.jsonc and fails on a flipped flag; --secrets
   const bad = await exec(["--flags"], undefined, { rootDir: `${dir}/` });
   expect(bad.code).toBe(1);
   expect(bad.text).toContain('auth.LIFECYCLE_EVENTS="1" DIFFERS');
+  expect(bad.text).toContain('meowsenger.LIFECYCLE_RECEIVER="0" DIFFERS');
 
   const wrangler = (w: string, a: string[]) => a[0] === "secret"
     ? (w === "auth" ? '[{"name":"STATE_SECRET","type":"secret_text"}]' : "[]")

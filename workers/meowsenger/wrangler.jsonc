@@ -22,7 +22,7 @@
   // enforcement never depends on a flag). LIFECYCLE_RESTORE_GATE is "" except during a D1 restore (runbook).
   "triggers": { "crons": ["*/5 * * * *"] },
   "vars": {
-    "LIFECYCLE_RECEIVER": "0",
+    "LIFECYCLE_RECEIVER": "1",
     "LIFECYCLE_RECONCILE": "0",
     "LIFECYCLE_ORPHAN_CLEANUP": "0",
     "LIFECYCLE_RESTORE_GATE": "",
