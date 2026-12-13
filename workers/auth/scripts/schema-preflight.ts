@@ -19,6 +19,7 @@ import { eligibleClient, approvedEndpoints, serviceFor, services } from "../src/
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { createClient } from "@libsql/client";
+import { parse, type ParseError } from "jsonc-parser";
 import { SCHEMA } from "../src/db";
 import { schemaDiff, schemaOf } from "../../../scripts/schema-diff";
 
@@ -54,7 +55,10 @@ async function count(db: ReadDb, sql: string, args: unknown[] = []): Promise<num
 }
 
 export function wranglerVar(file: string, name: string): string | undefined {
-  return new RegExp(`"${name}"\\s*:\\s*"([^"]*)"`).exec(readFileSync(file, "utf8"))?.[1];
+  const errors: ParseError[] = [];
+  const config = parse(readFileSync(file, "utf8"), errors, { allowTrailingComma: true }) as { vars?: Record<string, unknown> } | null;
+  const value = config?.vars?.[name];
+  return errors.length === 0 && typeof value === "string" ? value : undefined;
 }
 
 const FLAGS: [string, string, string, string][] = [
