@@ -51,7 +51,7 @@ test("account delete: a recipient without an events_uri, a disabled/soft-deleted
     "UPDATE lifecycle_recipients SET events_uri = NULL",
     "UPDATE oauth_clients SET deleted_at = datetime('now')",
     "UPDATE oauth_clients SET status = 'disabled'",
-    "UPDATE oauth_clients SET first_party = 0",
+    "UPDATE oauth_clients SET owner_account_id = 'acct_bob000001'",
   ]) {
     const s = await stack();
     const { a1 } = await seedWorld(s);

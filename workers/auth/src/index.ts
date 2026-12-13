@@ -1139,7 +1139,7 @@ async function handleIntrospect(req: Request, env: Env, deps: Deps, cors: Record
 }
 
 /**
- * The two lifecycle read/report endpoints (design §3.1): HTTP Basic, confidential, first-party, system-owned, live client with a
+ * The two lifecycle read/report endpoints (design §3.1): HTTP Basic, confidential, approved, system-owned, live client with a
  * `lifecycle_recipients` row in ANY status. Independent of LIFECYCLE_EVENTS, so the documented rollback (disable the
  * recipient, or flag off) never disables restore protection. `run` is called with the authenticated client id.
  */

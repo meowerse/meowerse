@@ -3,7 +3,7 @@ import { hashPassword, verifyPassword, DEFAULT_PBKDF2, type Pbkdf2Params } from 
 import { randomId } from "./security";
 import { IDLE_TTL, ABSOLUTE_TTL } from "./session";
 import { accountPresent, allOf, sessionLive, guardedInsert, type Guard } from "./codeguard";
-import { enqueueStmt, checkpointStmt } from "./lifecycle";
+import { enqueueStmt, checkpointStmt, replayPurgeStmt } from "./lifecycle";
 import { journalStmt } from "./journal";
 import type { DbClient } from "./types";
 
@@ -345,7 +345,9 @@ export function eraseAccountStatements(
     args: [auditEvent, accountId, null, audit.ipTrunc, audit.uaHash],
   });
   // After the audit row: reaching here means every guard above held, so the purge row exists iff the deletion committed (I1).
-  if (enqueue) stmts.push(enqueueStmt("purge", accountId, at));
+  if (enqueue) {
+    stmts.push(auditEvent === "account.delete_replayed" ? replayPurgeStmt(accountId, at) : enqueueStmt("purge", accountId, at));
+  }
   // The batch aborts as a whole (tombstone PK / active-client guard), so this record commits iff the deletion did.
   stmts.push(journalStmt("acct_deleted", { a: accountId }, at));
   return stmts;

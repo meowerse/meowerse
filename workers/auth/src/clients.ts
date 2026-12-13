@@ -1,3 +1,4 @@
+import { serviceFor } from "./lifecycle-policy";
 import { verifyPassword } from "./crypto";
 import type { DbClient } from "./types";
 
@@ -78,7 +79,7 @@ export async function getClient(db: DbClient, clientId: string): Promise<LoadedC
     allowedScopes: parseArr(row.allowed_scopes),
     allowOfflineAccess: Number(row.allow_offline_access) === 1,
     verifiedOnly: Number(row.verified_only) === 1,
-    firstParty: Number(row.first_party) === 1,
+    firstParty: Number(row.first_party) === 1 && !serviceFor(clientId),
     redirectUris: parseArr(row.redirect_uris),
   };
 }

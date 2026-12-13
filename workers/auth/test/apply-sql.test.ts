@@ -12,7 +12,8 @@ async function pre(withClient = true) {
   const db = createClient({ url: ":memory:" });
   for (const s of SCHEMA.filter((x) => !/account_revocations|rp_session_revocations|idx_acct_rev_at|idx_rp_sess_rev_at/.test(x))) await db.execute(s);
   await db.execute("INSERT OR IGNORE INTO accounts (id, username) VALUES ('acct_system', 'meowerse')");
-  if (withClient) await db.execute({ sql: "INSERT INTO oauth_clients (client_id, name, owner_account_id, client_type, allowed_scopes, first_party) VALUES (?, 'mw', 'acct_system', 'confidential', '[]', 1)", args: [CLIENT] });
+  if (withClient) await db.execute({ sql: "INSERT INTO oauth_clients (client_id, name, owner_account_id, client_type, allowed_scopes, first_party) VALUES (?, 'mw', 'acct_system', 'confidential', '[\"openid\",\"profile\",\"verified\"]', 0)", args: [CLIENT] });
+  if (withClient) await db.execute({ sql: "INSERT INTO oauth_client_redirect_uris VALUES (?, 'https://meowsenger.alxnko.dev/auth/callback')", args: [CLIENT] });
   return db;
 }
 const run = async (f: (out: (l: string) => void) => Promise<number>) => { const l: string[] = []; const code = await f((x) => l.push(x)); return { code, text: l.join("\n") }; };
@@ -90,7 +91,7 @@ test("--register-recipient: ineligible client inserts 0 and fails (STOP); bad in
   const db = await pre(false);
   const w = db as unknown as WriteDb;
   const r = await run((o) => registerRecipient(w, CLIENT, "meowsenger.alxnko.dev", true, o));
-  expect(r).toEqual({ code: 1, text: "inserted 0" });
+  expect(r).toEqual({ code: 1, text: "refused: ineligible client" });
   await db.execute({ sql: "INSERT INTO oauth_clients (client_id, name, owner_account_id, client_type, allowed_scopes, first_party) VALUES (?, 'mw', 'acct_system', 'public', '[]', 1)", args: [CLIENT] });
   expect((await run((o) => registerRecipient(w, CLIENT, "meowsenger.alxnko.dev", true, o))).code).toBe(1); // public client
   expect((await run((o) => registerRecipient(w, "x'; DROP", "h", true, o))).text).toContain("refused");
@@ -100,4 +101,18 @@ test("--register-recipient: ineligible client inserts 0 and fails (STOP); bad in
 
 test("the shipped checkpoint file contains only additive statements", () => {
   for (const s of splitStatements(readFileSync(CHECKPOINT, "utf8"))) expect(isAdditive(s), s).toBe(true);
+});
+
+test("registration rejects cross-service, callback and existing endpoint drift, even on dry run", async () => {
+  const db = await pre();
+  const register = (host: string, apply = false) => run((o) => registerRecipient(db as unknown as WriteDb, CLIENT, host, apply, o));
+  const host = "meowsenger.alxnko.dev";
+  expect((await register("quiz-lc.alxnko.dev")).code).toBe(1);
+  expect((await register(host, true)).code).toBe(0);
+  await db.execute("UPDATE lifecycle_recipients SET events_uri = 'https://meowsenger.alxnko.dev/wrong'");
+  expect((await register(host)).code).toBe(1);
+  await db.execute("DELETE FROM lifecycle_recipients");
+  await db.execute({ sql: "INSERT INTO oauth_client_redirect_uris VALUES (?, 'https://other.test/cb')", args: [CLIENT] });
+  expect((await register(host)).code).toBe(1);
+  expect((await register(host, true)).code).toBe(1);
 });

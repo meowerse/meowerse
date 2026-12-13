@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "vitest";
 import { readFileSync } from "node:fs";
-import { makeWorld, statements, type World } from "../src/world";
+import { makeWorld, CID, statements, type World } from "../src/world";
 
 const ALICE = "acct_alice0000001";
 let w: World;
@@ -66,7 +66,7 @@ describe("H0 activation from the real files", () => {
     expect((await w.q("SELECT name FROM sqlite_master WHERE name IN ('account_revocations','rp_session_revocations','account_tombstones')")).length).toBe(3);
     // STOP CHECK 2: the PROBE body answers 200 as the Meowsenger client.
     const probe = await w.bridge("https://auth.test/lifecycle/subject-status", {
-      method: "POST", headers: { Authorization: "Basic " + btoa("mw_meowsenger:mws_harness_secret"), "Content-Type": "application/json" },
+      method: "POST", headers: { Authorization: "Basic " + btoa(CID + ":mws_harness_secret"), "Content-Type": "application/json" },
       body: JSON.stringify({ subs: ["acct_probe00001"], sessions: ["0".repeat(64)] }),
     });
     expect(probe.status).toBe(200);

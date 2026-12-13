@@ -90,7 +90,7 @@ test("RFC 8935 err code from a 400 body is kept (short code only); network and t
 });
 
 test("SSRF guard: a URI off the host allow-list, a non-https URI, or a disabled recipient is never fetched", async () => {
-  for (const [uri, expectErr] of [["https://evil.example/x", "uri_denied"], ["http://recv.example/x", "uri_denied"], ["not a url", "uri_denied"], [null, "uri_denied"]] as const) {
+  for (const [uri, expectErr] of [["https://meowsenger.alxnko.dev/wrong", "uri_denied"], ["https://quiz-lc.alxnko.dev/oidc/backchannel-logout", "uri_denied"], ["https://evil.example/x", "uri_denied"], ["http://recv.example/x", "uri_denied"], ["not a url", "uri_denied"], [null, "uri_denied"]] as const) {
     const s = await stack();
     await s.recipient({ logout: uri });
     receiver(s);
@@ -362,7 +362,7 @@ test("24 h alert fires once per group; escalation repeats daily while dead; fail
   await checkAlerts(lo.deps, lo.env as never);
   expect(lo.sent).toHaveLength(0);
   expect((await row(lo, x)).alerted_at).not.toBeNull();
-  expect(logs.join("\n")).toMatch(/lifecycle_alert undelivered logout mw_recv n=1 age_h=48/);
+  expect(logs.join("\n")).toContain(`lifecycle_alert undelivered logout ${RECIPIENT} n=1 age_h=48`);
 });
 
 test("alerts: at most 3 sends per run, the rest on the next run", async () => {
@@ -402,4 +402,14 @@ test("enqueueStmt: pure builder, kind picks the subscription column, guard is AN
   expect(g.args.at(-1)).toBe(1);
   expect(ISS).toBe("https://iss");
   expect(EVENTS_URI).toContain("security-events");
+});
+
+test("a client disabled after enqueue cannot receive even an already queued event", async () => {
+  const s = await stack();
+  await s.recipient();
+  const id = await seedRow(s);
+  await s.raw.execute({ sql: "UPDATE oauth_clients SET status = 'disabled' WHERE client_id = ?", args: [RECIPIENT] });
+  await drain(s);
+  expect(s.sent).toHaveLength(0);
+  expect(await row(s, id)).toMatchObject({ state: "pending", last_error: "no_recipient" });
 });

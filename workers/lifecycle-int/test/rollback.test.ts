@@ -43,7 +43,7 @@ test("H8 receiver off: erased stays refused, Auth keeps the event, disabled reci
   w.advance(10 * 60_000);
   const before = hits();
   await w.crons.authLifecycle();
-  expect(w.w.hosts.slice(before).filter((h) => h === "meowsenger.test")).toEqual([]);
+  expect(w.w.hosts.slice(before).filter((h) => h === "meowsenger.alxnko.dev")).toEqual([]);
   // ... but the restore and logout-report paths still answer for a disabled recipient.
   const dave = "acct_dave0000004";
   await w.account(dave, "dave", "dave-password-1");
@@ -61,5 +61,5 @@ test("H8 receiver off: erased stays refused, Auth keeps the event, disabled reci
   expect(w.rows("SELECT sub FROM erased_subjects ORDER BY sub").map((r) => r.sub)).toEqual([ALICE, BOB, CAROL]); // carol: the row this test seeded
   expect(await w.authed(bobSess)).toBe(false);
   expect(w.rows("SELECT done_at FROM lifecycle_jobs WHERE kind = 'purge'").every((j) => j.done_at !== null)).toBe(true);
-  expect(MW).toBe("https://meowsenger.test");
+  expect(MW).toBe("https://meowsenger.alxnko.dev");
 });

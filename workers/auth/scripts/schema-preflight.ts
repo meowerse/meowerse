@@ -15,13 +15,14 @@
  *                                     and (with DATABASE_URL) the Turso journal_pending count / oldest age. Fails on a placeholder id.
  *   ... --versions | --flags | --secrets   deployed versions, wrangler.jsonc flags on HEAD, Worker secret NAMES (no database needed)
  */
+import { eligibleClient, approvedEndpoints, serviceFor, services } from "../src/lifecycle-policy";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { createClient } from "@libsql/client";
 import { SCHEMA } from "../src/db";
 import { schemaDiff, schemaOf } from "../../../scripts/schema-diff";
 
-export const MEOWSENGER_CLIENT = "mw_3r2h7kHnfV_tOLGTTND4Yw";
+export const MEOWSENGER_CLIENT = services[0].id;
 const PROBE_SUB = "acct_probe00001";
 const PROBE_SESSION = "0".repeat(64);
 const root = new URL("../../../", import.meta.url).pathname;
@@ -196,11 +197,12 @@ export async function run(argv: string[], d: Deps): Promise<number> {
       if (JSON.stringify(diff) !== JSON.stringify(want)) fail(expect ? `schema_diff_unexpected expected=${want.join(",")}` : "schema_differs");
       if (!argv.includes("--deploy-check")) {
         const client = flagVal(argv, "--client") ?? MEOWSENGER_CLIENT;
-        const c = (await db.execute({ sql: "SELECT client_type, first_party, owner_account_id, deleted_at FROM oauth_clients WHERE client_id = ?", args: [client] })).rows[0];
-        const ok = !!c && c.client_type === "confidential" && Number(c.first_party) === 1 && c.owner_account_id === "acct_system" && c.deleted_at == null;
-        const rec = (await db.execute({ sql: "SELECT status FROM lifecycle_recipients WHERE client_id = ?", args: [client] }).catch(() => ({ rows: [] as Record<string, unknown>[] }))).rows[0];
+        const service = serviceFor(client);
+        const c = (await db.execute({ sql: `SELECT 1 FROM oauth_clients c WHERE c.client_id = ? AND ${eligibleClient}`, args: [client] })).rows[0];
+        const rec = (await db.execute({ sql: `SELECT r.status, ${approvedEndpoints} AS approved FROM lifecycle_recipients r WHERE r.client_id = ?`, args: [client] })).rows[0];
+        const ok = !!c && (!rec || Number(rec.approved) === 1);
         const hostsVar = wranglerVar(`${d.rootDir}workers/auth/wrangler.jsonc`, "LIFECYCLE_RECIPIENT_HOSTS") ?? "";
-        const hostOk = hostsVar.split(",").map((h) => h.trim()).includes("meowsenger.alxnko.dev");
+        const hostOk = !!service && hostsVar.split(",").map((h) => h.trim()).includes(service.host);
         out(`client=${ok ? "eligible" : "NOT_ELIGIBLE"} recipient=${rec ? String(rec.status) : "none"} recipient_hosts_ok=${hostOk}`);
         if (!ok || !hostOk) bad++;
       }

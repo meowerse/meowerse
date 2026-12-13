@@ -13,9 +13,10 @@ async function prod(opts: { client?: boolean; recipient?: string } = {}) {
   const raw = createClient({ url: ":memory:" });
   for (const s of [...SCHEMA, ...SEED]) await raw.execute(s);
   if (opts.client !== false) {
-    await raw.execute({ sql: "INSERT INTO oauth_clients (client_id, name, owner_account_id, client_type, allowed_scopes, first_party) VALUES (?, 'mw', 'acct_system', 'confidential', '[]', 1)", args: [MEOWSENGER_CLIENT] });
+    await raw.execute({ sql: "INSERT INTO oauth_clients (client_id, name, owner_account_id, client_type, allowed_scopes, first_party) VALUES (?, 'mw', 'acct_system', 'confidential', '[\"openid\",\"profile\",\"verified\"]', 0)", args: [MEOWSENGER_CLIENT] });
+    await raw.execute({ sql: "INSERT INTO oauth_client_redirect_uris VALUES (?, 'https://meowsenger.alxnko.dev/auth/callback')", args: [MEOWSENGER_CLIENT] });
   }
-  if (opts.recipient) await raw.execute({ sql: "INSERT INTO lifecycle_recipients (client_id, status, created_at) VALUES (?, ?, 1)", args: [MEOWSENGER_CLIENT, opts.recipient] });
+  if (opts.recipient) await raw.execute({ sql: "INSERT INTO lifecycle_recipients (client_id, status, created_at, logout_uri, events_uri) VALUES (?, ?, 1, 'https://meowsenger.alxnko.dev/oidc/backchannel-logout', 'https://meowsenger.alxnko.dev/oidc/security-events')", args: [MEOWSENGER_CLIENT, opts.recipient] });
   return raw;
 }
 async function exec(argv: string[], raw: Awaited<ReturnType<typeof prod>> | undefined, over: Partial<Deps> = {}) {
@@ -129,4 +130,19 @@ test("--flags matches HEAD wrangler.jsonc and fails on a flipped flag; --secrets
 
 test("no database configured is an error, not a silent pass", async () => {
   await expect(exec(["--deploy-check"], undefined)).rejects.toThrow(/preflight_no_db/);
+});
+
+test("Quiz registration and preflight pin its distinct app and receiver hosts", async () => {
+  const { registerRecipient } = await import("../scripts/apply-sql");
+  const raw = await prod({ client: false });
+  const id = "mw_1659b4776b90452887c1b7ee8992af02";
+  await raw.execute({ sql: `INSERT INTO oauth_clients (client_id, name, owner_account_id, client_type, allowed_scopes, first_party)
+    VALUES (?, 'quiz', 'acct_system', 'confidential', '["openid","offline_access"]', 0)`, args: [id] });
+  await raw.execute({ sql: "INSERT INTO oauth_client_redirect_uris VALUES (?, 'https://quiz.alxnko.dev/api/auth/callback')", args: [id] });
+  const db = raw as unknown as Parameters<typeof registerRecipient>[0];
+  expect(await registerRecipient(db, id, "quiz.alxnko.dev", true, () => {})).toBe(1);
+  expect(await registerRecipient(db, id, "quiz-lc.alxnko.dev", true, () => {})).toBe(0);
+  expect((await exec(["--client", id], raw)).code).toBe(0);
+  await raw.execute("UPDATE lifecycle_recipients SET events_uri = 'https://quiz.alxnko.dev/oidc/security-events'");
+  expect((await exec(["--client", id], raw)).code).toBe(1);
 });

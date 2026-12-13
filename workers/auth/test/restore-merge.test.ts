@@ -250,3 +250,44 @@ test("direction guard: swapped --source/--fork, a fork that took traffic after c
   for (let i = 0; i < 400; i++) await f2.fork.execute("INSERT INTO audit_log (event) VALUES ('password.change')");
   await expect(buildPlan(f2.s.raw, f2.fork, f2.R)).rejects.toThrow(/fork_newer_than_source/);
 });
+
+test("restore refuses legacy callbacks and retains the original pending purge exactly once on replay", async () => {
+  const { s, fork, R } = await twoDbs();
+  const now = T0 + 100;
+  await deleteAccount(s.db, X, undefined, await seedDeleteConfirmation(s.db, X, now), { now });
+  const pending = (await s.raw.execute("SELECT event_id FROM lifecycle_outbox WHERE kind = 'purge'")).rows;
+  expect(pending).toHaveLength(1);
+  const input = { source: s.raw, fork, since: R, ...labels };
+  const dry = await run(input);
+  const apply = { ...input, apply: true, countsFile: { source: "src", fork: "fork", since: R, counts: dry.counts } };
+  const setCallback = (uri: string) => fork.execute({ sql: "UPDATE oauth_client_redirect_uris SET redirect_uri = ? WHERE client_id = ?", args: [uri, RECIPIENT] });
+  await setCallback("https://meowsenger.alxnko.eu.org/auth/callback");
+  await expect(run(apply)).rejects.toThrow("restore_recipient_ineligible");
+  expect((await fork.execute({ sql: "SELECT 1 FROM accounts WHERE id = ?", args: [X] })).rows).toHaveLength(1);
+  await setCallback("https://meowsenger.alxnko.dev/auth/callback");
+  expect((await run(apply)).exitCode).toBe(0);
+  expect((await fork.execute("SELECT event_id FROM lifecycle_outbox WHERE kind = 'purge'")).rows).toEqual(pending);
+  await fork.execute("DELETE FROM lifecycle_outbox");
+  const again = await run(input);
+  expect(again.counts.lifecycle_outbox).toBe(1);
+  expect((await run({ ...apply, countsFile: { ...apply.countsFile, counts: again.counts } })).exitCode).toBe(0);
+  expect((await fork.execute("SELECT event_id FROM lifecycle_outbox WHERE kind = 'purge'")).rows).toEqual(pending);
+});
+
+test("restore preserves the source operator's requeue of an event marked dead at backup", async () => {
+  const { s, fork, R } = await twoDbs();
+  for (const db of [s.db, fork]) await db.execute({
+    sql: `INSERT INTO lifecycle_outbox (event_id, recipient, kind, sub, toe, state, attempts, next_attempt_at, deadline_at, created_at)
+          VALUES ('evt_test', ?, 'purge', ?, 10, 'dead', 20, 30, 40, 10)`,
+    args: [RECIPIENT, X],
+  });
+  await s.db.execute("UPDATE lifecycle_outbox SET state = 'pending', attempts = 0, next_attempt_at = 200, deadline_at = 900 WHERE event_id = 'evt_test'");
+  const input = { source: s.db, fork, since: R, ...labels };
+  const dry = await run(input);
+  expect(dry.counts.lifecycle_outbox).toBe(1);
+  expect((await run({ ...input, apply: true, countsFile: { source: "src", fork: "fork", since: R, counts: dry.counts } })).exitCode).toBe(0);
+  expect((await fork.execute("SELECT * FROM lifecycle_outbox WHERE event_id = 'evt_test'")).rows[0]).toMatchObject({
+    state: "pending", attempts: 0, next_attempt_at: 200, deadline_at: 900,
+  });
+  expect((await run(input)).counts.lifecycle_outbox).toBe(0);
+});

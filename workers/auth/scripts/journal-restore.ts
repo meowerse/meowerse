@@ -28,8 +28,9 @@ import { chmodSync, readFileSync, writeFileSync } from "node:fs";
 import { REVOCATION_RETENTION_S } from "@meowerse/auth-shared";
 import { createClient } from "@libsql/client";
 import { SCHEMA } from "../src/db";
+import { restoreRecipients } from "./restore-recipients";
 import { eraseAccountStatements } from "../src/accounts";
-import { checkpointStmt } from "../src/lifecycle";
+import { checkpointStmt, replayPurgeStmt } from "../src/lifecycle";
 import { JOURNAL_KINDS, openRecord, parseKeyRing, type SealedRecord } from "../src/journalCrypto";
 import type { DbClient } from "../src/types";
 
@@ -234,6 +235,7 @@ export async function journalOnlyRestore(i: JournalRestoreInput): Promise<Journa
 
   const plan: { key: keyof Counts | null; stmts: Stmt[] }[] = [];
   const f = i.fork;
+  const registrations = await restoreRecipients(f);
   for (const g of GLOBAL) {
     counts[g.key] = await count(f, g.count);
     plan.push({ key: null, stmts: [{ sql: g.stmt, args: [] }] });
@@ -257,7 +259,7 @@ export async function journalOnlyRestore(i: JournalRestoreInput): Promise<Journa
         counts.acct_deleted_replayed++;
         handled.add(a);
       } else {
-        plan.push({ key: "acct_deleted_tombstoned", stmts: [{ sql: "INSERT OR IGNORE INTO account_tombstones (account_id, deleted_at) VALUES (?, ?)", args: [a, r.at] }, checkpointStmt(a, r.at)] });
+        plan.push({ key: "acct_deleted_tombstoned", stmts: [{ sql: "INSERT OR IGNORE INTO account_tombstones (account_id, deleted_at) VALUES (?, ?)", args: [a, r.at] }, checkpointStmt(a, r.at), replayPurgeStmt(a, r.at)] });
         counts.acct_deleted_tombstoned++;
       }
     } else if (r.kind === "acct_revoked") {
@@ -315,6 +317,7 @@ export async function journalOnlyRestore(i: JournalRestoreInput): Promise<Journa
     // The exact deleteAccount batch (guards, tombstone, checkpoint, purge event, journal record), as restore-merge replays it.
     await f.batch(eraseAccountStatements(d.accountId, { ipTrunc: null, uaHash: null }, d.at, true, "account.delete_replayed"), "write");
   }
+  if (registrations !== await restoreRecipients(f)) throw new Error("restore_recipient_mismatch");
   await f.execute({ sql: "INSERT INTO audit_log (event) VALUES (?)", args: [incident ? "restore.journal_incident" : "restore.journal"] });
   return { counts, applied: true, incident, refused: proof.ok ? [] : proof.reasons, exitCode: 0, floorSeqRequired, reconcile };
 }
