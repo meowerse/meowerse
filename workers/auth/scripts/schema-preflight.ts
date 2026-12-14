@@ -62,7 +62,7 @@ export function wranglerVar(file: string, name: string): string | undefined {
 }
 
 const FLAGS: [string, string, string, string][] = [
-  ["auth", "workers/auth/wrangler.jsonc", "LIFECYCLE_EVENTS", "0"],
+  ["auth", "workers/auth/wrangler.jsonc", "LIFECYCLE_EVENTS", "1"],
   ["meowsenger", "workers/meowsenger/wrangler.jsonc", "LIFECYCLE_RECEIVER", "1"],
   ["meowsenger", "workers/meowsenger/wrangler.jsonc", "LIFECYCLE_RECONCILE", "0"],
   ["meowsenger", "workers/meowsenger/wrangler.jsonc", "LIFECYCLE_ORPHAN_CLEANUP", "0"],
