@@ -111,7 +111,7 @@ test("--flags matches HEAD wrangler.jsonc and fails on a flipped flag; --secrets
   expect((await exec(["--flags"], undefined)).code).toBe(0);
   const dir = mkdtempSync(join(tmpdir(), "flags-"));
   for (const w of ["auth", "meowsenger"]) mkdirSync(join(dir, "workers", w), { recursive: true });
-  writeFileSync(join(dir, "workers/auth/wrangler.jsonc"), '{ "vars": { "LIFECYCLE_EVENTS": "1" } }');
+  writeFileSync(join(dir, "workers/auth/wrangler.jsonc"), '{ "vars": { "LIFECYCLE_EVENTS": "0" } }');
   writeFileSync(join(dir, "workers/meowsenger/wrangler.jsonc"), `{
     // "LIFECYCLE_RECEIVER": "1"
     "env": { "dev": { "vars": { "LIFECYCLE_RECEIVER": "1" } } },
@@ -119,7 +119,7 @@ test("--flags matches HEAD wrangler.jsonc and fails on a flipped flag; --secrets
   }`);
   const bad = await exec(["--flags"], undefined, { rootDir: `${dir}/` });
   expect(bad.code).toBe(1);
-  expect(bad.text).toContain('auth.LIFECYCLE_EVENTS="1" DIFFERS');
+  expect(bad.text).toContain('auth.LIFECYCLE_EVENTS="0" DIFFERS');
   expect(bad.text).toContain('meowsenger.LIFECYCLE_RECEIVER="0" DIFFERS');
 
   const wrangler = (w: string, a: string[]) => a[0] === "secret"

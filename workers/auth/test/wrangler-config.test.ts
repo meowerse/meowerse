@@ -49,9 +49,9 @@ test("the shipped wrangler config enables account self-deletion (privacy/terms v
   expect(["1", "true"]).toContain(cfg.vars.ACCOUNT_DELETE_ENABLED);
 });
 
-test("lifecycle events ship OFF, with the 5-minute drain cron and the recipient host allow-list (flipping the flag is an owner decision)", () => {
+test("lifecycle events ship enabled for phase B2, with the 5-minute drain cron and the recipient host allow-list (flipping the flag is an owner decision)", () => {
   const cfg = parseJsonc(readFileSync(new URL("../wrangler.jsonc", import.meta.url), "utf8"));
-  expect(cfg.vars.LIFECYCLE_EVENTS).toBe("0");
+  expect(cfg.vars.LIFECYCLE_EVENTS).toBe("1");
   expect(cfg.vars.LIFECYCLE_RECIPIENT_HOSTS).toBe("meowsenger.alxnko.dev,quiz-lc.alxnko.dev");
   expect(cfg.triggers.crons).toEqual(["17 3 * * *", "*/5 * * * *"]);
 });
