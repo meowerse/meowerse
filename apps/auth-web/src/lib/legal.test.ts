@@ -64,6 +64,8 @@ describe("shared privacy page copy", () => {
       "up to 15 minutes at services that check them offline",
       "Meowsenger sessions can stay valid for up to 7 days",
       "Account deletion sends a cleanup request to MeowQuiz and Meowsenger",
+      "400 days", "30-day retention period", "erasure record for 90 days", "permanent account ID marker",
+      "removes your reactions", "replaces your sender ID", "Chats with no remaining members are erased",
       "Delete your data in each service first",
       "username may be released to a new owner",
       "account.delete_stepup_fail",
@@ -76,6 +78,8 @@ describe("shared privacy page copy", () => {
   it("distinguishes device copies, text sync and conditional Arena recovery", () => {
     expect(APP_KINDS.find((row) => row.who.includes("quiz.alxnko.dev"))?.gets).toContain("openid and offline_access");
     for (const fact of ["Cloudflare D1", "Arena, when available", "nicknames, answers, timing and scores", "48 hours after creation", "at most 10 minutes", "exported copies"]) expect(privacy).toContain(fact);
+    for (const fact of ["nickname by default", "hashed rate-limit key", "Authorized host devices can see individual answers and timing. The audience cannot.", "Optional history stays on the host’s device", "unrelated third parties"]) expect(privacy).toContain(fact);
+    expect(terms).toContain("When Arena is available");
     expect(privacy).not.toContain("we keep no quizzes");
   });
   it("recovery codes are no longer offered as a feature; the honest no-recovery statement is present", () => {
