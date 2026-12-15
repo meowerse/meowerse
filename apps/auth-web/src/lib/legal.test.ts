@@ -39,7 +39,7 @@ describe("shared privacy page copy", () => {
     expect(rendered).not.toMatch(/Google Analytics/i);
   });
   it("carries the version, the retention rules and the deletion text with its KEEP IN SYNC marker", () => {
-    expect(POLICY_VERSION).toBe("v6, 2026-12-08");
+    expect(POLICY_VERSION).toBe("v7, 2026-12-15");
     expect(privacy).toContain("365 days");
     expect(privacy).toContain("30 days after they expire");
     expect(privacy).toContain("KEEP IN SYNC");
@@ -63,15 +63,20 @@ describe("shared privacy page copy", () => {
       "Turso point-in-time, 1 day",
       "up to 15 minutes at services that check them offline",
       "Meowsenger sessions can stay valid for up to 7 days",
-      "does NOT delete anything in the services you signed in to with it",
+      "Account deletion sends a cleanup request to MeowQuiz and Meowsenger",
       "Delete your data in each service first",
       "username may be released to a new owner",
       "account.delete_stepup_fail",
     ]) expect(privacy, t).toContain(t);
     expect(privacy).toMatch(/<code[^>]*>account\.delete<\/code>/);
     expect(terms).toContain("delete your meowerse account yourself");
-    expect(terms).toContain("does not delete your data or messages in the services you signed in to with it");
+    expect(terms).toContain("requests cleanup in MeowQuiz and Meowsenger");
     expect(`${privacy}${terms}`).not.toMatch(/meowverse/i);
+  });
+  it("distinguishes device copies, text sync and conditional Arena recovery", () => {
+    expect(APP_KINDS.find((row) => row.who.includes("quiz.alxnko.dev"))?.gets).toContain("openid and offline_access");
+    for (const fact of ["Cloudflare D1", "Arena, when available", "nicknames, answers, timing and scores", "48 hours after creation", "at most 10 minutes", "exported copies"]) expect(privacy).toContain(fact);
+    expect(privacy).not.toContain("we keep no quizzes");
   });
   it("recovery codes are no longer offered as a feature; the honest no-recovery statement is present", () => {
     const about = page("about.astro");

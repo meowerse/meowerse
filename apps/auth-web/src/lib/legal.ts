@@ -4,7 +4,7 @@
 // plugins/faststats/config.properties submitErrors=false (NexusCore 2.1.8 decompiled for the payload); AuthMe
 // sessions.enabled=false; cron "17 4 * * * mc-log-retention --apply" (source: minicraft/go-live/mc-log-retention)
 // deletes rotated logs older than 30 days and trims plugins/AuthMe/authme.log to its last 30 days.
-export const POLICY_VERSION = "v6, 2026-12-08";
+export const POLICY_VERSION = "v7, 2026-12-15";
 
 export const CONTACTS = {
   privacy: "privacy@alxnko.dev",
@@ -57,6 +57,7 @@ export const APP_KINDS: readonly AppKind[] = [
   { kind: "Infrastructure providers", who: "Cloudflare, Turso, Hetzner and the others in the table above", consent: "not apps: they run the service for us", gets: "only what the table above lists", control: "see the table" },
   { kind: "First-party apps (ours)", who: "none today. The service supports marking our own apps first-party (only we can, in the database, never through the public app registration), but no app is marked that way, so Meowsenger and our other apps ask for your approval like any other app", consent: "a first-party app would be authorized silently, with no consent screen; we will update this policy before marking any app first-party", gets: "the scopes the app is registered for", control: "revoke on your account page, or sign out" },
   { kind: "Our own apps", who: "Meowsenger (meowsenger.alxnko.dev), run by us", consent: "you see the consent screen and approve it, like a third-party app", gets: "openid, profile and verified only (it does not ask for offline access, so it gets no refresh token)", control: "revoke on your account page at any time" },
+  { kind: "Our own apps · MeowQuiz", who: "MeowQuiz (quiz.alxnko.dev), run by us", consent: "approve the requested access on the consent screen", gets: "openid and offline_access for your account ID and a refresh token", control: "sign out in MeowQuiz or revoke access on your account page" },
   { kind: "Third-party apps (anyone else)", who: "apps run by other people. Anyone with a meowerse account can register an app, and we do not review apps", consent: "you see a consent screen listing what the app asks for. Only approve apps you trust", gets: "only the scopes you approved", control: "revoke on your account page at any time. These apps are independent controllers: what they do with data after you approve is governed by their own privacy policy, not this one" },
 ];
 

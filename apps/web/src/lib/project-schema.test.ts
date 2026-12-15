@@ -14,9 +14,9 @@ describe("project content (B11, B13)", () => {
     const r = projectSchema.safeParse(load(f));
     expect(r.success ? [] : r.error.issues).toEqual([]);
   });
-  it("orders are 1..7 without gaps, and only auth and meowsenger are live services", () => {
+  it("orders are 1..7 without gaps, and the service list includes connected MeowQuiz", () => {
     expect(files.map((f) => load(f).order).sort()).toEqual([1, 2, 3, 4, 5, 6, 7]);
-    expect(files.filter((f) => load(f).service).map((f) => f.replace(/\.json$/, "")).sort()).toEqual(["auth", "meowsenger"]);
+    expect(files.filter((f) => load(f).service).map((f) => f.replace(/\.json$/, "")).sort()).toEqual(["auth", "meowquiz", "meowsenger"]);
   });
   it.each(files)("%s states public facts only", (f) => expect(publicFactProblems(f.replace(/\.json$/, ""), load(f))).toEqual([]));
   it("the guard catches network details anywhere and a real name on the alxnko.dev page", () => {
