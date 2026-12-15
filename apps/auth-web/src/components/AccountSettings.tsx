@@ -2,13 +2,9 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Button, Field, Card, Badge, Alert, ConfirmDialog, useToast, Skeleton, StatusLine, clearSessionCache } from "@meowerse/ui";
 import { getAccount, postAccountPassword, postRevokeAll, getGrants, revokeGrant, unlinkTelegram, deleteAccount, startAccountDelete, wantsDeleteReauth, type AccountInfo, type Grant } from "../lib/authApi";
 
-/**
- * What auth deletion does NOT do to the services you signed in to with meowerse (Meowsenger and any other app): nothing
- * links them, each keeps its own copy keyed by the old account id. Shown in the danger zone and in the confirm dialog.
- * Keep in sync with privacy.astro.
- */
+// Shared by the danger zone and final confirmation. Keep in sync with privacy.astro.
 export const CONNECTED_SERVICES_NOTICE =
-  "this does not delete anything in the services you signed in to with meowerse (meowsenger or any other app): what you created there, like messages you sent, stays, and your profile, memberships and notification subscriptions there stay until you delete them in that service (in meowsenger: settings → danger zone → delete my meowsenger data). do that first: once your meowerse account is deleted you can't sign back in to those services to remove them. even then, content you already shared, like messages you sent, is not deleted.";
+  "we ask MeowQuiz to delete your private cloud quizzes and connected rooms, and Meowsenger to remove your profile, sessions and memberships. cleanup can take time. messages you sent, device copies and data held by independent apps can remain. save what you need and manage those apps before deleting your account.";
 
 const ROW_H = 36; // the small buttons set a row's height; skeletons and one-line states reserve the same
 

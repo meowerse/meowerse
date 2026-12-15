@@ -74,16 +74,16 @@ describe("AccountSettings", () => {
     expect(screen.getByText(/handled on request for now/)).not.toBeNull();
   });
 
-  it("the delete UI says explicitly that Meowsenger messages and data are NOT deleted, and to delete them first", async () => {
+  it("the delete UI distinguishes delayed cleanup from retained messages and device copies", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => String(url).endsWith("/grants") ? json({ grants: [] }) : json({ ...ACCOUNT, deleteEnabled: true }));
     page();
     await screen.findByText("alxnko");
     const notice = screen.getByTestId("delete-services-notice").textContent ?? "";
     expect(notice).toBe(CONNECTED_SERVICES_NOTICE);
-    expect(CONNECTED_SERVICES_NOTICE).toMatch(/does not delete anything in the services you signed in to with meowerse/);
-    expect(CONNECTED_SERVICES_NOTICE).toMatch(/like messages you sent, stays/);
-    expect(CONNECTED_SERVICES_NOTICE).toMatch(/do that first/);
-    expect(CONNECTED_SERVICES_NOTICE).toMatch(/content you already shared, like messages you sent, is not deleted/);
+    for (const phrase of ["MeowQuiz", "private cloud quizzes", "connected rooms", "Meowsenger", "profile", "can take time", "messages you sent", "device copies", "independent apps"]) {
+      expect(notice).toContain(phrase);
+    }
+    expect(notice).not.toContain("does not delete anything");
     expect(CONNECTED_SERVICES_NOTICE).not.toMatch(/meowverse/i);
     // The confirm dialog repeats it (the last thing read before confirming).
     fireEvent.click(screen.getByRole("button", { name: "delete account" }));
