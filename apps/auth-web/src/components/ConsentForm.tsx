@@ -37,6 +37,7 @@ export default function ConsentForm({ base }: { base: string }) {
     try {
       const res = await postConsent(base, decision, pending.csrf, decision === "allow" ? selected : undefined);
       if (res.redirect) window.location.href = res.redirect;
+      else if (res.error === "no_session" || res.error === "login_required") setError("no_session");
       else setError(res.error ?? "could not complete the request.");
     } catch { setError("network"); }
     setBusy(false);

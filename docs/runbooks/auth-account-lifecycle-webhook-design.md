@@ -1,6 +1,13 @@
-# Design note: auth -> meowsenger "account deleted" webhook (NOT implemented)
+# Design note: auth -> meowsenger "account deleted" webhook (implemented via lifecycle)
 
-Status: proposal for owner decision. No code was written for it (audit finding I5, auth side).
+> **Historical status:** this early proposal is superseded by the account-lifecycle implementation
+> (Auth `LIFECYCLE_EVENTS`, signed OIDC back-channel logout / RFC 8417 security events, Meowsenger
+> `LIFECYCLE_RECEIVER`, encrypted security journal). Current mechanics, flags, alerts and restore procedures are in
+> [lifecycle-events.md](lifecycle-events.md), [lifecycle-activation.md](lifecycle-activation.md),
+> [security-journal.md](security-journal.md) and [account-deletion-requests.md](account-deletion-requests.md).
+> The proposal below is kept for decision history only; do not implement its ad-hoc endpoint or outbox.
+
+Original status: proposal for owner decision (audit finding I5, auth side).
 
 ## Problem
 `deleteAccount` in `workers/auth` erases the auth-side account (sessions, tokens, consents, links). Meowsenger keeps

@@ -74,7 +74,7 @@ gains `journal_pending,idx_journal_pending_at` and A1 also applies `schema-journ
 
 | # | Who | Action |
 |---|---|---|
-| J1 | OWNER | `bunx wrangler d1 create meowerse-auth-journal`; `bunx wrangler d1 execute meowerse-auth-journal --remote --file workers/auth/journal-d1.sql`; put the `database_id` into `workers/auth/wrangler.jsonc` in a PR (the shipped value is a placeholder; nothing is created or applied by the build). |
+| J1 | OWNER | `bunx wrangler d1 create meowerse-auth-journal`; `bunx wrangler d1 execute meowerse-auth-journal --remote --file workers/auth/journal-d1.sql`; put the `database_id` into `workers/auth/wrangler.jsonc` in a PR (shipped config already carries the real id `147d9f84-ffec-4f43-ac57-e0fdadb8e322`, done in J1; preflight rejects a placeholder `00000000-...`; nothing is created or applied by the build). |
 | J2 | OWNER | Generate the key offline (`printf 'k1:%s\n' "$(openssl rand -base64 32 \| tr '+/' '-_' \| tr -d '=')"`), store it in the password manager FIRST, then `(cd workers/auth && bunx wrangler secret put JOURNAL_KEY)`. Never in `.env` or the repo. |
 | J3 | OWNER | `bun workers/auth/scripts/apply-sql.ts workers/auth/schema-journal.sql`; then `schema-preflight.ts` must report `schema_diff=none`. |
 | J4 | OWNER | Orchestrator merges C4; OWNER deploys Auth from a clean fresh master (`deploy-auth.sh`). |
