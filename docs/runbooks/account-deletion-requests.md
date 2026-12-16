@@ -1,12 +1,22 @@
 # Account deletion requests
 
-> **Note (removed 2026-11-26):** recovery codes were removed from meowerse auth (phase 1: no codes are issued or shown, the regenerate endpoint answers 410, the `RecoveryCodes` UI component is gone). Mentions below are historical. The `recovery_codes` table and its erase-on-account-deletion statement remain until the owner-approved phase 2.
+> **Note (removed 2026-11-26):** recovery codes were removed from meowerse auth (phase 1: no codes are issued or shown, the regenerate endpoint answers 410, the `RecoveryCodes` UI component is gone). The `recovery_codes` table and its erase-on-account-deletion statement remain until the owner-approved phase 2.
 
-**Status (2026-10-31): self-service deletion is LIVE.** `ACCOUNT_DELETE_ENABLED` is `"1"` in
-`workers/auth/wrangler.jsonc` (a config test fails CI if it drifts) and the `account_delete_confirmations` table exists in
-production. Users delete their own account from account settings (`POST /api/account/delete`) after server-verified fresh
-authentication (a login within 5 minutes, or the current password / Telegram) and a single-use, account- and session-bound,
-5-minute confirmation consumed atomically in the delete batch. The privacy policy (v4) and terms describe this.
+**Status: self-service deletion is LIVE.** `ACCOUNT_DELETE_ENABLED` is `"1"` in `workers/auth/wrangler.jsonc`
+(a config test fails CI if it drifts) and the `account_delete_confirmations` table exists in production.
+Users delete their own account from account settings (`POST /api/account/delete`) after server-verified fresh
+authentication (a login within 5 minutes, or the current password / Telegram) and a single-use, account- and
+session-bound, 5-minute confirmation consumed atomically in the delete batch. The privacy policy and terms
+(currently `v7, 2026-12-15`) describe this.
+
+**Downstream cleanup (lifecycle):** Auth queues a signed `account-purged` event to verified lifecycle recipients
+in the same write transaction as the deletion (`LIFECYCLE_EVENTS="1"` shipped; Meowsenger `LIFECYCLE_RECEIVER="1"`
+shipped). Meowsenger erases the user's profile, sessions, memberships, join requests and push subscriptions, erases
+the sender in surviving chats (per-chat random label, reactions and send-dedupe rows removed), and wipes rooms with
+no remaining members (including the Durable Object log). Delivery retries for up to 7 days while a receiver is
+offline; reconciliation and the restore gate cover backfills and restores. Live production acceptance evidence is
+tracked in [ecosystem-identity-status.md](ecosystem-identity-status.md); do not treat a local test as proof that the
+production cleanup finished for a specific account.
 
 **This page is the manual path for people who cannot sign in.** No irreversible deletion is performed from an email
 request, and there is no approved manual deletion procedure: do not run deletion SQL by hand against production. The earlier
@@ -24,8 +34,10 @@ acknowledgment below is drafted either way.
    - we received the request;
    - deletion is self-service: from inside their account settings, after they sign in again and confirm (if they cannot
      sign in, we cannot restore access or delete anything from an email: there is no recovery path);
-   - they should delete their data in each service they signed in to with meowerse first (e.g. Meowsenger settings,
-     danger zone), because deletion of the meowerse account does not delete it and they cannot sign in afterwards;
+   - they should delete their data in each service they signed in to with meowerse first and keep local copies they
+     need. Account deletion now requests cleanup in Meowsenger and other registered recipients, but cleanup can
+     take time while a service is offline, and messages already sent, device copies, downloads and data held by
+     independent apps can remain;
    - never send recovery codes, passwords or Telegram login codes by email; we will never ask for them.
 2. Record the request in the private tracker: date received, the username they gave (if any), the services they
    mention, and status `received`. Do not look up or copy any other account data into the tracker.
@@ -38,17 +50,28 @@ deletion request.
 ## What deletion covers (reference, not a procedure)
 Auth deletion (`deleteAccount` in `workers/auth/src/accounts.ts`, one write transaction) refuses while the account
 owns any **active** OAuth app (409 `owns_active_clients`); those apps must be deleted in the developer dashboard
-first, they are never silently removed. Once allowed, it removes the meowerse account: login methods, sessions, recovery codes, consents, tokens and codes, management tokens, login tickets,
-and apps the account had already deleted (with every user's codes, tokens and consents for them).
+first, they are never silently removed. Once allowed, it removes the meowerse account: login methods, sessions, legacy
+recovery-code rows, consents, tokens and codes, management tokens, login tickets, and apps the account had already
+deleted (with every user's codes, tokens and consents for them). It also writes the tombstone, revocation checkpoint
+and encrypted security journal record in the same batch.
 
-Meowsenger data is separate: the user deletes it from Meowsenger settings → danger zone, which removes their
-profile, sessions, memberships, join requests, push subscriptions and groups they solely own.
+Meowsenger data is cleaned by its own settings → danger zone (local path) or by the downstream purge event (account
+deletion path). The account path additionally removes reactions and send-dedupe rows and replaces the sender ID in
+each surviving room with a per-room random label; the local path leaves sent messages under the user's ID. Both paths
+remove the profile, sessions, memberships, join requests and push subscriptions, and rooms with no remaining members
+are erased. Full details: [lifecycle-events.md](lifecycle-events.md).
 
-What remains after both:
-- Messages they sent in Meowsenger chats (stored in each chat under their old id), their emoji reactions, and
-  `chats.created_by` on chats that still exist.
-- Security audit entries for the account (`account.delete`, `account.delete_stepup_fail`, others), removed after 365 days; the re-confirmation rate-limit counter (about 7 days).
-- Access tokens already issued (up to 15 minutes at offline-checking services) and Meowsenger sessions (up to 7 days); the Meowsenger username may be released to a new owner.
-- Database backups until their retention window expires.
+What remains after account deletion and successful downstream cleanup:
+- Bodies of messages already sent in surviving chats, under the per-room erased-sender label; `chats.created_by`
+  becomes `deleted`. Rooms with no remaining members are erased, including their Durable Object logs. Local copies,
+  exports and independent apps can keep their own copies.
+- Security audit entries for the account (`account.delete`, `account.delete_stepup_fail`, others), removed after 365 days
+  (IP and User-Agent hash minimised after 30 days); the re-confirmation rate-limit counter (about 7 days).
+- Access tokens already issued (up to 15 minutes at offline-checking services) and, while cleanup is pending or a
+  session survives a restore, Meowsenger sessions up to 7 days; the Meowsenger username may be released to a new owner.
+- Database backups until their retention window expires (Turso 1 day; Meowsenger D1 Time Travel 7 days; Durable Objects
+  up to 30 days).
+- Auth tombstones for 400 days, revocation checkpoints for 8 days, and encrypted journal records for 30 days (erasure
+  and restore-protection records, identifiers only); Meowsenger `erased_subjects` for 90 days.
 
 Do not describe a deletion as complete erasure while these remain.

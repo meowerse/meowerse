@@ -19,8 +19,9 @@ merely "recent" is NOT authoritative. Code: `workers/auth/src/journal*.ts`, rest
 ## Provisioning (Phase J in `lifecycle-activation.md`) - all [OWNER]
 
 1. `bunx wrangler d1 create meowerse-auth-journal`, then `bunx wrangler d1 execute meowerse-auth-journal --remote --file workers/auth/journal-d1.sql`.
-   Put the printed `database_id` into `workers/auth/wrangler.jsonc` (`d1_databases[0].database_id`, currently the placeholder
-   `00000000-...`) in a PR. `preflight-auth.sh` refuses to deploy while the placeholder is there. Check the current Cloudflare docs for the Free-plan D1
+   Put the printed `database_id` into `workers/auth/wrangler.jsonc` (`d1_databases[0].database_id`) in a PR. The
+   shipped config already carries the real id (`147d9f84-ffec-4f43-ac57-e0fdadb8e322`; done in J1). `preflight-auth.sh`
+   refuses to deploy while the placeholder `00000000-...` is there. Check the current Cloudflare docs for the Free-plan D1
    database-count limit and the Time Travel window before creating it (not verified by the build; see PR body).
 2. Generate the key OFFLINE: `printf 'k1:%s\n' "$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')"`. Store it in the owner's password manager FIRST, then
    `(cd workers/auth && bunx wrangler secret put JOURNAL_KEY)` and paste it. Never `.env`, never the repo, never a chat.

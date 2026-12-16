@@ -1,7 +1,8 @@
 # Lifecycle events (Auth outbox) — operator runbook
 
 Auth tells registered relying parties when sessions end (OIDC back-channel logout) and when an account is deleted
-(RISC account-purged). Everything is behind `LIFECYCLE_EVENTS` (wrangler var, default `"0"`). Spec:
+(RISC account-purged). Everything is behind `LIFECYCLE_EVENTS`. **Shipped value is `"1"`** (enabled after the
+owner-approved phase B2 deploy; the historical default was `"0"`, and the flag is still the rollback switch). Spec:
 `meowverse-design/2026-11-26-wp3-account-lifecycle-spec.md`.
 
 **Taking this to production (ordered phases, STOP checks, rollback, owner/agent split): [lifecycle-activation.md](lifecycle-activation.md).**
@@ -172,7 +173,7 @@ run whatever `LIFECYCLE_RECEIVER` says. Only ingestion, the job runner and the h
 
 | Flag (`workers/meowsenger/wrangler.jsonc`) | Values | Effect |
 |---|---|---|
-| `LIFECYCLE_RECEIVER` | `"0"` (default) / `"1"` | `"1"`: serve `/oidc/backchannel-logout` + `/oidc/security-events` (else 404), run the job runner, close sockets after a local logout, send the hourly health ping. **Never lifts enforcement.** |
+| `LIFECYCLE_RECEIVER` | `"0"` / `"1"` (shipped `"1"`) | `"1"`: serve `/oidc/backchannel-logout` + `/oidc/security-events` (else 404), run the job runner, close sockets after a local logout, send the hourly health ping. **Never lifts enforcement.** |
 | `LIFECYCLE_RECONCILE` | `"0"` / `"dry"` / `"1"` | hourly gone scan of 100 users against Auth `/lifecycle/subject-status` (needs only this flag). `dry` logs counts only. `"1"` purges accounts Auth reports gone (**including every account deleted before this feature: a one-time, irreversible mass purge; review the `dry` counts first**). The restore gate never content-purges those. |
 | `LIFECYCLE_ORPHAN_CLEANUP` | `"0"` / `"dry"` / `"1"` | DESTRUCTIVE, separate slice: after a purge finishes, visit every room and tombstone the sub's messages in rooms it left earlier. `dry` counts rows only |
 | `LIFECYCLE_RESTORE_GATE` | `""` (default) / `rg_<yyyymmddhhmm>` | restore gate (below). Use a FRESH id per restore. |
