@@ -39,7 +39,7 @@ describe("shared privacy page copy", () => {
     expect(rendered).not.toMatch(/Google Analytics/i);
   });
   it("carries the version, the retention rules and the deletion text with its KEEP IN SYNC marker", () => {
-    expect(POLICY_VERSION).toBe("v7, 2026-12-15");
+    expect(POLICY_VERSION).toBe("v8, 2026-12-16");
     expect(privacy).toContain("365 days");
     expect(privacy).toContain("30 days after they expire");
     expect(privacy).toContain("KEEP IN SYNC");
@@ -81,6 +81,42 @@ describe("shared privacy page copy", () => {
     for (const fact of ["nickname by default", "hashed rate-limit key", "Authorized host devices can see individual answers and timing. The audience cannot.", "Optional history stays on the host’s device", "unrelated third parties"]) expect(privacy).toContain(fact);
     expect(terms).toContain("When Arena is available");
     expect(privacy).not.toContain("we keep no quizzes");
+  });
+  it("discloses public text library publishing, discovery, moderation and retention", () => {
+    for (const fact of [
+      "Public text library",
+      "optional author credit",
+      "shortened to 160 characters in lists",
+      "account ID is stored with the listing but is not shown publicly",
+      "publishers see their own listing's status and reason",
+      "Discover and search, which match title, theme names and description",
+      "unlisted listings are reachable only by direct link",
+      "Anyone can preview a listing and, without an account, play or download the full text quiz, including its answers",
+      "Host notes are removed when you publish",
+      "Images are not published",
+      "no public image is stored or served",
+      "Cloudflare D1 only, with no R2 storage",
+      "weighted reports reach 100",
+      "moderators and operators",
+      "publisher ban lasts up to a year",
+      "cached for up to 60 seconds",
+      "30 days after an open report or appeal closes",
+      "admin evidence hold keeps text for 90 days",
+      "tombstone with no quiz text, credit or account ID is kept for 90 days",
+      "hash-only content fingerprint with no text or account ID for 2 years",
+      "Closed reports are kept for 90 days",
+      "moderator action records for 365 days",
+      "keyed HMAC of your IP address (IPv4 address or IPv6 /64)",
+      "current and previous UTC day",
+      "Cloudflare D1 point-in-time backups",
+      "7 days on the Free plan; 30 days on a paid plan",
+      "public listings are unlinked and unserved at once",
+    ]) expect(privacy, fact).toContain(fact);
+    expect(privacy).not.toMatch(/private library only/i);
+    expect(terms).toContain("publish them to the public library");
+    expect(terms).toContain("You own the quizzes you publish");
+    expect(terms).toContain("Published text, including its answers, can be played, downloaded and copied");
+    expect(terms).toContain("host notes stay private and images cannot be published");
   });
   it("recovery codes are no longer offered as a feature; the honest no-recovery statement is present", () => {
     const about = page("about.astro");

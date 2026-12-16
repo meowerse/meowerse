@@ -2,19 +2,19 @@
   "name": "meowquiz",
   "order": 7,
   "service": true,
-  "summary": "Run a team quiz offline or sign in to sync text quizzes and host a connected Board.",
+  "summary": "Run a team quiz offline, sign in to sync and publish text quizzes, and host a connected Board.",
   "what": [
     "Write questions and play in English or Russian.",
     "Play on one device without an account, or add a second screen and a phone operator.",
-    "Sign in with Meowerse to keep text quizzes in your private library. Images stay local."
+    "Sign in with Meowerse to keep text quizzes in your cloud library and publish them to the public library. Images stay local and cannot be published."
   ],
   "how": [
     "The browser or desktop app keeps local quizzes and saved games on your device.",
     "A service worker caches the app for offline play.",
-    "Cloudflare Workers run connected rooms and the private library. Cloudflare D1 stores synced quizzes."
+    "Cloudflare Workers run connected rooms, the cloud library and the public text library. Cloudflare D1 stores synced and published quizzes."
   ],
   "diagram": {
-    "label": "Choose local play or sign in for cloud sync and connected games.",
+    "label": "Choose local play or sign in for cloud sync, public quizzes and connected games.",
     "steps": [
       {
         "title": "your device",
@@ -26,7 +26,7 @@
       },
       {
         "title": "connected play",
-        "note": "private library and live rooms"
+        "note": "cloud library, public text library and live rooms"
       }
     ]
   },

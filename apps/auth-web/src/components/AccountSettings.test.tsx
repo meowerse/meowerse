@@ -80,7 +80,7 @@ describe("AccountSettings", () => {
     await screen.findByText("alxnko");
     const notice = screen.getByTestId("delete-services-notice").textContent ?? "";
     expect(notice).toBe(CONNECTED_SERVICES_NOTICE);
-    for (const phrase of ["MeowQuiz", "private cloud quizzes", "connected rooms", "Meowsenger", "profile", "can take time", "messages you sent", "device copies", "independent apps"]) {
+    for (const phrase of ["MeowQuiz", "cloud quizzes", "public library listings", "connected rooms", "Meowsenger", "profile", "can take time", "messages you sent", "device copies", "independent apps"]) {
       expect(notice).toContain(phrase);
     }
     expect(notice).not.toContain("does not delete anything");

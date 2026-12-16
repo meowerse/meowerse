@@ -8,14 +8,16 @@ import Index from "../pages/index.astro";
 import NotFound from "../pages/404.astro";
 import About from "../pages/about.astro";
 import Privacy from "../pages/privacy.astro";
+import Terms from "../pages/terms.astro";
 import Docs from "../pages/docs.astro";
 import Login from "../pages/login.astro";
 import Developers from "../pages/developers.astro";
 import DevMarketing from "../components/DevMarketing";
 import { isPrefetchable } from "./prefetch";
+import { POLICY_VERSION } from "./legal";
 
 // Renders the REAL pages (Layout + AppHeader + Footer) with Astro's Container API, so this needs no dist/.
-const pages = { "/": Index, "/404": NotFound, "/about/": About, "/privacy/": Privacy, "/docs/": Docs, "/login/": Login, "/developers/": Developers };
+const pages = { "/": Index, "/404": NotFound, "/about/": About, "/privacy/": Privacy, "/terms/": Terms, "/docs/": Docs, "/login/": Login, "/developers/": Developers };
 const html: Record<string, string> = {};
 
 beforeAll(async () => {
@@ -55,6 +57,13 @@ describe("rendered pages: data-astro-prefetch", () => {
 
   it("the 404 back-home link carries it", () => {
     expect(html["/404"]).toMatch(/<a href="\/" data-astro-prefetch="hover">back home<\/a>/);
+  });
+
+  it("renders the policy version and public library copy on privacy and terms", () => {
+    expect(html["/privacy/"]).toContain(`Version ${POLICY_VERSION}`);
+    expect(html["/privacy/"]).toContain("Public text library");
+    expect(html["/terms/"]).toContain(`Version ${POLICY_VERSION}`);
+    expect(html["/terms/"]).toContain("publish them to the public library");
   });
 
   it("DevMarketing: /docs is marked, /login is not", async () => {

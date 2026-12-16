@@ -7,7 +7,7 @@
 Users delete their own account from account settings (`POST /api/account/delete`) after server-verified fresh
 authentication (a login within 5 minutes, or the current password / Telegram) and a single-use, account- and
 session-bound, 5-minute confirmation consumed atomically in the delete batch. The privacy policy and terms
-(currently `v7, 2026-12-15`) describe this.
+(currently `v8, 2026-12-16`) describe this.
 
 **Downstream cleanup (lifecycle):** Auth queues a signed `account-purged` event to verified lifecycle recipients
 in the same write transaction as the deletion (`LIFECYCLE_EVENTS="1"` shipped; Meowsenger `LIFECYCLE_RECEIVER="1"`
@@ -78,9 +78,15 @@ What remains after account deletion and successful downstream cleanup:
   (IP and User-Agent hash minimised after 30 days); the re-confirmation rate-limit counter (about 7 days).
 - Access tokens already issued (up to 15 minutes at offline-checking services) and, while cleanup is pending or a
   session survives a restore, Meowsenger sessions up to 7 days; the Meowsenger username may be released to a new owner.
-- Database backups until their retention window expires (Turso 1 day; Meowsenger D1 Time Travel 7 days; Durable Objects
-  up to 30 days).
+- Database backups until their retention window expires (Turso 1 day; MeowQuiz D1 Time Travel 7 days on the Free plan or
+  30 days paid; Meowsenger D1 Time Travel 7 days; Durable Objects up to 30 days).
 - Auth tombstones for 400 days, revocation checkpoints for 8 days, and encrypted journal records for 30 days (erasure
-  and restore-protection records, identifiers only); Meowsenger `erased_subjects` for 90 days.
+  and restore-protection records, identifiers only); Meowsenger `erased_subjects` for 90 days; MeowQuiz permanent keyed
+  `erased_subjects` markers (no raw account ID).
+- MeowQuiz public library: listings are unlinked and unserved at once and their text is deleted by the hourly cleanup
+  (a held moderation case stays unlinked until its hold ends); reports and usage keyed to the account are deleted at
+  once, moderator-log actor IDs become `erased`, and a hash-only takedown fingerprint (no text or account ID) can remain
+  for 2 years; moderator denylist fingerprints do not expire automatically. Already-purged `gone` tombstones (no text,
+  credit or account ID) can remain up to 90 days.
 
 Do not describe a deletion as complete erasure while these remain.
