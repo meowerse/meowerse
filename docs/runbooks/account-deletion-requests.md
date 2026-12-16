@@ -56,15 +56,24 @@ deleted (with every user's codes, tokens and consents for them). It also writes 
 and encrypted security journal record in the same batch.
 
 Meowsenger data is cleaned by its own settings → danger zone (local path) or by the downstream purge event (account
-deletion path). The account path additionally removes reactions and send-dedupe rows and replaces the sender ID in
-each surviving room with a per-room random label; the local path leaves sent messages under the user's ID. Both paths
-remove the profile, sessions, memberships, join requests and push subscriptions, and rooms with no remaining members
-are erased. Full details: [lifecycle-events.md](lifecycle-events.md).
+deletion path). Both paths remove the profile, sessions, memberships, join requests and push subscriptions.
+
+- **Local danger-zone path:** removes D1 rows only (`handleDeleteAccount` calls `leave()` per membership). `leave()`
+  deletes a non-direct room's D1 row when its last member leaves, but never wipes the Conversation Durable Object, and
+  direct chats are not deleted. Sent messages stay in DO storage under the raw user ID, including rooms left earlier.
+- **Downstream purge path:** sweeps only chats still listed in `chat_members` for the user. In surviving rooms it removes
+  reactions and send-dedupe rows and replaces the sender ID with a per-room random label. If no other member remains it
+  deletes the D1 room rows and queues a DO wipe (including the DO log). Full details:
+  [lifecycle-events.md](lifecycle-events.md).
 
 What remains after account deletion and successful downstream cleanup:
-- Bodies of messages already sent in surviving chats, under the per-room erased-sender label; `chats.created_by`
-  becomes `deleted`. Rooms with no remaining members are erased, including their Durable Object logs. Local copies,
-  exports and independent apps can keep their own copies.
+- Bodies of messages already sent in surviving swept chats, under the per-room erased-sender label; `chats.created_by`
+  becomes `deleted`. Rooms with no remaining members are wiped by the downstream purge path (D1 rows and Durable Object
+  logs); the local danger-zone path leaves DO storage intact, including deleted-room history under the raw user ID.
+- Messages in rooms the user left earlier: the purge path does not sweep those, so they keep the raw user ID until orphan
+  cleanup is approved and enabled. `LIFECYCLE_ORPHAN_CLEANUP` shipped `"0"`, which queues no orphan job after a purge;
+  `"dry"` only counts, and only `"1"` tombstones them.
+- Local copies, exports and independent apps can keep their own copies.
 - Security audit entries for the account (`account.delete`, `account.delete_stepup_fail`, others), removed after 365 days
   (IP and User-Agent hash minimised after 30 days); the re-confirmation rate-limit counter (about 7 days).
 - Access tokens already issued (up to 15 minutes at offline-checking services) and, while cleanup is pending or a

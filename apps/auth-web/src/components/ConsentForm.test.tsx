@@ -38,26 +38,32 @@ describe("OAuth consent approval", () => {
     await waitFor(() => expect(loc.href).toBe("https://app.test/cb?code=c&state=s"));
   });
 
-  it("deny sends no scopes (server records access_denied)", async () => {
+  it("deny sends no scopes and follows the redirect", async () => {
     const posts = mockPending();
+    const loc = { href: "" };
+    vi.stubGlobal("location", loc);
     render(<ConsentForm base="https://api" />);
     await screen.findByRole("heading", { name: "authorize Test App" });
     fireEvent.click(screen.getByRole("button", { name: "deny" }));
     await waitFor(() => expect(posts).toHaveLength(1));
     expect(posts[0]).toEqual({ decision: "deny", csrf: "c1" });
+    await waitFor(() => expect(loc.href).toBe("https://app.test/cb?code=c&state=s"));
   });
 
-  it("a session that expired during consent shows the sign-in prompt instead of a raw error code", async () => {
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
-      if (init?.method === "POST") return json({ error: "no_session" });
-      return json({ client: { name: "Test App", logo: null }, scope: ["openid"], csrf: "c1" });
-    });
-    render(<ConsentForm base="https://api" />);
-    await screen.findByRole("heading", { name: "authorize Test App" });
-    fireEvent.click(screen.getByRole("button", { name: "allow" }));
-    expect(await screen.findByText(/please/)).not.toBeNull();
-    expect(screen.getByRole("link", { name: "sign in" }).getAttribute("href")).toBe("/login");
-  });
+  it.each(["no_session", "login_required"] as const)(
+    "POST %s shows the sign-in prompt instead of a raw error code",
+    async (error) => {
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+        if (init?.method === "POST") return json({ error });
+        return json({ client: { name: "Test App", logo: null }, scope: ["openid"], csrf: "c1" });
+      });
+      render(<ConsentForm base="https://api" />);
+      await screen.findByRole("heading", { name: "authorize Test App" });
+      fireEvent.click(screen.getByRole("button", { name: "allow" }));
+      expect(await screen.findByText(/please/)).not.toBeNull();
+      expect(screen.getByRole("link", { name: "sign in" }).getAttribute("href")).toBe("/login");
+    },
+  );
 
   it("no pending request on load says so; expired load session links to sign in", async () => {
     const f = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(json({ error: "login_required" })).mockResolvedValueOnce(json({ error: "no_request" }));

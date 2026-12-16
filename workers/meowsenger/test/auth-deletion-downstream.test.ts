@@ -10,7 +10,7 @@ let issuer: Awaited<ReturnType<typeof makeIssuer>>;
 beforeAll(async () => { issuer = await makeIssuer(); });
 
 describe("account deletion downstream erasure", () => {
-  test("without a delivered purge event, Meowsenger data remains until the event or reconciliation", async () => {
+  test("baseline local data: seeded profile, session and cookie remain readable with no purge event", async () => {
     const x = makeWorld(issuer);
     x.seedUser(SUB);
     const cookie = await x.login(SUB, "ck_before");

@@ -32,12 +32,15 @@ the `ASSETS` binding). Design spec:
 cd workers/auth
 bun scripts/gen-signing-key.mjs | bunx wrangler secret put AUTH_SIGNING_KEYS
 bunx wrangler secret put STATE_SECRET        # any long random string
+bunx wrangler secret put JOURNAL_KEY         # <kid>:<base64url 32-byte key>, generate offline
 bunx wrangler secret put DATABASE_URL        # same Turso DB as workers/api
 bunx wrangler secret put DATABASE_AUTH_TOKEN
 ```
 
-`STATE_SECRET` is REQUIRED: the Worker fails closed without it unless `AUTH_DEV=1` (local dev only, never in
-production). `infra/cloudflare/deploy-auth.sh` checks (`wrangler secret list`, names only) that it exists before deploying.
+`STATE_SECRET` and `JOURNAL_KEY` are REQUIRED (`STATE_SECRET` fails closed without it unless `AUTH_DEV=1`, local dev only;
+without `JOURNAL_KEY` the security journal cannot write). `infra/cloudflare/preflight-auth.sh` checks
+(`wrangler secret list`, names only) that both exist before deploying, and that `workers/auth/wrangler.jsonc` carries
+the real `meowerse-auth-journal` D1 `database_id`, not the placeholder.
 
 Local dev: copy `.dev.vars.example` → `.dev.vars` (gitignored) and fill in; keep `AUTH_DEV="1"` there (it is what
 trusts `http://localhost:4321` and loopback origins; production `CORS_ORIGINS` no longer lists localhost).
