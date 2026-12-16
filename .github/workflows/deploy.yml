@@ -6,7 +6,6 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 concurrency:
   group: deploy-main
@@ -21,6 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
           fetch-depth: 0   # need previous commit to diff changed paths
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -32,11 +32,14 @@ jobs:
 
       - name: Detect changed services
         id: changed
+        env:
+          BASE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
         run: |
-          base="${{ github.event.before }}"
+          base="$BASE_SHA"
           # fall back to first-parent if before is all-zeros (first push)
           if ! git cat-file -e "$base" 2>/dev/null; then base="$(git rev-parse HEAD~1 2>/dev/null || git rev-parse HEAD)"; fi
-          diff="$(git diff --name-only "$base" ${{ github.sha }})"
+          diff="$(git diff --name-only "$base" "$HEAD_SHA")"
           echo "$diff"
           grep -qE '^(workers/api/|packages/ts-shared/)' <<<"$diff" && echo "api=1" >> "$GITHUB_OUTPUT" || echo "api=0" >> "$GITHUB_OUTPUT"
           grep -qE '^(apps/web/|packages/ui/|packages/brand/)' <<<"$diff" && echo "web=1" >> "$GITHUB_OUTPUT" || echo "web=0" >> "$GITHUB_OUTPUT"
@@ -55,7 +58,7 @@ jobs:
         run: |
           set -euo pipefail
           (cd workers/api && bunx wrangler deploy)
-          bash infra/record-deploy.sh api "run-${{ github.run_id }}"
+          bash infra/record-deploy.sh api "run-$GITHUB_RUN_ID"
 
       - name: Deploy web (Cloudflare Pages)
         if: steps.changed.outputs.web == '1' && env.CF != ''
@@ -69,7 +72,7 @@ jobs:
           # --branch main is required: the Pages project's production branch is "main" and this repo's
           # default branch is master, so without it wrangler makes a Preview deploy (W-11).
           bunx wrangler pages deploy apps/web/dist --project-name meowerse-web --branch main --commit-hash "$(git rev-parse HEAD)"
-          bash infra/record-deploy.sh web "run-${{ github.run_id }}"
+          bash infra/record-deploy.sh web "run-$GITHUB_RUN_ID"
 
       - name: Deploy worker (wrangler)
         if: steps.changed.outputs.worker == '1' && env.CF != ''
@@ -80,7 +83,7 @@ jobs:
         run: |
           set -euo pipefail
           (cd workers/edge && bunx wrangler deploy --message "$(git rev-parse --short HEAD)")
-          bash infra/record-deploy.sh worker "run-${{ github.run_id }}"
+          bash infra/record-deploy.sh worker "run-$GITHUB_RUN_ID"
 
       - name: Deploy auth (one Worker — UI assets + OIDC IdP)
         if: steps.changed.outputs.auth == '1' && env.CF != ''
@@ -93,7 +96,7 @@ jobs:
           bash infra/cloudflare/preflight-auth.sh
           bun run --filter @meowerse/auth-web build
           (cd workers/auth && bunx wrangler deploy)
-          bash infra/record-deploy.sh auth "run-${{ github.run_id }}"
+          bash infra/record-deploy.sh auth "run-$GITHUB_RUN_ID"
 
       - name: Deploy meowsenger (one Worker — UI assets + BFF)
         if: steps.changed.outputs.meowsenger == '1' && env.CF != ''
@@ -106,6 +109,6 @@ jobs:
           bash infra/cloudflare/preflight-meowsenger.sh
           bun run --filter @meowerse/meowsenger-web build
           (cd workers/meowsenger && bunx wrangler deploy)
-          bash infra/record-deploy.sh meowsenger "run-${{ github.run_id }}"
+          bash infra/record-deploy.sh meowsenger "run-$GITHUB_RUN_ID"
       # No commit-back: we never push to the deploy branch from CI. deploy-state
       # is maintained by local `just deploy-*` runs.
