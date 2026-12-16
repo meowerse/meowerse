@@ -65,6 +65,7 @@ describe("shared privacy page copy", () => {
       "Meowsenger sessions can stay valid for up to 7 days",
       "Account deletion sends a cleanup request to MeowQuiz and Meowsenger",
       "400 days", "30-day retention period", "erasure record for 90 days", "permanent account ID marker",
+      "permanent keyed HMAC erasure identifiers", "7-day (Free plan) or 30-day (paid plan) window",
       "removes your reactions", "replaces your sender ID", "Chats with no remaining members are erased",
       "Delete your data in each service first",
       "username may be released to a new owner",
@@ -85,6 +86,8 @@ describe("shared privacy page copy", () => {
   it("discloses public text library publishing, discovery, moderation and retention", () => {
     for (const fact of [
       "Public text library",
+      "Listing data includes",
+      "current listing interface does not display the publication and update times",
       "optional author credit",
       "shortened to 160 characters in lists",
       "account ID is stored with the listing but is not shown publicly",
@@ -96,27 +99,46 @@ describe("shared privacy page copy", () => {
       "Images are not published",
       "no public image is stored or served",
       "Cloudflare D1 only, with no R2 storage",
-      "weighted reports reach 100",
+      "combined report weight reaches 100",
+      "one sexual-content-involving-minors report from an established account weighs 100 and hides it at once",
+      "new accounts and repeatedly dismissed reporters carry lower or no weight",
+      "keyed by your raw account ID stores when the account was first used in the library",
+      "daily publish and report counters, live-listing and byte counters, strikes and ban dates",
+      "kept until account deletion and is not removed by age",
+      "only admins can hold or release evidence or ban or unban a publisher",
       "moderators and operators",
       "publisher ban lasts up to a year",
+      "Moderation records store keyed actor IDs (including a reporter's keyed ID when their report triggers automatic review)",
+      "on account deletion those actor IDs are replaced with erased",
       "cached for up to 60 seconds",
-      "30 days after an open report or appeal closes",
+      "moves the purge deadline 30 days ahead whenever it comes due",
+      "dismisses the reports that kept an unpublished listing",
+      "deleting a reporter's account removes their reports without extending the deadline",
+      "A takedown gives 30 days for an appeal, and declining an appeal gives another 30 days",
       "admin evidence hold keeps text for 90 days",
-      "tombstone with no quiz text, credit or account ID is kept for 90 days",
+      "tombstone with no quiz text, credit or account ID is kept for 90 days and then deleted by the hourly cleanup",
       "hash-only content fingerprint with no text or account ID for 2 years",
-      "Closed reports are kept for 90 days",
-      "moderator action records for 365 days",
+      "Closed reports are kept for up to 90 days and are deleted sooner when the listing is purged or the reporter's account is deleted",
+      "Moderation records are kept for 365 days",
       "keyed HMAC of your IP address (IPv4 address or IPv6 /64)",
-      "current and previous UTC day",
+      "current and previous UTC day are kept, older ones are deleted hourly, and rows are removed sooner when the listing is purged or the account is deleted",
       "Cloudflare D1 point-in-time backups",
       "7 days on the Free plan; 30 days on a paid plan",
-      "public listings are unlinked and unserved at once",
+      "Public listings are unlinked and unserved at once",
+      "account-keyed anti-abuse and reporting row (with strikes, bans and counters)",
+      "the public reports you filed, and public play and copy usage rows keyed to your account",
+      "replaces keyed actor IDs in moderation records with erased",
+      "held moderation case stays unlinked and keeps its text as evidence until its hold expires (or longer while an appeal is pending), then purges the text and leaves a content-free tombstone for 90 days",
     ]) expect(privacy, fact).toContain(fact);
+    expect(privacy).toContain("permanent keyed HMAC erasure identifiers for its private and public libraries (not the raw account ID)");
+    expect(privacy).toContain("MeowQuiz D1 backups can still restore deleted rows for their 7-day (Free plan) or 30-day (paid plan) window");
     expect(privacy).not.toMatch(/private library only/i);
+    expect(privacy).not.toContain("30 days after an open report or appeal closes");
     expect(terms).toContain("publish them to the public library");
     expect(terms).toContain("You own the quizzes you publish");
     expect(terms).toContain("Published text, including its answers, can be played, downloaded and copied");
-    expect(terms).toContain("host notes stay private and images cannot be published");
+    expect(terms).toContain("host notes are not published and images cannot be published");
+    expect(terms).not.toContain("host notes stay private");
   });
   it("recovery codes are no longer offered as a feature; the honest no-recovery statement is present", () => {
     const about = page("about.astro");
