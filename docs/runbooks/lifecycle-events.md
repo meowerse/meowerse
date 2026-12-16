@@ -280,7 +280,7 @@ Prints `pending_jobs` (open, not parked, by kind/phase), `parked_jobs`, `dead_it
 SQL below (the id is not secret), then requeue it:
 
 ```
-bun workers/meowsenger/scripts/lifecycle-ops.ts requeue job_<32 hex>
+bun workers/meowsenger/scripts/lifecycle-ops.ts requeue job_<22 base64url|32 hex>
 ```
 
 It requires Cloudflare credentials for wrangler (every D1 call uses `--remote`), refuses a malformed id, an unknown job, a

@@ -419,7 +419,7 @@ export async function runJobs(env: Env, deps: Deps, budget: number, onlyId?: str
       const r = j.kind === "revoke" ? await stepRevoke(c, j) : j.kind === "purge" ? await stepPurge(c, j) : j.kind === "orphan" ? await stepOrphan(c, j) : await stepReapply(c, j);
       if (r === true) await finish(c, j);
       else if (r === "parked") await park(c, j);
-      else await c.db.run("UPDATE lifecycle_jobs SET lease_owner = NULL, lease_until = NULL WHERE id = ? AND lease_owner = ?", [j.id, c.owner]);
+      else await tag("d1", () => c.db.run("UPDATE lifecycle_jobs SET lease_owner = NULL, lease_until = NULL WHERE id = ? AND lease_owner = ?", [j.id, c.owner]));
     } catch (e) {
       // A job-level error (D1 down, the job's own DO call) backs off through lease_until; claim already skips it until then.
       const attempts = j.attempts + 1;

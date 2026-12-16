@@ -390,6 +390,21 @@ describe("J1 / J2: per-chat items, backoff, parking", () => {
     await scheduledLifecycle(x.env, x.deps, 2 * HOUR);
     expect(x.auth.healthSeen.at(-1)).toMatchObject({ parked_jobs: 0, dead_items: 0 });
   });
+  it("a D1 error releasing the lease on a paused job categorizes as d1, not other", async () => {
+    const x = world();
+    x.seedUser(U);
+    x.sql.prepare("INSERT INTO lifecycle_jobs (id, kind, sub, phase, created_at, updated_at) VALUES ('rv', 'revoke', ?, 'A', 1, 1)").run(U);
+    const base = x.db;
+    x.deps.getDb = () => ({
+      ...base,
+      run: async (q, p) => {
+        if (q === "UPDATE lifecycle_jobs SET lease_owner = NULL, lease_until = NULL WHERE id = ? AND lease_owner = ?") throw new Error("d1 down");
+        return base.run(q, p);
+      },
+    });
+    await runJobs(x.env, x.deps, 1); // claim consumes the budget: the step returns false and releases the lease
+    expect(x.rows("SELECT attempts, last_error, parked_at FROM lifecycle_jobs WHERE id = 'rv'")).toEqual([{ attempts: 1, last_error: "d1", parked_at: null }]);
+  });
   it("a job-level error (DO down) backs off through lease_until, parks after 14 attempts, reports health, and requeues", async () => {
     const x = world();
     const l = logs();

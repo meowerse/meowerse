@@ -8,7 +8,8 @@ import { fileURLToPath } from "node:url";
 import { main, d1Args, JOB_ID, type D1 } from "../scripts/lifecycle-ops";
 
 const SCHEMA_SQL = readFileSync(new URL("../schema.sql", import.meta.url), "utf8");
-const JOB = "job_" + "a".repeat(32);
+const JOB = "job_" + "a".repeat(32); // legacy manual-SQL 32-hex id
+const generatedJobId = () => "job_" + Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("base64url");
 
 /** A fake remote D1: node:sqlite seeded from the shipped schema.sql, recording every command sent. */
 function remote(opts: { users?: number; ddl?: string } = {}) {
@@ -109,30 +110,44 @@ test("counts: an absent table is reported, not a crash (A4 accepts absent erased
   expect(go(["counts"], t.d1).text).toContain("erased_subjects=absent");
 });
 
-test("requeue: bad id and missing job are refused before any write", () => {
+test("requeue: bad id and missing job are refused before any write; generated and legacy ids accepted", () => {
   const t = remote();
-  for (const bad of ["", "job_x", "job_" + "A".repeat(32), `${JOB}'; DROP TABLE users;--`]) {
+  const GEN = generatedJobId();
+  expect(GEN).toHaveLength(26);
+  expect(JOB_ID.test(GEN)).toBe(true);
+  expect(JOB_ID.test(JOB)).toBe(true);
+  for (const bad of [
+    "", "job_x", "job_" + "A".repeat(32), "job_" + "a".repeat(21), "job_" + "a".repeat(23),
+    "job_" + "a".repeat(31), "job_" + "a".repeat(33), "job_" + "g".repeat(32),
+    "job_" + "a".repeat(21) + "+", "job_" + "a".repeat(21) + "/", "job_" + "a".repeat(21) + "=",
+    `${GEN}'; DROP TABLE users;--`, `${JOB}'; DROP TABLE users;--`,
+  ]) {
     expect(JOB_ID.test(bad)).toBe(false);
     expect(go(["requeue", bad], t.d1).code).toBe(1);
   }
-  expect(go(["requeue", JOB], t.d1).text).toBe("refused: no such job");
-  expect(t.sent).toEqual([`SELECT j.parked_at, j.done_at, (SELECT COUNT(*) FROM lifecycle_job_items i WHERE i.job_id = j.id AND i.dead_at IS NOT NULL) AS dead FROM lifecycle_jobs j WHERE j.id = '${JOB}'`]);
+  expect(JOB_ID.test("job_" + "a".repeat(21) + "_")).toBe(true); // base64url alphabet
+  for (const id of [GEN, JOB]) {
+    expect(go(["requeue", id], t.d1).text).toBe("refused: no such job");
+  }
+  expect(t.sent).toEqual([GEN, JOB].map((id) => `SELECT j.parked_at, j.done_at, (SELECT COUNT(*) FROM lifecycle_job_items i WHERE i.job_id = j.id AND i.dead_at IS NOT NULL) AS dead FROM lifecycle_jobs j WHERE j.id = '${id}'`));
 });
 
 test("requeue: refuses a job that is neither parked nor dead, or already done", () => {
   const t = remote();
-  t.db.exec(`INSERT INTO lifecycle_jobs (id, kind, sub, phase, created_at, updated_at) VALUES ('${JOB}', 'purge', 's', 'A', 1, 1)`);
-  expect(go(["requeue", JOB], t.d1).text).toContain("neither parked nor has dead items");
+  const GEN = generatedJobId();
+  t.db.exec(`INSERT INTO lifecycle_jobs (id, kind, sub, phase, created_at, updated_at) VALUES ('${GEN}', 'purge', 's', 'A', 1, 1)`);
+  expect(go(["requeue", GEN], t.d1).text).toContain("neither parked nor has dead items");
   t.db.exec(`UPDATE lifecycle_jobs SET parked_at = 1, done_at = 2`);
-  expect(go(["requeue", JOB], t.d1).text).toContain("already done");
+  expect(go(["requeue", GEN], t.d1).text).toContain("already done");
   expect(t.sent.every((s) => /^\s*select/i.test(s))).toBe(true);
 });
 
 test("requeue: a parked job is requeued by the two runbook UPDATEs, with counts before and after", () => {
   const t = remote();
-  t.db.exec(`INSERT INTO lifecycle_jobs (id, kind, sub, phase, created_at, updated_at, parked_at, attempts, lease_owner, lease_until, last_error) VALUES ('${JOB}', 'purge', 's', 'A', 1, 1, 5, 14, 'old-owner', 99, 'do_call')`);
-  t.db.exec(`INSERT INTO lifecycle_job_items (job_id, chat_id, op, attempts, next_attempt_at, category, dead_at) VALUES ('${JOB}', 'c1', 'erase', 14, 7, 'x', 9)`);
-  const r = go(["requeue", JOB], t.d1);
+  const GEN = generatedJobId();
+  t.db.exec(`INSERT INTO lifecycle_jobs (id, kind, sub, phase, created_at, updated_at, parked_at, attempts, lease_owner, lease_until, last_error) VALUES ('${GEN}', 'purge', 's', 'A', 1, 1, 5, 14, 'old-owner', 99, 'do_call')`);
+  t.db.exec(`INSERT INTO lifecycle_job_items (job_id, chat_id, op, attempts, next_attempt_at, category, dead_at) VALUES ('${GEN}', 'c1', 'erase', 14, 7, 'x', 9)`);
+  const r = go(["requeue", GEN], t.d1);
   expect(r).toEqual({ code: 0, text: "before: parked=true done=false dead_items=1\nafter: parked=false done=false dead_items=0" });
   expect(t.db.prepare("SELECT attempts, lease_owner, lease_until, last_error FROM lifecycle_jobs").get()).toMatchObject({ attempts: 0, lease_owner: null, lease_until: null, last_error: null });
   expect(t.db.prepare("SELECT dead_at, attempts FROM lifecycle_job_items").get()).toMatchObject({ dead_at: null, attempts: 0 });

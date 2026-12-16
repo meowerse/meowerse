@@ -138,9 +138,22 @@ describe("H3b failed delivery -> 503 retry -> one delivery", () => {
     expect(await w.q("SELECT state, attempts, last_error FROM lifecycle_outbox WHERE event_id = ?", [id])).toEqual([{ state: "delivered", attempts: 1, last_error: null }]);
     expect(w.rows("SELECT jti FROM lifecycle_inbox WHERE kind = 'purge'")).toEqual([{ jti: id }]);
     expect(w.rows("SELECT sub FROM erased_subjects")).toEqual([{ sub: ALICE }]);
+    const jobsBefore = w.rows("SELECT id FROM lifecycle_jobs WHERE kind = 'purge'");
+    expect(jobsBefore).toHaveLength(1);
+    expect(String(jobsBefore[0]!.id)).toMatch(/^job_[A-Za-z0-9_-]{22}$/); // generated randomId, not synthetic job_<32 hex>
     await w.crons.mw();
-    expect(w.rows("SELECT done_at FROM lifecycle_jobs WHERE kind = 'purge'").every((j) => j.done_at !== null)).toBe(true);
+    const jobs = w.rows("SELECT done_at FROM lifecycle_jobs WHERE kind = 'purge'");
+    expect(jobs).toHaveLength(1);
+    expect(jobs.every((j) => j.done_at !== null)).toBe(true);
     expect(w.nM("lifecycle_job_items")).toBe(0);
+
+    // Lost-completion retry: Auth re-delivers the already-successful event_id with the same jti.
+    await w.raw.execute({ sql: "UPDATE lifecycle_outbox SET state = 'pending', delivered_at = NULL, lease_owner = NULL, lease_until = NULL, next_attempt_at = ? WHERE event_id = ?", args: [w.nowS(), id] });
+    await w.crons.authLifecycle();
+    expect(await w.q("SELECT state, attempts FROM lifecycle_outbox WHERE event_id = ?", [id])).toEqual([{ state: "delivered", attempts: 1 }]);
+    expect(w.rows("SELECT jti FROM lifecycle_inbox WHERE kind = 'purge'")).toEqual([{ jti: id }]);
+    expect(w.rows("SELECT id FROM lifecycle_jobs WHERE kind = 'purge'")).toEqual(jobsBefore);
+    expect(w.rows("SELECT sub FROM erased_subjects")).toEqual([{ sub: ALICE }]);
   });
 });
 

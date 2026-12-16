@@ -14,7 +14,7 @@ import { spawnSync } from "node:child_process";
 import { schemaDiff, schemaOf } from "../../../scripts/schema-diff";
 
 const dir = new URL("..", import.meta.url).pathname;
-export const JOB_ID = /^job_[0-9a-f]{32}$/;
+export const JOB_ID = /^job_(?:[A-Za-z0-9_-]{22}|[0-9a-f]{32})$/;
 
 export const d1Args = (sql: string) => ["wrangler", "d1", "execute", "meowsenger", "--remote", "--json", "--command", sql];
 
@@ -65,7 +65,7 @@ export function drainStatus(d1: D1, out: (l: string) => void, now = () => Date.n
 }
 
 export function requeue(d1: D1, id: string, out: (l: string) => void): number {
-  if (!JOB_ID.test(id)) { out("refused: job id must match job_<32 hex>"); return 1; }
+  if (!JOB_ID.test(id)) { out("refused: job id must match job_<22 base64url> or job_<32 hex>"); return 1; }
   const state = () => d1(`SELECT j.parked_at, j.done_at, (SELECT COUNT(*) FROM lifecycle_job_items i WHERE i.job_id = j.id AND i.dead_at IS NOT NULL) AS dead FROM lifecycle_jobs j WHERE j.id = '${id}'`)[0];
   const show = (tag: string, s: Record<string, unknown>) => out(`${tag}: parked=${s.parked_at != null} done=${s.done_at != null} dead_items=${s.dead}`);
   const before = state();
