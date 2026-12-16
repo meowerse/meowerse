@@ -425,5 +425,5 @@ describe("fault injection and deterministic replay (seeds 1..50)", () => {
       await drain(x, 6);
       expect(x.snapshot(), `seed ${s}`).toBe(expected);
     }
-  });
+  }, 30_000); // heavy: 50 deterministic seeds; >5s on loaded CI runners. Assertions unchanged.
 });
