@@ -4,7 +4,7 @@ import { getAccount, postAccountPassword, postRevokeAll, getGrants, revokeGrant,
 
 // Shared by the danger zone and final confirmation. Keep in sync with privacy.astro.
 export const CONNECTED_SERVICES_NOTICE =
-  "we ask MeowQuiz to delete your private cloud quizzes and connected rooms, and Meowsenger to remove your profile, sessions and memberships. cleanup can take time. messages you sent, device copies and data held by independent apps can remain. save what you need and manage those apps before deleting your account.";
+  "we ask MeowQuiz to delete your cloud quizzes, public library listings and connected rooms, and Meowsenger to remove your profile, sessions and memberships. cleanup can take time. messages you sent, device copies and data held by independent apps can remain. save what you need and manage those apps before deleting your account.";
 
 const ROW_H = 36; // the small buttons set a row's height; skeletons and one-line states reserve the same
 

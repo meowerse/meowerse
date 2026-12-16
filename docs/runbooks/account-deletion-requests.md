@@ -7,7 +7,7 @@
 Users delete their own account from account settings (`POST /api/account/delete`) after server-verified fresh
 authentication (a login within 5 minutes, or the current password / Telegram) and a single-use, account- and
 session-bound, 5-minute confirmation consumed atomically in the delete batch. The privacy policy and terms
-(currently `v7, 2026-12-15`) describe this.
+(currently `v8, 2026-12-16`) describe this.
 
 **Downstream cleanup (lifecycle):** Auth queues a signed `account-purged` event to verified lifecycle recipients
 in the same write transaction as the deletion (`LIFECYCLE_EVENTS="1"` shipped; Meowsenger `LIFECYCLE_RECEIVER="1"`
@@ -78,9 +78,18 @@ What remains after account deletion and successful downstream cleanup:
   (IP and User-Agent hash minimised after 30 days); the re-confirmation rate-limit counter (about 7 days).
 - Access tokens already issued (up to 15 minutes at offline-checking services) and, while cleanup is pending or a
   session survives a restore, Meowsenger sessions up to 7 days; the Meowsenger username may be released to a new owner.
-- Database backups until their retention window expires (Turso 1 day; Meowsenger D1 Time Travel 7 days; Durable Objects
-  up to 30 days).
+- Database backups until their retention window expires (Turso 1 day; MeowQuiz D1 Time Travel 7 days on the Free plan or
+  30 days paid; Meowsenger D1 Time Travel 7 days; Durable Objects up to 30 days).
 - Auth tombstones for 400 days, revocation checkpoints for 8 days, and encrypted journal records for 30 days (erasure
-  and restore-protection records, identifiers only); Meowsenger `erased_subjects` for 90 days.
+  and restore-protection records, identifiers only); Meowsenger `erased_subjects` for 90 days; MeowQuiz keeps permanent
+  keyed `erased_subjects` markers (HMAC of the account ID, no raw account ID; never pruned) to prevent re-association.
+  Deleted MeowQuiz rows can still be restored from its D1 backups within the 7- or 30-day window above.
+- MeowQuiz public library: the account-keyed anti-abuse/reporting row (`pub_publishers`), reports the account filed,
+  and play/copy usage keyed to the account are deleted at once; moderation-log actor IDs for the account become
+  `erased`. Listings are unlinked and unserved at once; their text is deleted by the hourly cleanup (a held moderation
+  case stays unlinked and keeps its text as evidence until its hold expires, or longer while an appeal is pending, then
+  purges to a `gone` tombstone). A purged listing's `gone` tombstone (no text, credit or account ID) is kept for 90
+  days and then deleted by the hourly cleanup (or later if cleanup is backlogged). A hash-only takedown fingerprint (no
+  text or account ID) can remain for 2 years; moderator denylist fingerprints do not expire automatically.
 
 Do not describe a deletion as complete erasure while these remain.
