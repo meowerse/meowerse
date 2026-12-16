@@ -111,6 +111,52 @@ describe("H3 events on: recipient verification, checkpoint, back-channel logout"
   });
 });
 
+// H3b: receiver 503 -> Auth keeps the event, backs off, retries the same jti, receiver dedupes.
+describe("H3b failed delivery -> 503 retry -> one delivery", () => {
+  test("Meowsenger D1 failure answers 503; Auth retries after backoff with the same event_id and the purge completes once", async () => {
+    w = await makeWorld({ ...on, recipient: "pending" });
+    await w.crons.verifyRecipient();
+    await w.account(ALICE, "alice", "alice-password-1");
+    await w.seedUser(ALICE);
+    // The receiver's D1 batch fails while Auth's fast-path drain posts the purge event.
+    w.mwState.failBatchAt = w.mwState.batches + 1;
+    expect((await w.deleteAccount(ALICE, "alice")).status).toBe(200);
+    const pending = await w.q("SELECT event_id, state, attempts, last_status, last_error, next_attempt_at, deadline_at FROM lifecycle_outbox WHERE kind = 'purge'");
+    expect(pending).toMatchObject([{ state: "pending", attempts: 1, last_status: 503, last_error: "http_503" }]);
+    const id = String(pending[0]!.event_id);
+    const failedAtS = Math.floor(w.w.now / 1000);
+    expect(Number(pending[0]!.next_attempt_at)).toBe(failedAtS + 45); // 60 s base jittered with random()=0.5, attempts=0
+    expect(w.nM("erased_subjects")).toBe(0);
+    expect(w.nM("lifecycle_jobs")).toBe(0);
+    // Not due yet: the cron claims nothing and the event is untouched.
+    w.advance(44_000);
+    await w.crons.authLifecycle();
+    expect(await w.q("SELECT state, attempts FROM lifecycle_outbox WHERE event_id = ?", [id])).toEqual([{ state: "pending", attempts: 1 }]);
+    // Due: the same event_id is delivered; Meowsenger records it and completes the purge job.
+    w.advance(2_000);
+    await w.crons.authLifecycle();
+    expect(await w.q("SELECT state, attempts, last_error FROM lifecycle_outbox WHERE event_id = ?", [id])).toEqual([{ state: "delivered", attempts: 1, last_error: null }]);
+    expect(w.rows("SELECT jti FROM lifecycle_inbox WHERE kind = 'purge'")).toEqual([{ jti: id }]);
+    expect(w.rows("SELECT sub FROM erased_subjects")).toEqual([{ sub: ALICE }]);
+    const jobsBefore = w.rows("SELECT id FROM lifecycle_jobs WHERE kind = 'purge'");
+    expect(jobsBefore).toHaveLength(1);
+    expect(String(jobsBefore[0]!.id)).toMatch(/^job_[A-Za-z0-9_-]{22}$/); // generated randomId, not synthetic job_<32 hex>
+    await w.crons.mw();
+    const jobs = w.rows("SELECT done_at FROM lifecycle_jobs WHERE kind = 'purge'");
+    expect(jobs).toHaveLength(1);
+    expect(jobs.every((j) => j.done_at !== null)).toBe(true);
+    expect(w.nM("lifecycle_job_items")).toBe(0);
+
+    // Lost-completion retry: Auth re-delivers the already-successful event_id with the same jti.
+    await w.raw.execute({ sql: "UPDATE lifecycle_outbox SET state = 'pending', delivered_at = NULL, lease_owner = NULL, lease_until = NULL, next_attempt_at = ? WHERE event_id = ?", args: [w.nowS(), id] });
+    await w.crons.authLifecycle();
+    expect(await w.q("SELECT state, attempts FROM lifecycle_outbox WHERE event_id = ?", [id])).toEqual([{ state: "delivered", attempts: 1 }]);
+    expect(w.rows("SELECT jti FROM lifecycle_inbox WHERE kind = 'purge'")).toEqual([{ jti: id }]);
+    expect(w.rows("SELECT id FROM lifecycle_jobs WHERE kind = 'purge'")).toEqual(jobsBefore);
+    expect(w.rows("SELECT sub FROM erased_subjects")).toEqual([{ sub: ALICE }]);
+  });
+});
+
 // H4: account delete -> erasure enforcement.
 describe("H4 account delete", () => {
   test("events 0: tombstone + checkpoint at Auth, no event; Meowsenger learns it only from subject-status", async () => {

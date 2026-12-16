@@ -234,11 +234,11 @@ async function recordFailure(c: Ctx, j: Job, op: Op, chatId: string, attempts: n
   const now = c.deps.now();
   const dead = attempts >= MAX_ATTEMPTS;
   if (dead) console.log(`lifecycle_item_dead op=${op} category=${cat}`);
-  await c.db.run(
+  await tag("d1", () => c.db.run(
     `INSERT INTO lifecycle_job_items (job_id, chat_id, op, attempts, next_attempt_at, category, dead_at) VALUES (?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(job_id, chat_id, op) DO UPDATE SET attempts = excluded.attempts, next_attempt_at = excluded.next_attempt_at, category = excluded.category, dead_at = excluded.dead_at`,
     [j.id, chatId, op, attempts, now + backoffMs(attempts), cat, dead ? now : null],
-  );
+  ));
 }
 
 /** One per-chat operation. A failure never propagates (it becomes an item), except a lost lease. `clear` drops the item on success. */
@@ -383,7 +383,7 @@ async function stepOrphan(c: Ctx, j: Job): Promise<StepResult> {
 /** Restore repair (spec 9.3): re-apply every erasure to one chat whose DO was restored from a backup. */
 async function stepReapply(c: Ctx, j: Job): Promise<StepResult> {
   for (;;) {
-    const subs = await c.db.all("SELECT sub FROM erased_subjects WHERE sub > ? ORDER BY sub LIMIT 50", [j.cursor ?? ""]);
+    const subs = await tag("d1", () => c.db.all("SELECT sub FROM erased_subjects WHERE sub > ? ORDER BY sub LIMIT 50", [j.cursor ?? ""]));
     if (subs.length === 0) return true;
     if (!spend(c)) return false;
     await tag("do_call", () => conv(c.env, j.chat_id!).eraseUser(subs.map((r) => String(r.sub)), { wipe: false }));
@@ -392,21 +392,21 @@ async function stepReapply(c: Ctx, j: Job): Promise<StepResult> {
 }
 
 async function finish(c: Ctx, j: Job): Promise<void> {
-  await c.db.run("UPDATE lifecycle_jobs SET done_at = ?, lease_owner = NULL, lease_until = NULL, updated_at = ? WHERE id = ? AND lease_owner = ?", [c.deps.now(), c.deps.now(), j.id, c.owner]);
+  await tag("d1", () => c.db.run("UPDATE lifecycle_jobs SET done_at = ?, lease_owner = NULL, lease_until = NULL, updated_at = ? WHERE id = ? AND lease_owner = ?", [c.deps.now(), c.deps.now(), j.id, c.owner]));
   if (j.kind === "purge") {
     console.log(`lifecycle_purge_done ms=${c.deps.now() - j.created_at}`);
     if (flagMode(c.env.LIFECYCLE_ORPHAN_CLEANUP) !== "0") {
       const now = c.deps.now();
-      await c.db.run("INSERT OR IGNORE INTO lifecycle_jobs (id, kind, sub, phase, cursor, created_at, updated_at) VALUES (?, 'orphan', ?, 'C', '', ?, ?)", [randomId("job_"), j.sub, now, now]);
+      await tag("d1", () => c.db.run("INSERT OR IGNORE INTO lifecycle_jobs (id, kind, sub, phase, cursor, created_at, updated_at) VALUES (?, 'orphan', ?, 'C', '', ?, ?)", [randomId("job_"), j.sub, now, now]));
     }
   }
 }
 
 /** Park a job: it leaves the claim set, is reported by the health ping, and resumes only on an operator requeue (runbook). */
 async function park(c: Ctx, j: Job): Promise<void> {
-  const dead = await c.db.first("SELECT category FROM lifecycle_job_items WHERE job_id = ? AND dead_at IS NOT NULL ORDER BY dead_at LIMIT 1", [j.id]);
+  const dead = await tag("d1", () => c.db.first("SELECT category FROM lifecycle_job_items WHERE job_id = ? AND dead_at IS NOT NULL ORDER BY dead_at LIMIT 1", [j.id]));
   const cat = String(dead?.category ?? "other");
-  await c.db.run("UPDATE lifecycle_jobs SET parked_at = ?, last_error = ?, lease_owner = NULL, lease_until = NULL, updated_at = ? WHERE id = ? AND lease_owner = ?", [c.deps.now(), cat, c.deps.now(), j.id, c.owner]);
+  await tag("d1", () => c.db.run("UPDATE lifecycle_jobs SET parked_at = ?, last_error = ?, lease_owner = NULL, lease_until = NULL, updated_at = ? WHERE id = ? AND lease_owner = ?", [c.deps.now(), cat, c.deps.now(), j.id, c.owner]));
   console.log(`lifecycle_job_parked kind=${j.kind} phase=${j.phase} category=${cat}`);
 }
 
@@ -419,7 +419,7 @@ export async function runJobs(env: Env, deps: Deps, budget: number, onlyId?: str
       const r = j.kind === "revoke" ? await stepRevoke(c, j) : j.kind === "purge" ? await stepPurge(c, j) : j.kind === "orphan" ? await stepOrphan(c, j) : await stepReapply(c, j);
       if (r === true) await finish(c, j);
       else if (r === "parked") await park(c, j);
-      else await c.db.run("UPDATE lifecycle_jobs SET lease_owner = NULL, lease_until = NULL WHERE id = ? AND lease_owner = ?", [j.id, c.owner]);
+      else await tag("d1", () => c.db.run("UPDATE lifecycle_jobs SET lease_owner = NULL, lease_until = NULL WHERE id = ? AND lease_owner = ?", [j.id, c.owner]));
     } catch (e) {
       // A job-level error (D1 down, the job's own DO call) backs off through lease_until; claim already skips it until then.
       const attempts = j.attempts + 1;
