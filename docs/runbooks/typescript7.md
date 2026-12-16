@@ -5,8 +5,9 @@ Audit date: 2026-12-16.
 ## Decision
 
 The repository runs TypeScript 7 for workers and ordinary TypeScript packages
-while Astro apps stay on TypeScript 6. This works without per-package pins
-because Bun workspace resolution keeps a nested copy of each declared major:
+while Astro apps stay on TypeScript 6. This works without additional pins for
+workers/packages; the Astro apps' existing direct TS 6 pins remain required so
+Bun workspace resolution keeps a nested copy of each declared major:
 
 - Root `package.json` declares `typescript: "^7.0.2"`. Workers
   (`workers/*`) and packages (`packages/*`) resolve `tsc` from the hoisted
@@ -56,8 +57,11 @@ Checked on 2026-12-16 with the split above:
 
 Measured on the same host, sequential runs (`n = 5`), with
 `bunx turbo run typecheck --force` for cold and a cached run for warm.
-Host load average was about 14 during the TS 6 run, so cold TS 6 wall times
-were noisy; medians are shown with ranges in milliseconds.
+Host load average was about 14 during the TS 6 run; the TS 7 run's load average
+was not recorded, so cold TS 6 wall times were noisy and multipliers are
+directional. Medians are shown with ranges in milliseconds. Per-package rows ran
+the package's own typecheck/build/lint script in that workspace directory (or
+the equivalent turbo filtered task).
 
 | Command | TS 6.0.3 median (range) | TS 7.0.2 median (range) | Speedup |
 |---|---|---|---|
@@ -78,7 +82,9 @@ were noisy; medians are shown with ranges in milliseconds.
 | `packages/ui` lint | 1948 (1684-2094) | 265 (227-319) | 7.4x |
 
 CI impact: the `test` job's typecheck step benefits from the cold turbo
-reduction. The `web` job is unaffected and still installs TS 6 for the apps.
-`bun install --frozen-lockfile` succeeds with both versions present; the TS 7
-package is about 3.6 MB versus about 24 MB for TS 6, and both remain installed
-to keep Astro checks working.
+reduction. The `web` job still runs Astro checks on TS 6, but the frozen
+workspace install includes both compilers. `bun install --frozen-lockfile`
+succeeds with both versions present: TS 6.0.3 is about 24 MB; TS 7.0.2 needs its
+mandatory platform binary, so installed Linux x64 footprint is about 30.6 MB
+(3.6 MB `typescript` + ~27 MB `@typescript/typescript-linux-x64`); both together
+are about 54.6 MB. Both remain installed to keep Astro checks working.
