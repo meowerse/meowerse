@@ -26,11 +26,12 @@ Read-only external scans used the same OSV-Scanner command on
 | Package | Found | Disposition | Result / exposure |
 |---|---|---|---|
 | `sharp` | `0.35.2`, 2 high: GHSA-rgj7-g3m4-5g8c, GHSA-wq5f-xc86-pv6w | **Fixed** | Upgraded Wrangler from `4.116.0` to `4.173.1`; Miniflare `5.20261208.1` pins `sharp@0.35.5`. The package was only reachable through Wrangler/Miniflare CLI and test tooling, not shipped in Workers. |
-| `undici` | `7.28.0`, 23 high/moderate/low: GHSA-2gqq-gqf2-x968, GHSA-2jfj-6hjv-fm6j, GHSA-2m5v-pch6-74hx, GHSA-3wwx-pv8p-q78v, GHSA-3xpg-4rpp-hhhm, GHSA-4cwx-7wf7-3272, GHSA-4qv8-2p9j-2685, GHSA-4w7w-5xrc-9h26, GHSA-55wc-3pg8-jfw6, GHSA-8436-99hf-9mmv, GHSA-8xcm-r25x-g524, GHSA-9fm3-97px-rjf6, GHSA-f72v-6w45-q472, GHSA-jr45-8vmc-qm54, GHSA-m8rv-5g2x-5cg5, GHSA-pmjh-fq2x-6v4x, GHSA-qrxm-fqhp-jwvm, GHSA-r53p-7pc4-xj5r, GHSA-rfgv-xxqx-mfg5, GHSA-rx4f-c7p8-82vq, GHSA-v3r7-h72x-cjcm, GHSA-w293-vg96-wgc3, GHSA-xjj6-f33q-929c | **Fixed** | The old exact pin in `wrangler@4.116.0 -> miniflare@4.20260730.0` is gone. Wrangler/Miniflare now resolves `undici@8.13.1` (OSV query returns zero advisories for `8.13.1` and `8.14.1`) and jsdom/unifont resolve `8.14.1`. Dev/CLI only; production Workers use platform `fetch`/undici. |
+| `undici` | `7.28.0`, 23 high/moderate/low: GHSA-2gqq-gqf2-x968, GHSA-2jfj-6hjv-fm6j, GHSA-2m5v-pch6-74hx, GHSA-3wwx-pv8p-q78v, GHSA-3xpg-4rpp-hhhm, GHSA-4cwx-7wf7-3272, GHSA-4qv8-2p9j-2685, GHSA-4w7w-5xrc-9h26, GHSA-55wc-3pg8-jfw6, GHSA-8436-99hf-9mmv, GHSA-8xcm-r25x-g524, GHSA-9fm3-97px-rjf6, GHSA-f72v-6w45-q472, GHSA-jr45-8vmc-qm54, GHSA-m8rv-5g2x-5cg5, GHSA-pmjh-fq2x-6v4x, GHSA-qrxm-fqhp-jwvm, GHSA-r53p-7pc4-xj5r, GHSA-rfgv-xxqx-mfg5, GHSA-rx4f-c7p8-82vq, GHSA-v3r7-h72x-cjcm, GHSA-w293-vg96-wgc3, GHSA-xjj6-f33q-929c | **Fixed** | The old exact pin in `wrangler@4.116.0 -> miniflare@4.20260730.0` is gone. Top-level `undici` moved down from `8.14.1` to `8.13.1` (used by Wrangler/Miniflare and `@cloudflare/workers-utils`), while `8.14.1` remains nested under `jsdom` and `unifont`. OSV query returns zero advisories for both `8.13.1` and `8.14.1`; no `7.x` copy remains. Dev/CLI only; production Workers use platform `fetch`/undici. |
 | `ws` | `8.21.0` in old Miniflare and `8.21.3` via `happy-dom`/`@libsql/isomorphic-ws`; 1 high: GHSA-37g9-w4hg-h9qr | **Fixed** | Updated `@cloudflare/vitest-plugin` to `1.11.3`, Wrangler to `4.173.1`, and refreshed `ws`; the lockfile now uses a single `ws@8.23.1` (fixed at `8.23.0`). The Workers web path uses the global `WebSocket`; `ws` was Node test/script and Miniflare tooling. |
 | `css-what` | `7.0.0`, 3 moderate: GHSA-2xp8-p559-r942, GHSA-4x64-245j-54h4, GHSA-9j36-46c5-8qff | **Deferred, documented** | Build-time only through `astro -> svgo@4.1.0 -> css-select@6.0.0 -> css-what` (and `svgo`'s direct dependency). No untrusted selector input is processed. The advisories are fixed only in `8.1.0`, a major release that is ESM-only and outside the `^7.0.0` ranges in `svgo` and `css-select`. Forcing an override would bypass upstream compatibility tests. Reassess when `svgo`/`css-select` supports `css-what >= 8.1.0`; until then, keep SVG selector input repository-controlled. |
 
-Upgraded dependencies (all published more than 72 hours before this audit):
+Direct workspace dependency upgrades (all published more than 72 hours before
+this audit):
 
 - `wrangler` `4.116.0 -> 4.173.1` in `workers/api`, `workers/auth`,
   `workers/auth-bot`, `workers/edge`, `workers/meowsenger`.
@@ -39,8 +40,31 @@ Upgraded dependencies (all published more than 72 hours before this audit):
   `workers/lifecycle-int`.
 - `ws` refreshed within its existing ranges to `8.23.1`.
 
-The lockfile also contains `@libsql/core@0.18.0`; the remote web/Hrana path is
-unchanged (see the driver assessment below).
+Exact transitive lockfile delta (`git diff origin/master..HEAD -- bun.lock`):
+
+- `miniflare` `4.20260730.0 -> 5.20261208.1`; old nested copies
+  (`5.20261118.0-beta` under `@cloudflare/vitest-plugin` and
+  `wrangler@4.165.0`) are removed.
+- `workerd` and all five `@cloudflare/workerd-*` platform packages
+  `1.20260730.1 -> 1.20261208.1`.
+- `esbuild` and its 26 `@esbuild/*` optional platform packages
+  `0.28.1 -> 0.28.2`.
+- `@cloudflare/workers-utils` `0.55.0 -> 0.64.0`,
+  `@cloudflare/kv-asset-handler` `0.5.0 -> 0.5.1`, and
+  `@cloudflare/unenv-preset` `2.16.1 -> 2.16.2`.
+- `@libsql/core` `0.17.4 -> 0.18.0` (transitive via `@libsql/client`); the
+  remote web/Hrana path is unchanged (see the driver assessment below).
+- `undici`: top-level moved down `8.14.1 -> 8.13.1`. The `8.14.1` entry is now
+  nested only under `jsdom` and `unifont`. Old nested `7.28.0` (Miniflare) and
+  `7.30.1` copies are removed. OSV reports zero advisories for both `8.13.1`
+  and `8.14.1`.
+- `ws` `8.21.3 -> 8.23.1`; nested `8.21.0` copies under old Miniflare entries
+  are removed.
+- Miniflare now uses `sharp@0.35.5` (old nested `0.35.2` removed; top-level
+  `sharp@0.35.5` unchanged) and adds nested
+  `@cloudflare/workers-types@5.20261208.1`, `@types/ws@8.5.10`, and
+  `zod@4.6.6`.
+- `blake3-wasm@2.1.5` is removed.
 
 ## Supply-chain cooldown exception policy
 
