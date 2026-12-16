@@ -281,6 +281,36 @@ test("a poison row (no recipient / build failure) never blocks the other rows an
   expect(await row(s, bad)).toMatchObject({ state: "delivered" });
 });
 
+test("operator requeue of a dead row (runbook SQL) clears alert state, keeps other rows, and delivers", async () => {
+  const realNow = Math.floor(Date.now() / 1000);
+  const s = await stack({ seed: 4 });
+  s.setClock(realNow);
+  await s.recipient();
+  receiver(s);
+  const id = await seedRow(s);
+  const other = await seedRow(s);
+  await s.raw.execute({
+    sql: "UPDATE lifecycle_outbox SET state = 'dead', attempts = 42, alerted_at = ?, escalated_at = ?, lease_owner = 'old', lease_until = ? WHERE event_id IN (?, ?)",
+    args: [s.now(), s.now(), s.now() + 999, id, other],
+  });
+  // the runbook SQL requeues only the named dead row with a fresh 7-day window
+  await s.raw.execute(
+    `UPDATE lifecycle_outbox SET state='pending', attempts=0, next_attempt_at=unixepoch(), deadline_at=unixepoch()+604800, alerted_at=NULL, escalated_at=NULL, lease_owner=NULL, lease_until=NULL WHERE event_id='${id}' AND state='dead'`,
+  );
+  const requeued = await row(s, id);
+  expect(requeued).toMatchObject({ state: "pending", attempts: 0, alerted_at: null, escalated_at: null, lease_owner: null, lease_until: null });
+  expect(Number(requeued.deadline_at)).toBeGreaterThanOrEqual(realNow + 604800);
+  expect(await row(s, other)).toMatchObject({ state: "dead", attempts: 42, escalated_at: realNow });
+  s.setClock(Number(requeued.next_attempt_at) + 1);
+  expect(await drain(s)).toMatchObject({ claimed: 1, delivered: 1 });
+  expect(await row(s, id)).toMatchObject({ state: "delivered", attempts: 0, last_error: null });
+  // requeue SQL is a no-op on a delivered row
+  await s.raw.execute(
+    `UPDATE lifecycle_outbox SET state='pending', attempts=0, next_attempt_at=unixepoch(), deadline_at=unixepoch()+604800, alerted_at=NULL, escalated_at=NULL WHERE event_id='${id}' AND state='dead'`,
+  );
+  expect(await row(s, id)).toMatchObject({ state: "delivered" });
+});
+
 // ---- flag off ------------------------------------------------------------------------------------------------------------------
 
 test("LIFECYCLE_EVENTS off: no drain, no verification rows, no alerts; pending rows are untouched", async () => {

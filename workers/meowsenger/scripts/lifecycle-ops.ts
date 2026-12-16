@@ -73,7 +73,7 @@ export function requeue(d1: D1, id: string, out: (l: string) => void): number {
   show("before", before);
   if (before.done_at != null) { out("refused: job is already done"); return 1; }
   if (before.parked_at == null && Number(before.dead) === 0) { out("refused: job is neither parked nor has dead items"); return 1; }
-  d1(`UPDATE lifecycle_job_items SET dead_at = NULL, attempts = 0, next_attempt_at = unixepoch() * 1000 WHERE job_id = '${id}'; UPDATE lifecycle_jobs SET parked_at = NULL, attempts = 0, lease_until = NULL WHERE id = '${id}'`);
+  d1(`UPDATE lifecycle_job_items SET dead_at = NULL, attempts = 0, next_attempt_at = unixepoch() * 1000 WHERE job_id = '${id}'; UPDATE lifecycle_jobs SET parked_at = NULL, attempts = 0, lease_owner = NULL, lease_until = NULL, last_error = NULL WHERE id = '${id}'`);
   const after = state();
   if (after) show("after", after);
   return 0;

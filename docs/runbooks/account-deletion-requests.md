@@ -14,7 +14,9 @@ in the same write transaction as the deletion (`LIFECYCLE_EVENTS="1"` shipped; M
 shipped). Meowsenger erases the user's profile, sessions, memberships, join requests and push subscriptions, erases
 the sender in surviving chats (per-chat random label, reactions and send-dedupe rows removed), and wipes rooms with
 no remaining members (including the Durable Object log). Delivery retries for up to 7 days while a receiver is
-offline; reconciliation and the restore gate cover backfills and restores. Live production acceptance evidence is
+offline (per-chat Meowsenger failures retry for about 2 days, then park the job with a daily ops alert until an
+operator requeues it per [lifecycle-events.md](lifecycle-events.md)); reconciliation and the restore gate cover
+backfills and restores. Live production acceptance evidence is
 tracked in [ecosystem-identity-status.md](ecosystem-identity-status.md); do not treat a local test as proof that the
 production cleanup finished for a specific account.
 

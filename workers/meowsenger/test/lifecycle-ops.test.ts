@@ -130,12 +130,21 @@ test("requeue: refuses a job that is neither parked nor dead, or already done", 
 
 test("requeue: a parked job is requeued by the two runbook UPDATEs, with counts before and after", () => {
   const t = remote();
-  t.db.exec(`INSERT INTO lifecycle_jobs (id, kind, sub, phase, created_at, updated_at, parked_at, attempts, lease_until) VALUES ('${JOB}', 'purge', 's', 'A', 1, 1, 5, 14, 99)`);
+  t.db.exec(`INSERT INTO lifecycle_jobs (id, kind, sub, phase, created_at, updated_at, parked_at, attempts, lease_owner, lease_until, last_error) VALUES ('${JOB}', 'purge', 's', 'A', 1, 1, 5, 14, 'old-owner', 99, 'do_call')`);
   t.db.exec(`INSERT INTO lifecycle_job_items (job_id, chat_id, op, attempts, next_attempt_at, category, dead_at) VALUES ('${JOB}', 'c1', 'erase', 14, 7, 'x', 9)`);
   const r = go(["requeue", JOB], t.d1);
   expect(r).toEqual({ code: 0, text: "before: parked=true done=false dead_items=1\nafter: parked=false done=false dead_items=0" });
-  expect(t.db.prepare("SELECT attempts, lease_until FROM lifecycle_jobs").get()).toMatchObject({ attempts: 0, lease_until: null });
+  expect(t.db.prepare("SELECT attempts, lease_owner, lease_until, last_error FROM lifecycle_jobs").get()).toMatchObject({ attempts: 0, lease_owner: null, lease_until: null, last_error: null });
+  expect(t.db.prepare("SELECT dead_at, attempts FROM lifecycle_job_items").get()).toMatchObject({ dead_at: null, attempts: 0 });
   expect(t.sent.filter((s) => /^\s*update/i.test(s))).toHaveLength(1); // both UPDATEs in ONE command
+});
+
+test("requeue: a job-level parked job (no dead items) is allowed and cleared", () => {
+  const t = remote();
+  t.db.exec(`INSERT INTO lifecycle_jobs (id, kind, sub, phase, created_at, updated_at, parked_at, attempts, lease_owner, lease_until, last_error) VALUES ('${JOB}', 'revoke', 's', 'A', 1, 1, 5, 14, 'old-owner', 99, 'do_call')`);
+  const r = go(["requeue", JOB], t.d1);
+  expect(r).toEqual({ code: 0, text: "before: parked=true done=false dead_items=0\nafter: parked=false done=false dead_items=0" });
+  expect(t.db.prepare("SELECT attempts, parked_at, lease_owner, lease_until, last_error FROM lifecycle_jobs").get()).toMatchObject({ attempts: 0, parked_at: null, lease_owner: null, lease_until: null, last_error: null });
 });
 
 test("drain-status prints unsent/total with the read time", () => {

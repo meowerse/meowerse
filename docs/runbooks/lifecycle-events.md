@@ -80,15 +80,21 @@ SELECT event_id, attempts, last_status, last_error, next_attempt_at FROM lifecyc
 
 ## Requeue / resolve / disable
 
+There is no HTTP requeue/resolve endpoint: these are operator DB commands (Turso credentials, never printed). Only a
+`dead` row changes; `WHERE ... AND state='dead'` keeps a retry from overwriting a delivered/resolved row.
+
 ```sql
--- requeue a dead row (new 7-day window)
-UPDATE lifecycle_outbox SET state='pending', attempts=0, next_attempt_at=unixepoch(), deadline_at=unixepoch()+604800, alerted_at=NULL, escalated_at=NULL WHERE event_id='<id>' AND state='dead';
+-- requeue ONE dead row (new 7-day window; clears alerts and any stale lease)
+UPDATE lifecycle_outbox SET state='pending', attempts=0, next_attempt_at=unixepoch(), deadline_at=unixepoch()+604800, alerted_at=NULL, escalated_at=NULL, lease_owner=NULL, lease_until=NULL WHERE event_id='<id>' AND state='dead';
+-- resolve a dead row only after confirming the receiver applied it (e.g. the sub is in Meowsenger erased_subjects)
+UPDATE lifecycle_outbox SET state='resolved' WHERE event_id='<id>' AND state='dead';
 -- stop sending to a recipient (events only: the recipient can still call /lifecycle/*, by design)
 UPDATE lifecycle_recipients SET status='disabled' WHERE client_id='<client_id>';
 ```
 
 NEVER `DELETE FROM lifecycle_outbox`: a pending or dead row is the only record that a deletion still has to reach a
-recipient. Delivered rows are removed by housekeeping after 30 days; dead rows are kept.
+recipient. Delivered rows are removed by housekeeping after 30 days; resolved rows after 37 days; dead rows are kept
+until an operator acts. The requeue SQL is covered by `workers/auth/test/lifecycle.outbox.test.ts`.
 
 ## Auth database restore (Turso PITR) — break-glass merge
 
@@ -158,7 +164,10 @@ Before the journal is deployed and proven (Phase J), or when it reports a gap an
 
 `OPS_ALERT_CHAT_ID` (Telegram) receives: undelivered > 24 h (once), dead (escalation repeats daily), receiver health
 reports, and (new) once a day when a receiver reports parked jobs / dead items (counts and categories only, `lifecycle_alert receiver_parked`).
-Without it alerts are log lines (`lifecycle_alert ...`). No subject ids appear in alert text.
+Without it alerts are log lines (`lifecycle_alert ...`). This repository ships `OPS_ALERT_CHAT_ID` as `""` in
+`workers/auth/wrangler.jsonc`; production must set a non-empty value (and `TELEGRAM_BOT_TOKEN` must exist) for
+Telegram delivery. No subject ids appear in alert text. A failed Telegram send returns false so the alert is retried
+on the next run (the daily receiver-health buckets release their rate-limit slot).
 
 Security-journal alerts (run whatever `LIFECYCLE_EVENTS` says; at most one per kind per day; counts only): `journal_lag pending=<n>` (oldest pending row
 > 30 min), `journal_stalled state=<failed|unconfigured>` (D1 or key unusable), `journal_gap missing=<n>` (D1 lacks a seq the checkpoint would
@@ -274,14 +283,16 @@ SQL below (the id is not secret), then requeue it:
 bun workers/meowsenger/scripts/lifecycle-ops.ts requeue job_<32 hex>
 ```
 
-It refuses a malformed id, an unknown job, a done job, and a job that is neither parked nor has dead items; it runs the two UPDATEs below in
-ONE remote command and prints `before:` / `after:` (`parked`, `done`, `dead_items`). SQL fallback (only if the script cannot be used; add `--remote`):
+It requires Cloudflare credentials for wrangler (every D1 call uses `--remote`), refuses a malformed id, an unknown job, a
+done job, and a job that is neither parked nor has dead items; it runs the two UPDATEs below in ONE remote command and
+prints `before:` / `after:` (`parked`, `done`, `dead_items`). It clears the parked state, attempts, any stale lease
+owner/lease and `last_error` on the job, and resets every item of that job. SQL fallback (only if the script cannot be used; add `--remote`):
 
 ```sql
 SELECT j.id, j.kind, j.phase, j.last_error, i.chat_id, i.op, i.attempts, i.category FROM lifecycle_jobs j
   LEFT JOIN lifecycle_job_items i ON i.job_id = j.id WHERE j.parked_at IS NOT NULL AND j.done_at IS NULL;
 UPDATE lifecycle_job_items SET dead_at = NULL, attempts = 0, next_attempt_at = unixepoch() * 1000 WHERE job_id = '<id>';
-UPDATE lifecycle_jobs SET parked_at = NULL, attempts = 0, lease_until = NULL WHERE id = '<id>';
+UPDATE lifecycle_jobs SET parked_at = NULL, attempts = 0, lease_owner = NULL, lease_until = NULL, last_error = NULL WHERE id = '<id>';
 ```
 
 ## Inspect (no subjects in logs; use SQL)

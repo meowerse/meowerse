@@ -390,14 +390,30 @@ describe("J1 / J2: per-chat items, backoff, parking", () => {
     await scheduledLifecycle(x.env, x.deps, 2 * HOUR);
     expect(x.auth.healthSeen.at(-1)).toMatchObject({ parked_jobs: 0, dead_items: 0 });
   });
-  it("a job-level error (D1 down) backs off through lease_until and parks after 14 attempts", async () => {
+  it("a job-level error (DO down) backs off through lease_until, parks after 14 attempts, reports health, and requeues", async () => {
     const x = world();
+    const l = logs();
     x.seedUser(U);
     await purge(x, U);
     x.sql.prepare("INSERT INTO lifecycle_jobs (id, kind, sub, phase, created_at, updated_at) VALUES ('rv', 'revoke', ?, 'A', 1, 1)").run(U);
-    x.w.doFail = (l) => l.startsWith("inbox.closeSessions");
+    x.w.doFail = (lbl) => lbl.startsWith("inbox.closeSessions");
+    await runJobs(x.env, x.deps, 20);
+    const first = x.rows("SELECT attempts, lease_until, parked_at FROM lifecycle_jobs WHERE id = 'rv'")[0]!;
+    expect(first).toMatchObject({ attempts: 1, parked_at: null });
+    expect(Number(first.lease_until)).toBe(x.w.now + 300_000); // 5 min backoff through lease_until
+    const skipped = x.w.doCalls.length;
+    await runJobs(x.env, x.deps, 20);
+    expect(x.w.doCalls.length).toBe(skipped); // not due yet
     for (let i = 0; i < 20; i++) { x.w.now += 7 * 3_600_000; await runJobs(x.env, x.deps, 20); }
     expect(x.rows("SELECT attempts, last_error, parked_at IS NOT NULL AS p FROM lifecycle_jobs WHERE id = 'rv'")).toEqual([{ attempts: 14, last_error: "do_call", p: 1 }]);
+    expect(logged(l)).toContain("lifecycle_job_parked kind=revoke phase=A category=do_call");
+    await scheduledLifecycle(x.env, x.deps, HOUR);
+    expect(x.auth.healthSeen.at(-1)).toMatchObject({ open_jobs: 0, parked_jobs: 1, dead_items: 0, categories: { do_call: 1 } });
+    // operator requeue (runbook updates) clears the parked state and resumes
+    x.w.doFail = undefined;
+    x.sql.prepare("UPDATE lifecycle_jobs SET parked_at = NULL, attempts = 0, lease_owner = NULL, lease_until = NULL, last_error = NULL WHERE id = 'rv'").run();
+    await runJobs(x.env, x.deps, 20);
+    expect(x.rows("SELECT attempts, last_error, done_at IS NOT NULL AS d FROM lifecycle_jobs WHERE id = 'rv'")).toEqual([{ attempts: 0, last_error: null, d: 1 }]);
   });
 });
 
@@ -657,6 +673,17 @@ describe("misc guards", () => {
     x.sql.prepare("INSERT INTO lifecycle_job_items (job_id, chat_id, op, next_attempt_at) VALUES ('gone', 'c', 'wipe', 1)").run();
     await cron(x);
     expect(x.rows("SELECT 1 FROM lifecycle_job_items")).toEqual([]);
+  });
+  it("a failed hourly health ping logs health_failed and does not block the rest of the cron", async () => {
+    const x = world();
+    const l = logs();
+    x.seedUser(U);
+    await purge(x, U);
+    await cron(x); // let the purge finish first
+    x.auth.mode = "down";
+    await scheduledLifecycle(x.env, x.deps, HOUR);
+    expect(logged(l)).toContain("health_failed 503");
+    expect(x.rows("SELECT done_at FROM lifecycle_jobs WHERE kind = 'purge'")[0]!.done_at).not.toBeNull();
   });
   it("unrelated users are untouched by the gate when Auth reports nothing", async () => {
     const x = world();
