@@ -24,7 +24,7 @@
   "devDependencies": {
     "bun-types": "^1.4.5",
     "turbo": "^2.11.13",
-    "typescript": "^6.0.3"
+    "typescript": "^7.0.2"
   },
   "packageManager": "bun@1.4.5"
 }
