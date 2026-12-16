@@ -14,7 +14,7 @@
     "secret:signing-keys": "wrangler secret put AUTH_SIGNING_KEYS"
   },
   "dependencies": {
-    "@libsql/client": "^0.17.4",
+    "@libsql/client": "^0.18.0",
     "@meowerse/auth-shared": "workspace:*"
   },
   "devDependencies": {
@@ -23,6 +23,6 @@
     "@vitest/coverage-v8": "^5.1.1",
     "jsonc-parser": "3.3.1",
     "vitest": "^5.1.1",
-    "wrangler": "4.116.0"
+    "wrangler": "4.173.1"
   }
 }
