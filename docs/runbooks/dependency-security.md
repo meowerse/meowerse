@@ -35,11 +35,14 @@ Vite on 2026-12-16 picked `8.4.2` (published 2026-12-08) instead of `8.4.4`
 (published 2026-12-15). `bun install --frozen-lockfile` succeeds, so the
 current lockfile needs no exceptions.
 
-Temporary exception, only after reviewing the release and with owner sign-off:
-pass `--minimum-release-age-excludes=<package>` for that install, or add the
-same list under `[install] minimumReleaseAgeExcludes` in `bunfig.toml`. Remove
-the exception once the package ages past 72 hours. Do not add blanket
-exceptions.
+Urgent verified security fixes may bypass the 72-hour wait. Review the
+advisory and release, use `--minimum-release-age-excludes=<package>` for a
+one-off install (or a temporary `[install] minimumReleaseAgeExcludes` entry),
+run the frozen-lockfile install plus relevant tests/typecheck, and record the
+advisory, versions, verification, and removal condition in
+`docs/security/advisories-status.md`. Owner review is required before merge,
+but the fix is not held for 72 hours. Remove the temporary configuration once
+the package ages past 72 hours. Do not add blanket exceptions.
 
 ## Dependency hygiene (Knip)
 
@@ -75,19 +78,26 @@ ranges (all older than 72 hours, so the release-age policy was respected):
 - `undici` 8.10.2 -> 8.14.1 (and top-level 8.12.4 -> 8.14.1)
 - `vite` 8.3.0 nested/8.3.8 root -> 8.4.2 (deduped, with matching `rolldown`/`postcss`)
 
-Remaining OSV findings after the update (all deferred; no blind major bumps):
+The follow-up audit on 2026-12-16 upgraded `wrangler` `4.116.0 -> 4.173.1`,
+`@cloudflare/vitest-plugin` `^1.8.5 -> ^1.11.3`, and `ws -> 8.23.1`, closing
+the old Miniflare `sharp@0.35.2`, `undici@7.28.0`, and `ws@8.21.x` findings.
+Current details and the full advisory disposition are in
+`docs/security/advisories-status.md`.
+
+Remaining OSV finding (deferred; no forced major override):
 
 | Package | Advisories | Why not fixed here | Reachability |
 |---|---|---|---|
-| `css-what` 7.0.0 | 3 moderate (GHSA-2xp8-p559-r942, GHSA-4x64-245j-54h4, GHSA-9j36-46c5-8qff) | Only fixed in 8.1.0 (major); `svgo` -> `css-select@6` requires `^7.0.0`. | Build-time only (`astro` -> `svgo`); no untrusted selector input. Revisit with a `svgo`/`css-select` upgrade. |
-| `sharp` 0.35.2 | 2 high (GHSA-rgj7-g3m4-5g8c, GHSA-wq5f-xc86-pv6w) | Exact pin inside `wrangler@4.116.0` -> `miniflare@4.20260730.0`; top-level `sharp` is already 0.35.5. | Dev/CLI only (Wrangler/Miniflare image processing); not shipped in Workers. Fix by upgrading the exact `wrangler` pin in a separate dependency PR. |
-| `undici` 7.28.0 | 23 advisories (high through low) | Exact pin inside the same `miniflare@4.20260730.0`; fixed 7.30.1 is already used by `@cloudflare/workers-utils`. | Dev/CLI only (Miniflare); production Workers use the platform `fetch`/undici runtime. Fix with the same Wrangler upgrade. |
-| `ws` 8.21.3 / nested 8.21.0 | 1 high (GHSA-37g9-w4hg-h9qr) | `miniflare` pins exact `ws@8.21.0` and `happy-dom` needs `^8.21.0`; fixed 8.23.0 needs an override or Wrangler upgrade. | Dev/test only in the bundled Worker: `@libsql/client/web` selects the `workerd`/web condition of `@libsql/isomorphic-ws`, which uses the global `WebSocket`; `ws` is used by Node tests/scripts, Miniflare and happy-dom. |
+| `css-what` 7.0.0 | 3 moderate (GHSA-2xp8-p559-r942, GHSA-4x64-245j-54h4, GHSA-9j36-46c5-8qff) | Only fixed in 8.1.0 (major, ESM-only); `svgo@4.1.0` and `css-select@6.0.0` require `^7.0.0`. | Build-time only (`astro` -> `svgo`); no untrusted selector input. Revisit when `svgo`/`css-select` supports `css-what` 8. |
 
 Database driver note: workers import `@libsql/client/web` via `@libsql/client`
-`^0.17.4` (latest is 0.18.0, a breaking 0.x minor). `@tursodatabase/serverless`
-1.4.1 is the newer fetch-only Turso serverless driver, but migrating auth/api
-DB access is a separate change and was not attempted here.
+`^0.18.0` (upgraded from `0.17.4`; published 2026-09-02). The web/Hrana code is
+unchanged; the release adds a local sqlite3 connection pool for Node scripts
+and tests. `@tursodatabase/serverless` 1.4.1 is the newer fetch-only Turso
+serverless driver, but migrating auth/api DB access is a separate
+owner-approved change and was not attempted here. See
+`docs/security/advisories-status.md` for the compatibility and performance
+assessment.
 
 ## GitHub Actions hardening
 
