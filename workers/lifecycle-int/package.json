@@ -8,7 +8,7 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@libsql/client": "^0.17.4",
+    "@libsql/client": "^0.18.0",
     "@meowerse/auth": "workspace:*",
     "@meowerse/auth-shared": "workspace:*"
   },
