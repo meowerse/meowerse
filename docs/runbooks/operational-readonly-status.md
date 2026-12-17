@@ -123,11 +123,11 @@ are currently log-only (`lifecycle_alert ...`) rather than Telegram messages, ev
    present only as a secret name. No Telegram alert was delivered or verified. Production has not exercised a
    forced failure/alert/requeue.
 2. **Deployed Meowsenger predates the newest lifecycle hardening.** Live Meowsenger `3af166a4` was deployed
-   at 2026-12-13T10:59:09Z. HEAD `465730b` includes 2026-12-16 commits `ca11b7f` and `61a4888` touching
+   at 2026-12-13T10:59:09Z. Base `465730b` (branch head `1ccbd44`) includes 2026-12-16 commits `ca11b7f` and `61a4888` touching
    `workers/meowsenger/src/lifecycle.ts` and `workers/meowsenger/scripts/lifecycle-ops.ts`. Wrangler output
    does not map version IDs to git commits, so the deployment cannot be proven to include those fixes. Live
-   Auth `cce3e2ac` was deployed 2026-12-15T18:44:26Z; HEAD has no `workers/auth/src` changes after that
-   timestamp, but HEAD also contains later documentation/dependency changes not proven deployed.
+   Auth `cce3e2ac` was deployed 2026-12-15T18:44:26Z; base `465730b` has no `workers/auth/src` changes after that
+   timestamp, but the branch also contains later documentation/dependency changes not proven deployed.
 3. **No dry runs have been approved or executed.** Live `LIFECYCLE_RECONCILE="0"` and
    `LIFECYCLE_ORPHAN_CLEANUP="0"`. `erased_subjects=1` shows a historical erased subject exists, but no
    `reconcile_dry` or `orphan_dry` counts were collected or reviewed. Irreversible `"1"` cleanup is not
