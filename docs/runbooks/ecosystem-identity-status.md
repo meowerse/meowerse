@@ -123,9 +123,11 @@ migrations or deploys were touched.
 - **Schema (Auth Turso/libSQL, additive):** `workers/auth/schema-management-tokens.sql` adds `id` (public opaque id),
   `scopes TEXT NOT NULL DEFAULT '["clients:write"]'`, `expires_at INTEGER` (epoch s; NULL = legacy non-expiring),
   `last_used_at INTEGER` (epoch s), backfills ids, and adds `idx_mgmt_tokens_id` / `idx_mgmt_tokens_owner`. Fresh
-  schema in `src/db.ts` matches; legacy rows keep working and are explicitly marked legacy in list/UI. Run once via
-  `turso db shell <db> < workers/auth/schema-management-tokens.sql` before deploying the worker (see
-  [management-tokens.md](management-tokens.md)).
+  schema in `src/db.ts` matches; legacy rows keep working and are explicitly marked legacy in list/UI. Before deploying
+  the worker, apply once with `turso db shell <db> < workers/auth/schema-management-tokens.sql` or the reviewed
+  no-Turso-CLI helper `bun workers/auth/scripts/apply-management-tokens.ts` (dry-run default, then `--apply`;
+  idempotent/partial-apply-safe). Rollback prefers a compatible hotfix preserving expiry/scopes, otherwise revoke all
+  unrevoked tokens before reverting to the old worker (see [management-tokens.md](management-tokens.md)).
 - **Backend:** `dashboard.ts` adds name validation (1–60 chars; rejects secret-shaped text), expiry allowlist
   (30 default / 90 / 180 / 365 days), scope validation (`clients:write` only), hash-only creation with one-time secret,
   owner-scoped list (no secret/hash), individual/all revocation, throttled `last_used_at` (≤1 write/300 s), and

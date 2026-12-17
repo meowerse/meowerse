@@ -182,6 +182,23 @@ test("postcondition verification fails nonzero when the trigger is not created",
   expect(r.text).toContain("FAILED postcondition: missing trigger trg_mgmt_tokens_id");
 });
 
+test("postcondition verification rejects malformed existing trigger or index metadata", async () => {
+  const raw = await baseDb();
+  const db = raw as unknown as WriteDb;
+  expect((await run((o) => main(["--apply"], db, o))).code).toBe(0);
+  await raw.execute("DROP TRIGGER trg_mgmt_tokens_id");
+  await raw.execute("CREATE TRIGGER trg_mgmt_tokens_id AFTER INSERT ON management_tokens BEGIN SELECT 1; END");
+  await raw.execute("DROP INDEX idx_mgmt_tokens_id");
+  await raw.execute("CREATE INDEX idx_mgmt_tokens_id ON management_tokens(id)");
+  const applied = await run((o) => main(["--apply"], db, o));
+  expect(applied.code).toBe(1);
+  expect(applied.text).toContain("index idx_mgmt_tokens_id is not a unique index on management_tokens(id)");
+  expect(applied.text).toContain("trigger trg_mgmt_tokens_id has unexpected definition");
+  const dry = await run((o) => main([], db, o));
+  expect(dry.code).toBe(1);
+  expect(dry.text).toContain("trigger trg_mgmt_tokens_id has unexpected definition");
+});
+
 test("usage rejects unexpected arguments", async () => {
   const raw = await baseDb();
   const r = await run((o) => main(["--drop"], raw as unknown as WriteDb, o));

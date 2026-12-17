@@ -102,11 +102,12 @@ Two application paths are supported:
    Then verify `/account#management-tokens` lists tokens, shows legacy warnings for old ones, and can create/revoke one.
    No production migration or deploy is performed by this branch.
 
-**Rollback:** Old code ignores `expires_at` and `scopes`, and the old UI has no token list, create or revoke controls.
-Simply redeploying it would make expired/finite-lifetime tokens valid again and let unscoped rows bypass the
-`clients:write` check, while lifecycle controls (names, required expiry, scope display, list, individual revoke,
-revoke-all, last-used) disappear from the dashboard. Do not silently weaken expiration or scopes. Do not drop the
-columns/indexes/trigger while new-format tokens may exist.
+**Rollback:** Old code ignores `expires_at` and `scopes`; the old UI has no token list, revoke or lifecycle controls
+but still exposes `POST /api/dev/tokens` and the one-click "generate management token" UI, so it can mint new
+non-expiring default-scope legacy tokens. Simply redeploying it would make expired/finite-lifetime tokens valid again
+and let unscoped rows bypass the `clients:write` check, while lifecycle controls (names, required expiry, scope
+display, list, individual revoke, revoke-all, last-used) disappear from the dashboard. Do not silently weaken
+expiration or scopes. Do not drop the columns/indexes/trigger while new-format tokens may exist.
 
 Preferred rollback: deploy a compatible Worker/hotfix that still enforces `expires_at` and `scopes` with the additive
 schema in place. Only if you must redeploy a pre-migration Auth worker, follow this procedure:

@@ -85,8 +85,9 @@ turso db shell <db> < workers/auth/schema-management-tokens.sql
 bun workers/auth/scripts/schema-preflight.ts
 ```
 
-Do not re-run the raw file after a partial apply; finish with `apply-management-tokens.ts --apply` (or the SQL
-remediation in the runbook). See [docs/runbooks/management-tokens.md](../../docs/runbooks/management-tokens.md) for
+Do not re-run the raw file after a partial apply; finish with `apply-management-tokens.ts --apply` (the SQL
+remediation snippet in the runbook only backfills ids and recreates the trigger after all columns/indexes exist).
+See [docs/runbooks/management-tokens.md](../../docs/runbooks/management-tokens.md) for
 checks, rollback (prefer a compatible worker/hotfix preserving expiry/scopes; before reverting to an old worker, if
 any finite-lifetime/scope-restricted unrevoked tokens exist, revoke ALL currently unrevoked tokens and verify 0, as
 old code ignores `expires_at`/`scopes`) and API examples. Do not drop the new columns while any new-format token may
