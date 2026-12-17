@@ -43,6 +43,17 @@ function assertConfig(cfg: any) {
   }
 }
 
+test("observability is privacy-safe: invocation logs off, query redacted, no destinations", () => {
+  const cfg = parseJsonc(readFileSync(new URL("../wrangler.jsonc", import.meta.url), "utf8"));
+  expect(cfg.observability).toEqual({
+    enabled: true,
+    redact_query_string: true,
+    head_sampling_rate: 1,
+    logs: { enabled: true, head_sampling_rate: 1, invocation_logs: false, persist: true, destinations: [] },
+    traces: { enabled: false },
+  });
+});
+
 test("production wrangler CORS_ORIGINS is https-only on the alxnko zones", () => {
   const cfg = parseJsonc(readFileSync(new URL("../wrangler.jsonc", import.meta.url), "utf8"));
   assertConfig(cfg);

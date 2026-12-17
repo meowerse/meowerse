@@ -56,6 +56,17 @@ test("lifecycle events ship enabled for phase B2, with the 5-minute drain cron a
   expect(cfg.triggers.crons).toEqual(["17 3 * * *", "*/5 * * * *"]);
 });
 
+test("observability is privacy-safe: invocation logs off, query redacted, no destinations", () => {
+  const cfg = parseJsonc(readFileSync(new URL("../wrangler.jsonc", import.meta.url), "utf8"));
+  expect(cfg.observability).toEqual({
+    enabled: true,
+    redact_query_string: true,
+    head_sampling_rate: 1,
+    logs: { enabled: true, head_sampling_rate: 1, invocation_logs: false, persist: true, destinations: [] },
+    traces: { enabled: false },
+  });
+});
+
 test("production vars never trust localhost or enable dev mode", () => {
   const cfg = parseJsonc(readFileSync(new URL("../wrangler.jsonc", import.meta.url), "utf8"));
   assertConfig(cfg);

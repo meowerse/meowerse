@@ -13,6 +13,21 @@
   "name": "meowsenger",
   "main": "src/index.ts",
   "compatibility_date": "2025-06-01",
+  // Privacy-safe Workers Logs: persist app console logs, never platform invocation logs
+  // (which default to URL/query + selected headers including IP). No external destinations.
+  "observability": {
+    "enabled": true,
+    "redact_query_string": true,
+    "head_sampling_rate": 1,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1,
+      "invocation_logs": false,
+      "persist": true,
+      "destinations": []
+    },
+    "traces": { "enabled": false }
+  },
   // The worker fallback (index.ts) serves the styled 404.html itself; we deliberately
   // do NOT set assets.not_found_handling (it can serve 404.html BEFORE the worker runs
   // and shadow API routes — the mistake that briefly broke the auth IdP).

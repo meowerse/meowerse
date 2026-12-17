@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { handleLogin, handleCallback } from "./oidc";
 import { sha256hex } from "./session";
 import type { AuthClient } from "@meowerse/auth";
@@ -137,6 +137,22 @@ describe("handleCallback", () => {
     const res = await handleCallback(req, env, deps(db, authOk()));
     expect(res.status).toBe(302);
     expect(res.headers.get("Location")).toBe("https://meowsenger.alxnko.eu.org/auth/login?retry=1");
+  });
+  it("callback failure logs only a safe error tag and keeps the step error response", async () => {
+    const { db } = memDb();
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const err = Object.assign(new Error("secret-code state=leak"), { code: "E_EXCHANGE" });
+    err.stack = "Error: access_token=secret-token\n at exchange";
+    const badAuth = { ...authOk(), async exchangeCode() { throw err; } } as AuthClient;
+    try {
+      const res = await handleCallback(cbReq("code=abc&state=st"), env, deps(db, badAuth));
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: "callback_error@exchange" });
+      expect(spy).toHaveBeenCalledWith("callback_error@exchange", "E_EXCHANGE");
+      expect(JSON.stringify(spy.mock.calls)).not.toMatch(/secret|leak|access_token/i);
+    } finally {
+      spy.mockRestore();
+    }
   });
   it("renders friendly HTML error page when retry already failed", async () => {
     const { db } = memDb();

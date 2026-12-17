@@ -11,6 +11,21 @@
   "name": "meowerse-auth",
   "main": "src/index.ts",
   "compatibility_date": "2025-06-01",
+  // Privacy-safe Workers Logs: persist app console logs, never platform invocation logs
+  // (which default to URL/query + selected headers including IP). No external destinations.
+  "observability": {
+    "enabled": true,
+    "redact_query_string": true,
+    "head_sampling_rate": 1,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1,
+      "invocation_logs": false,
+      "persist": true,
+      "destinations": []
+    },
+    "traces": { "enabled": false }
+  },
   // @libsql/client/web pulls node builtins; nodejs_compat resolves them in workerd.
   "compatibility_flags": ["nodejs_compat"],
   // ONE Worker on auth.alxnko.eu.org serves the Astro UI (static assets) AND all

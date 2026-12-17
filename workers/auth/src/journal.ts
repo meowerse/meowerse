@@ -67,7 +67,18 @@ interface Pending {
   body: string;
 }
 
-const logFail = (what: string, e: unknown): void => console.error(`journal_${what}_failed ${String((e as { message?: unknown } | null)?.message ?? "").slice(0, 80)}`);
+/** Safe error tag: code or class name only, never raw driver message/stack (which may carry secrets or PII). */
+function errorTag(e: unknown): string {
+  const x = e as { code?: unknown; name?: unknown; message?: unknown } | null;
+  const code = typeof x?.code === "string" || typeof x?.code === "number" ? String(x.code) : "";
+  if (/^[A-Za-z0-9_.:-]{1,64}$/.test(code)) return code;
+  const message = typeof x?.message === "string" ? x.message : "";
+  if (/^journal_[a-z0-9_]{1,48}$/.test(message)) return message;
+  const name = typeof x?.name === "string" ? x.name : "";
+  return /^[A-Za-z0-9_$]{1,64}$/.test(name) ? name : "unknown";
+}
+
+const logFail = (what: string, e: unknown): void => console.error(`journal_${what}_failed`, errorTag(e));
 
 /** Copy up to FLUSH_BATCH oldest pending rows to D1, then delete them from Turso. Returns rows copied. Never throws. */
 export async function flushJournal(db: DbClient, env: Env, limit = FLUSH_BATCH, opts: { bumpAttempts?: boolean } = {}): Promise<number> {

@@ -3,7 +3,7 @@ import { createSession, sessionCookie, clearCookie, TXN_COOKIE, AccountDeletedEr
 import { isErased } from "./erased";
 import type { Env } from "./types";
 import type { Deps } from "./deps";
-import { readCookies } from "./security";
+import { errorTag, readCookies } from "./security";
 import { upsertUser, type UserInfo } from "./users";
 
 const SCOPES = "openid profile verified";
@@ -155,7 +155,8 @@ export async function handleCallback(req: Request, env: Env, deps: Deps): Promis
   } catch (e) {
     if (e instanceof AccountDeletedError) return bad("account_deleted", req);
     // Never a silent 500: log server-side (wrangler tail), return a generic step code.
-    console.error("callback_error@" + step + ":", (e as Error)?.stack ?? String(e));
+    // Error tag only: raw stack/driver messages can carry secrets or request data.
+    console.error("callback_error@" + step, errorTag(e));
     return bad("callback_error@" + step, req);
   }
 }

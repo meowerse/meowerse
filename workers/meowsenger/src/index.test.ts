@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import worker, { handle } from "./index";
 import type { Env } from "./types";
 
@@ -369,6 +369,28 @@ describe("default fetch export", () => {
     const res = await worker.fetch(new Request("https://meowsenger-api.alxnko.dev/health"), fetchEnv);
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ ok: true });
+  });
+
+  it("top-level 500 logs only a safe error tag, never raw message/stack secrets", async () => {
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const err = Object.assign(new Error("secret-db-url postgres://user:pass"), { code: "D1_BOOM" });
+    err.stack = "Error: bearer secret-token\n at handler";
+    const boom = {
+      CORS_ORIGINS: "https://meowsenger.alxnko.dev",
+      get DB(): never { throw err; },
+    } as unknown as Env;
+    try {
+      const res = await worker.fetch(
+        new Request("https://meowsenger.alxnko.dev/api/chats", { headers: { Origin: "https://meowsenger.alxnko.dev", Cookie: "__Host-mw_session=zzz" } }),
+        boom,
+      );
+      expect(res.status).toBe(500);
+      expect(await res.json()).toEqual({ error: "internal error" });
+      expect(spy).toHaveBeenCalledWith("meowsenger fetch error", "D1_BOOM");
+      expect(JSON.stringify(spy.mock.calls)).not.toMatch(/secret|postgres|bearer/i);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
 

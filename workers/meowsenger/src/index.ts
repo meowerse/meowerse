@@ -3,7 +3,7 @@ import { SID_HEADER, type Env } from "./types";
 // can bind CONVERSATION (wrangler.jsonc) and register its SQLite migration.
 export { Conversation } from "./conversation";
 export { UserInbox } from "./inbox";
-import { corsHeaders, json, NO_STORE, originPermitted, retryAfter } from "./security";
+import { corsHeaders, errorTag, json, NO_STORE, originPermitted, retryAfter } from "./security";
 import { type Deps, prodDeps } from "./deps";
 import { handleLogin, handleCallback } from "./oidc";
 import { handleSession, handleLogout } from "./api";
@@ -318,7 +318,8 @@ export default {
       return await handle(request, env, prodDeps(env), ctx);
     } catch (e) {
       // Log server-side (surfaces in `wrangler tail`); client still gets a generic 500.
-      console.error("meowsenger fetch error:", (e as Error)?.stack ?? String(e));
+      // Error tag only: raw stack/driver messages can carry secrets or request data.
+      console.error("meowsenger fetch error", errorTag(e));
       return json({ error: "internal error" }, 500, corsHeaders(request.headers.get("Origin"), env));
     }
   },
