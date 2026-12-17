@@ -1205,14 +1205,14 @@ function asBool(v: string | undefined): boolean {
 /** Developer dashboard API (session-authed, owner-scoped). Spec §8. */
 async function handleDev(req: Request, env: Env, deps: Deps, cors: Record<string, string>, sub: string, ctx?: ExecutionContext): Promise<Response> {
   const db = deps.getDb();
+  const sec = { ...cors, ...securityHeaders() };
   const cookies = parseCookies(req.headers.get("Cookie"));
   const session = await lookupSession(db, cookies[`__Host-${SESS_COOKIE}`], now(deps), ctx);
-  if (!session) return json({ error: "no_session" }, 401, cors);
+  if (!session) return json({ error: "no_session" }, 401, sec);
 
   if (sub === "clients" && req.method === "GET") {
-    return json({ clients: await listClients(db, session.accountId), csrf: session.csrf }, 200, { ...cors, ...securityHeaders() });
+    return json({ clients: await listClients(db, session.accountId), csrf: session.csrf }, 200, sec);
   }
-  const sec = { ...cors, ...securityHeaders() };
   if (sub === "tokens" && req.method === "GET") {
     if (!(await checkRateLimit(db, `mgmt-token-list:${session.accountId}`, { limit: 120, windowSec: 60, now: now(deps) })).allowed) return tooMany("rate_limited", 60, sec);
     return json({
@@ -1223,7 +1223,7 @@ async function handleDev(req: Request, env: Env, deps: Deps, cors: Record<string
     }, 200, sec);
   }
   const p = await readParams(req);
-  if (!validateCsrf(p.csrf ?? "", session.csrf)) return json({ error: "bad_csrf" }, 403, cors);
+  if (!validateCsrf(p.csrf ?? "", session.csrf)) return json({ error: "bad_csrf" }, 403, sec);
 
   if (sub === "clients") {
     const res = await createClient(db, {

@@ -408,7 +408,7 @@ export function normalizeManagementScopes(raw: unknown): { ok: true; scopes: str
 }
 
 function parseStoredScopes(raw: unknown): string[] {
-  if (raw == null || raw === "") return [...DEFAULT_MANAGEMENT_SCOPES];
+  if (raw == null) return [...DEFAULT_MANAGEMENT_SCOPES];
   try {
     const parsed = JSON.parse(String(raw)) as unknown;
     if (!Array.isArray(parsed)) return [];

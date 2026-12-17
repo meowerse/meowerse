@@ -199,6 +199,14 @@ export async function run(argv: string[], d: Deps): Promise<number> {
       const want = expect ? expect.split(",").filter(Boolean).sort() : [];
       out(`schema_diff=${diff.length ? diff.join(",") : "none"}`);
       if (JSON.stringify(diff) !== JSON.stringify(want)) fail(expect ? `schema_diff_unexpected expected=${want.join(",")}` : "schema_differs");
+      if (!diff.includes("management_tokens") && !diff.includes("management_tokens.id")) {
+        const missing = await count(db, "SELECT COUNT(*) AS n FROM management_tokens WHERE id IS NULL");
+        out(`mgmt_token_missing_ids=${missing}`);
+        if (missing > 0) fail("mgmt_token_missing_ids_nonzero");
+        const trigger = (await db.execute("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_mgmt_tokens_id'")).rows.length;
+        out(`mgmt_token_id_trigger=${trigger ? "present" : "missing"}`);
+        if (!trigger) fail("mgmt_token_id_trigger_missing");
+      }
       if (!argv.includes("--deploy-check")) {
         const client = flagVal(argv, "--client") ?? MEOWSENGER_CLIENT;
         const service = serviceFor(client);

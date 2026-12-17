@@ -28,8 +28,29 @@ async function exec(argv: string[], raw: Awaited<ReturnType<typeof prod>> | unde
 test("clean prod: no diff, client eligible, recipient state reported, exit 0", async () => {
   const r = await exec([], await prod({ recipient: "pending" }));
   expect(r.text).toContain("schema_diff=none");
+  expect(r.text).toContain("mgmt_token_missing_ids=0");
+  expect(r.text).toContain("mgmt_token_id_trigger=present");
   expect(r.text).toContain("client=eligible recipient=pending recipient_hosts_ok=true");
   expect(r.code).toBe(0);
+});
+
+test("management token rollout checks fail on a NULL token id or a missing id trigger", async () => {
+  const raw = await prod();
+  await raw.execute({
+    sql: "INSERT INTO management_tokens (token_hash, owner_account_id, label) VALUES (?, 'acct_system', 'legacy')",
+    args: ["a".repeat(64)],
+  });
+  await raw.execute("UPDATE management_tokens SET id = NULL"); // unique index permits NULLs
+  const missing = await exec([], raw);
+  expect(missing.code).toBe(1);
+  expect(missing.text).toContain("mgmt_token_missing_ids=1");
+  expect(missing.text).toContain("mgmt_token_missing_ids_nonzero");
+
+  const raw2 = await prod();
+  await raw2.execute("DROP TRIGGER trg_mgmt_tokens_id");
+  const noTrigger = await exec([], raw2);
+  expect(noTrigger.code).toBe(1);
+  expect(noTrigger.text).toContain("mgmt_token_id_trigger=missing");
 });
 
 test("a missing table, index and column are each reported exactly (planted drop turns the check red)", async () => {

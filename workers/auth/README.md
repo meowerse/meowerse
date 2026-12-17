@@ -58,18 +58,21 @@ client display names that match protected meowerse brand names (in addition to `
 ## Management-token migration (owner-run, before deploy)
 
 Production runs with `SKIP_MIGRATIONS=1`, so apply the additive migration once before deploying a worker that uses
-its new columns. It adds `id`, `scopes`, `expires_at` and `last_used_at`, assigns public ids to existing rows, and
-leaves existing tokens non-expiring (`expires_at NULL`) with `clients:write` scope so current integrations keep
-working and are explicitly surfaced as legacy in the UI. It contains one idempotent `UPDATE` backfill, so run it with
-`turso db shell` (which also works for the other files in that directory):
+its new columns. It adds `id`, `scopes`, `expires_at` and `last_used_at`, assigns public ids to existing rows, adds
+the `trg_mgmt_tokens_id` AFTER INSERT trigger (so old-worker inserts without an id during rollout/rollback get one),
+and leaves existing tokens non-expiring (`expires_at NULL`) with `clients:write` scope so current integrations keep
+working and are explicitly surfaced as legacy in the UI. It contains an idempotent `UPDATE` backfill and trigger
+(plain `ALTER TABLE` re-runs stop at duplicate-column errors, as expected), so run it with `turso db shell`
+(`apply-sql.ts` accepts only additive DDL and refuses the file):
 
 ```bash
 turso db shell <db> < workers/auth/schema-management-tokens.sql
-bun workers/auth/scripts/schema-preflight.ts   # expect schema_diff=none before deploy
+bun workers/auth/scripts/schema-preflight.ts   # expect schema_diff=none, mgmt_token_missing_ids=0, mgmt_token_id_trigger=present
 ```
 
-See [docs/runbooks/management-tokens.md](../../docs/runbooks/management-tokens.md) for checks, rollback and API examples.
-Do not drop the new columns while any new-format token may still be in use.
+See [docs/runbooks/management-tokens.md](../../docs/runbooks/management-tokens.md) for checks, rollback (revoke
+expired/unscoped rows before old code; id backfill/trigger before re-upgrade) and API examples. Do not drop the new
+columns while any new-format token may still be in use.
 
 ## Develop
 

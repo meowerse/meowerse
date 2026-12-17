@@ -222,7 +222,7 @@ export default function ManagementTokens({ base, csrf }: { base: string; csrf: s
                   <span className="mw-muted"> · scope: <code className="mono" data-case="preserve">{t.scopes.join(", ") || "none"}</code> · {t.lastUsedAt != null ? `last used ${formatEpoch(t.lastUsedAt)}` : "never used"} · created {formatIso(t.createdAt)}</span>
                   {t.legacy && <span className="mw-muted" style={{ display: "block" }}>legacy tokens do not expire. revoke it and create a new token with an expiry date when you can.</span>}
                 </span>
-                <Button size="sm" variant="danger" onClick={() => setConfirm({ kind: "one", token: t })}>revoke</Button>
+                <Button size="sm" variant="danger" aria-label={`revoke ${t.name}`} onClick={() => setConfirm({ kind: "one", token: t })}>revoke</Button>
               </div>
             ))}
           </div>

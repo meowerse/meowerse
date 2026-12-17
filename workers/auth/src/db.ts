@@ -141,6 +141,13 @@ export const SCHEMA: string[] = [
   )`,
   `CREATE UNIQUE INDEX IF NOT EXISTS idx_mgmt_tokens_id ON management_tokens(id)`,
   `CREATE INDEX IF NOT EXISTS idx_mgmt_tokens_owner ON management_tokens(owner_account_id, revoked_at)`,
+  // Old workers during rollout/rollback insert rows without id; assign a public id so unique NULLs never collide.
+  `CREATE TRIGGER IF NOT EXISTS trg_mgmt_tokens_id
+    AFTER INSERT ON management_tokens
+    WHEN NEW.id IS NULL
+    BEGIN
+      UPDATE management_tokens SET id = 'mt_' || lower(hex(randomblob(12))) WHERE token_hash = NEW.token_hash;
+    END`,
   // --- Telegram ticket (slice 2) ---
   `CREATE TABLE IF NOT EXISTS login_tickets (
     ticket_id  TEXT PRIMARY KEY, nonce_hash TEXT NOT NULL,
@@ -372,10 +379,12 @@ export function prodDeps(env: Env): Deps {
  * PROD ONE-SHOT (management token lifecycle; additive columns + backfill, run ONCE BEFORE deploying the worker that
  * reads them): `workers/auth/schema-management-tokens.sql` adds id/scopes/expires_at/last_used_at, gives every existing
  * row a public id, and keeps existing tokens as explicitly non-expiring legacy tokens (expires_at NULL) with the
- * least-privilege clients:write scope. It contains one idempotent UPDATE backfill, so run it with `turso db shell`
- * (apply-sql.ts accepts only DDL and would refuse the file before running anything). Verify with
- * `bun workers/auth/scripts/schema-preflight.ts` expecting `schema_diff=none` before deploy. Rollback of the worker
- * deploy = previous version; the new columns/indexes stay and old code ignores them.
+ * least-privilege clients:write scope. It contains an idempotent UPDATE backfill and an AFTER INSERT trigger that
+ * assigns ids to old-worker rows, so run it with `turso db shell` (apply-sql.ts accepts only additive DDL and would
+ * refuse the file before running anything). Verify with `bun workers/auth/scripts/schema-preflight.ts` expecting
+ * `schema_diff=none`, `mgmt_token_missing_ids=0` and `mgmt_token_id_trigger=present` before deploy. Rollback needs the
+ * runbook procedure (revoke expired/unscoped rows before old code; backfill/trigger before re-upgrade); the new
+ * columns/indexes/trigger stay and old code ignores them.
  *
  * PROD ONE-SHOT (account self-deletion step-up table; additive, idempotent, safe to re-run). Apply BEFORE
  * enabling ACCOUNT_DELETE_ENABLED. Until then the cron prune of this table is skipped (housekeeping checks

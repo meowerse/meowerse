@@ -115,7 +115,7 @@ while the operator has enabled them for your client.
 ## Config-as-code
 
 Provision a client from a manifest instead of the dashboard (idempotent upsert
-by name via a management token you create under `/developers`):
+by name via a management token you create under `/account#management-tokens`):
 
 ```ts
 import { defineAuthClient, provision } from "@meowerse/auth";

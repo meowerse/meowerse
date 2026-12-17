@@ -31,6 +31,8 @@ describe("ManagementTokens", () => {
     expect(screen.getByText(/never used/)).not.toBeNull();
     expect(screen.getByText(/last used/)).not.toBeNull();
     expect(screen.getAllByText("clients:write").length).toBeGreaterThan(0);
+    expect(screen.getByRole("button", { name: "revoke CI deploy" })).not.toBeNull();
+    expect(screen.getByRole("button", { name: "revoke old integration" })).not.toBeNull();
     expect(fetchSpy.mock.calls[0]![0]).toBe("https://api/api/dev/tokens");
     expect(fetchSpy.mock.calls[0]![1]?.credentials).toBe("include");
     expect(screen.queryByText("mgmt_")).toBeNull();
@@ -94,11 +96,11 @@ describe("ManagementTokens", () => {
     });
     page();
     await screen.findByText("CI deploy");
-    fireEvent.click(screen.getByRole("button", { name: "revoke" }));
+    fireEvent.click(screen.getByRole("button", { name: "revoke CI deploy" }));
     expect(await screen.findByText("revoke CI deploy?")).not.toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "cancel" }));
     expect(posts).toHaveLength(0);
-    fireEvent.click(screen.getByRole("button", { name: "revoke" }));
+    fireEvent.click(screen.getByRole("button", { name: "revoke CI deploy" }));
     fireEvent.click((await screen.findAllByRole("button", { name: "revoke token" })).at(-1)!);
     await waitFor(() => expect(screen.queryByText("CI deploy")).toBeNull());
     expect(posts).toEqual([{ url: "https://api/api/dev/tokens/revoke", body: { csrf: "c", token_id: "mt_active" } }]);

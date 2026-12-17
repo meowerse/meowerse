@@ -45,6 +45,12 @@ test("dev token API: session + CSRF, create once, hash-only storage, active list
   expect([noSess.status, await noSess.json()]).toEqual([401, { error: "no_session" }]);
   const badCsrf = await s.call("/api/dev/tokens", { sess: sess.raw, body: { csrf: "wrong", name: "CI" } });
   expect(badCsrf.status).toBe(403);
+  for (const denied of [noSess, badCsrf]) {
+    expect(denied.headers.get("Cache-Control")).toContain("no-store");
+    expect(denied.headers.get("Referrer-Policy")).toBe("no-referrer");
+    expect(denied.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    expect(denied.headers.get("Content-Security-Policy")).toContain("frame-ancestors 'none'");
+  }
 
   const createRes = await s.call("/api/dev/tokens", { sess: sess.raw, body: { csrf: sess.csrf, name: " CI deploy ", expires_in_days: "90", scopes: "clients:write" } });
   expect(createRes.status).toBe(200);

@@ -162,6 +162,15 @@ test("authenticate: expiry, revocation, scopes, legacy rows, last-used throttlin
     args: [await sha256Hex(badScopeToken), OWNER, NOW + 3600],
   });
   expect(await authenticateManagementToken(db, badScopeToken, NOW)).toEqual({ ownerId: OWNER, scopes: [], tokenHash: await sha256Hex(badScopeToken) });
+
+  // Empty stored scopes are malformed (fails closed); only NULL/missing keeps the legacy clients:write default.
+  const emptyScopeToken = "mgmt_empty_scope";
+  await db.execute({
+    sql: "INSERT INTO management_tokens (id, token_hash, owner_account_id, label, scopes, expires_at) VALUES ('mt_empty', ?, ?, 'empty', '', ?)",
+    args: [await sha256Hex(emptyScopeToken), OWNER, NOW + 3600],
+  });
+  expect(await authenticateManagementToken(db, emptyScopeToken, NOW)).toEqual({ ownerId: OWNER, scopes: [], tokenHash: await sha256Hex(emptyScopeToken) });
+  expect((await listManagementTokens(db, OWNER, NOW)).find((t) => t.id === "mt_empty")).toMatchObject({ scopes: [] });
 });
 
 test("a last_used_at metadata write failure never rejects a valid management token and logs no secret", async () => {
@@ -228,6 +237,26 @@ test("account deletion removes every management token for that owner", async () 
   expect(await verifyManagementToken(db, c.token, NOW)).toBe(OTHER);
 });
 
+test("fresh SCHEMA trigger assigns ids to old-worker inserts without id/expires_at", async () => {
+  const db = await freshDb();
+  const oldToken = "mgmt_old_worker_insert";
+  const oldHash = await sha256Hex(oldToken);
+  // Exact INSERT shape of the pre-lifecycle worker: no id, scopes, expires_at or last_used_at columns.
+  await db.execute({
+    sql: "INSERT INTO management_tokens (token_hash, owner_account_id, label) VALUES (?, ?, 'old worker')",
+    args: [oldHash, OWNER],
+  });
+  const row = await one(db, "SELECT * FROM management_tokens WHERE token_hash = ?", [oldHash]);
+  expect(row.id).toMatch(/^mt_[0-9a-f]{24}$/);
+  expect(row.scopes).toBe('["clients:write"]');
+  expect(row.expires_at).toBeNull();
+  expect(row.revoked_at).toBeNull();
+  const list = await listManagementTokens(db, OWNER, NOW);
+  expect(list).toEqual([expect.objectContaining({ id: row.id, name: "old worker", legacy: true, scopes: ["clients:write"] })]);
+  expect(await revokeManagementToken(db, OWNER, String(row.id))).toBe(true);
+  expect(await verifyManagementToken(db, oldToken, NOW)).toBeNull();
+});
+
 test("schema-management-tokens.sql migrates legacy rows in place, preserves them and matches SCHEMA", async () => {
   const db = createClient({ url: ":memory:" }) as unknown as DbClient;
   for (const stmt of SCHEMA.filter((s) => !/management_tokens|idx_mgmt_tokens/.test(s))) await db.execute(stmt);
@@ -257,6 +286,25 @@ test("schema-management-tokens.sql migrates legacy rows in place, preserves them
   expect(await verifyManagementToken(db, legacyToken, NOW)).toBe(OWNER);
   const list = await listManagementTokens(db, OWNER, NOW);
   expect(list).toEqual([expect.objectContaining({ id: row.id, name: "existing ci", legacy: true, expiresAt: null, scopes: ["clients:write"] })]);
+
+  // The trigger covers old-worker inserts between migration and deploy (and after rollback).
+  const oldWorkerToken = "mgmt_post_migration_old_worker";
+  await db.execute({
+    sql: "INSERT INTO management_tokens (token_hash, owner_account_id, label) VALUES (?, ?, 'between deploy')",
+    args: [await sha256Hex(oldWorkerToken), OWNER],
+  });
+  const inserted = await one(db, "SELECT * FROM management_tokens WHERE token_hash = ?", [await sha256Hex(oldWorkerToken)]);
+  expect(inserted.id).toMatch(/^mt_[0-9a-f]{24}$/);
+  expect(inserted.expires_at).toBeNull();
+  expect(inserted.scopes).toBe('["clients:write"]');
+
+  // Backfill remediation is idempotent (never churns existing ids) and the trigger is present in both schemas.
+  await db.execute("UPDATE management_tokens SET id = 'mt_' || lower(hex(randomblob(12))) WHERE id IS NULL");
+  await db.execute("UPDATE management_tokens SET id = 'mt_' || lower(hex(randomblob(12))) WHERE id IS NULL");
+  expect((await one(db, "SELECT id FROM management_tokens WHERE token_hash = ?", [legacyHash])).id).toBe(row.id);
+  expect((await one(db, "SELECT id FROM management_tokens WHERE token_hash = ?", [await sha256Hex(oldWorkerToken)])).id).toBe(inserted.id);
+  expect((await one(db, "SELECT COUNT(*) AS n FROM management_tokens WHERE id IS NULL")).n).toBe(0);
+  expect((await one(db, "SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_mgmt_tokens_id'")).n).toBe(1);
 
   const actualDdl = (await db.execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND type IN ('table','index') AND name NOT LIKE 'sqlite_%'")).rows.map((r) => String(r.sql));
   expect(schemaDiff(schemaOf(SCHEMA), schemaOf(actualDdl))).toEqual([]);
