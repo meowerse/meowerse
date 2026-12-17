@@ -1,0 +1,533 @@
+{
+  "status": "proposal",
+  "schemaVersion": 1,
+  "prefix": "--meow-",
+  "sourceSchema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "Meow shared design tokens v1",
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["schemaVersion", "profile", "colors", "typography", "spacing", "radius"],
+    "properties": {
+      "schemaVersion": { "const": 1 },
+      "profile": { "type": "string", "pattern": "^[a-z][a-z0-9-]+$" },
+      "colors": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["dark", "light"],
+        "properties": {
+          "dark": { "$ref": "#/$defs/themeColors" },
+          "light": { "$ref": "#/$defs/themeColors" }
+        }
+      },
+      "typography": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["weights"],
+        "properties": {
+          "scale": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "xs": { "$ref": "#/$defs/px" },
+              "sm": { "$ref": "#/$defs/px" },
+              "md": { "$ref": "#/$defs/px" },
+              "base": { "$ref": "#/$defs/px" },
+              "lg": { "$ref": "#/$defs/px" },
+              "xl": { "$ref": "#/$defs/px" },
+              "2xl": { "$ref": "#/$defs/px" }
+            }
+          },
+          "weights": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["regular", "medium", "semibold", "bold"],
+            "properties": {
+              "regular": { "$ref": "#/$defs/weight" },
+              "medium": { "$ref": "#/$defs/weight" },
+              "semibold": { "$ref": "#/$defs/weight" },
+              "bold": { "$ref": "#/$defs/weight" }
+            }
+          }
+        }
+      },
+      "spacing": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["1", "2", "3", "4", "5", "6", "7", "8"],
+        "properties": {
+          "1": { "$ref": "#/$defs/px" },
+          "2": { "$ref": "#/$defs/px" },
+          "3": { "$ref": "#/$defs/px" },
+          "4": { "$ref": "#/$defs/px" },
+          "5": { "$ref": "#/$defs/px" },
+          "6": { "$ref": "#/$defs/px" },
+          "7": { "$ref": "#/$defs/px" },
+          "8": { "$ref": "#/$defs/px" }
+        }
+      },
+      "radius": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["sm", "md", "lg"],
+        "properties": {
+          "sm": { "$ref": "#/$defs/px" },
+          "md": { "$ref": "#/$defs/px" },
+          "lg": { "$ref": "#/$defs/px" },
+          "xl": { "$ref": "#/$defs/px" }
+        }
+      }
+    },
+    "$defs": {
+      "px": {
+        "type": "integer",
+        "minimum": 0,
+        "description": "Whole CSS pixels; typography scale is emitted as rem (value / 16), spacing and radius with px."
+      },
+      "weight": {
+        "type": "integer",
+        "minimum": 100,
+        "maximum": 900,
+        "description": "CSS font-weight number."
+      },
+      "themeColors": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "bg",
+          "surface",
+          "surface-raised",
+          "fg",
+          "fg-muted",
+          "line",
+          "accent",
+          "on-accent",
+          "accent-text",
+          "success",
+          "warning",
+          "danger",
+          "info",
+          "focus",
+          "scrim"
+        ],
+        "properties": {
+          "bg": { "type": "string", "minLength": 1 },
+          "surface": { "type": "string", "minLength": 1 },
+          "surface-raised": { "type": "string", "minLength": 1 },
+          "fg": { "type": "string", "minLength": 1 },
+          "fg-muted": { "type": "string", "minLength": 1 },
+          "line": { "type": "string", "minLength": 1 },
+          "accent": { "type": "string", "minLength": 1 },
+          "on-accent": { "type": "string", "minLength": 1 },
+          "accent-text": { "type": "string", "minLength": 1 },
+          "success": { "type": "string", "minLength": 1 },
+          "warning": { "type": "string", "minLength": 1 },
+          "danger": { "type": "string", "minLength": 1 },
+          "info": { "type": "string", "minLength": 1 },
+          "focus": { "type": "string", "minLength": 1 },
+          "scrim": { "type": "string", "minLength": 1 }
+        }
+      }
+    }
+  },
+  "cssNaming": {
+    "colors": "--meow-color-<color-key>",
+    "fontSize": "--meow-font-size-<scale-key>",
+    "fontWeight": "--meow-font-weight-<weight-key>",
+    "spacing": "--meow-space-<1..8>",
+    "radius": "--meow-radius-<sm|md|lg|xl>"
+  },
+  "profiles": {
+    "graphite": {
+      "schemaVersion": 1,
+      "profile": "graphite",
+      "colors": {
+        "dark": {
+          "bg": "#0a0a0b",
+          "surface": "#151517",
+          "surface-raised": "#1a1a1d",
+          "fg": "#ededeb",
+          "fg-muted": "#b3b3af",
+          "line": "#232326",
+          "accent": "#00ff82",
+          "on-accent": "#06170d",
+          "accent-text": "#00ff82",
+          "success": "#3ddc84",
+          "warning": "#ffb454",
+          "danger": "#ff6b63",
+          "info": "#7cc4ff",
+          "focus": "#00ff82",
+          "scrim": "rgba(0, 0, 0, 0.6)"
+        },
+        "light": {
+          "bg": "#e9e8e4",
+          "surface": "#dfded9",
+          "surface-raised": "#f7f6f3",
+          "fg": "#1a1a1c",
+          "fg-muted": "#46464a",
+          "line": "#cfcec8",
+          "accent": "#00ff82",
+          "on-accent": "#06170d",
+          "accent-text": "#0a6e3c",
+          "success": "#11652f",
+          "warning": "#8a5200",
+          "danger": "#b42318",
+          "info": "#1d5fa8",
+          "focus": "#0a6e3c",
+          "scrim": "rgba(20, 20, 22, 0.4)"
+        }
+      },
+      "typography": {
+        "scale": {
+          "xs": 12,
+          "sm": 13,
+          "md": 14,
+          "base": 16,
+          "lg": 20,
+          "xl": 28,
+          "2xl": 40
+        },
+        "weights": {
+          "regular": 400,
+          "medium": 500,
+          "semibold": 600,
+          "bold": 700
+        }
+      },
+      "spacing": {
+        "1": 4,
+        "2": 8,
+        "3": 12,
+        "4": 16,
+        "5": 24,
+        "6": 32,
+        "7": 48,
+        "8": 64
+      },
+      "radius": {
+        "sm": 2,
+        "md": 4,
+        "lg": 8
+      }
+    },
+    "quiet": {
+      "schemaVersion": 1,
+      "profile": "quiet",
+      "colors": {
+        "dark": {
+          "bg": "#0b0c0f",
+          "surface": "#121419",
+          "surface-raised": "#191c23",
+          "fg": "#f4f1ea",
+          "fg-muted": "#a7a29a",
+          "line": "#262a33",
+          "accent": "#3ddc97",
+          "on-accent": "#07130d",
+          "accent-text": "#3ddc97",
+          "success": "#57c99b",
+          "warning": "#f2b544",
+          "danger": "#f06a6a",
+          "info": "#7aa7ff",
+          "focus": "#7cf7c4",
+          "scrim": "#000000a3"
+        },
+        "light": {
+          "bg": "#f7f3ec",
+          "surface": "#ffffff",
+          "surface-raised": "#ffffff",
+          "fg": "#15161a",
+          "fg-muted": "#6b675f",
+          "line": "#e1d9cc",
+          "accent": "#3ddc97",
+          "on-accent": "#07130d",
+          "accent-text": "#14734f",
+          "success": "#155e44",
+          "warning": "#f2b544",
+          "danger": "#b3261e",
+          "info": "#2457c5",
+          "focus": "#14734f",
+          "scrim": "#15161a5c"
+        }
+      },
+      "typography": {
+        "weights": {
+          "regular": 400,
+          "medium": 500,
+          "semibold": 600,
+          "bold": 700
+        }
+      },
+      "spacing": {
+        "1": 4,
+        "2": 8,
+        "3": 12,
+        "4": 16,
+        "5": 24,
+        "6": 32,
+        "7": 48,
+        "8": 64
+      },
+      "radius": {
+        "sm": 8,
+        "md": 10,
+        "lg": 12,
+        "xl": 16
+      }
+    }
+  },
+  "mappings": {
+    "graphite": {
+      "consumers": [
+        {
+          "repo": "meowerse",
+          "apps": ["meowsenger", "auth", "web"],
+          "source": "packages/ui/design/tokens.json",
+          "output": "packages/ui/src/styles/tokens.gen.css"
+        },
+        {
+          "repo": "alxnko.dev",
+          "apps": ["alxnko.dev"],
+          "source": "design/tokens.json",
+          "output": "src/styles/tokens.css"
+        }
+      ],
+      "colors": {
+        "bg": { "path": "semantic.{mode}.bg", "existingCss": "--c-bg" },
+        "surface": { "path": "semantic.{mode}.surface", "existingCss": "--c-surface" },
+        "surface-raised": { "path": "semantic.{mode}.surfaceRaised", "existingCss": "--c-surface-raised" },
+        "fg": { "path": "semantic.{mode}.fg", "existingCss": "--c-fg" },
+        "fg-muted": { "path": "semantic.{mode}.fgMuted", "existingCss": "--c-fg-muted" },
+        "line": { "path": "semantic.{mode}.line", "existingCss": "--c-line" },
+        "accent": { "path": "semantic.{mode}.accentFill", "existingCss": "--c-accent-fill" },
+        "on-accent": { "path": "semantic.{mode}.onAccent", "existingCss": "--c-on-accent" },
+        "accent-text": { "path": "semantic.{mode}.accent", "existingCss": "--c-accent" },
+        "success": { "path": "semantic.{mode}.ok", "existingCss": "--c-ok" },
+        "warning": { "path": "semantic.{mode}.warn", "existingCss": "--c-warn" },
+        "danger": { "path": "semantic.{mode}.danger", "existingCss": "--c-danger" },
+        "info": { "path": "semantic.{mode}.info", "existingCss": "--c-info" },
+        "focus": { "path": "semantic.{mode}.focus", "existingCss": "--c-focus" },
+        "scrim": { "path": "semantic.{mode}.scrim", "existingCss": "--c-scrim" }
+      },
+      "typography": {
+        "scale": {
+          "xs": { "path": "type.scale[0]", "existingCss": "--fs-1" },
+          "sm": { "path": "type.scale[1]", "existingCss": "--fs-2" },
+          "md": { "path": "type.scale[2]", "existingCss": "--fs-3" },
+          "base": { "path": "type.scale[3]", "existingCss": "--fs-4" },
+          "lg": { "path": "type.scale[4]", "existingCss": "--fs-5" },
+          "xl": { "path": "type.scale[5]", "existingCss": "--fs-6" },
+          "2xl": { "path": "type.scale[6]", "existingCss": "--fs-7" }
+        },
+        "weights": {
+          "regular": { "existingCss": null, "status": "new canonical variable; current CSS literals include 400" },
+          "medium": { "existingCss": null, "status": "new canonical variable; current CSS literals include 500" },
+          "semibold": { "existingCss": null, "status": "new canonical variable; current CSS literals include 600" },
+          "bold": { "existingCss": null, "status": "new canonical variable; current CSS literals include 700" }
+        }
+      },
+      "spacing": {
+        "1": { "path": "space[1]", "existingCss": "--sp-1" },
+        "2": { "path": "space[2]", "existingCss": "--sp-2" },
+        "3": { "path": "space[3]", "existingCss": "--sp-3" },
+        "4": { "path": "space[4]", "existingCss": "--sp-4" },
+        "5": { "path": "space[5]", "existingCss": "--sp-5" },
+        "6": { "path": "space[6]", "existingCss": "--sp-6" },
+        "7": { "path": "space[7]", "existingCss": "--sp-7" },
+        "8": { "path": "space[8]", "existingCss": "--sp-8" }
+      },
+      "radius": {
+        "sm": { "path": "radius.s", "existingCss": "--r-s" },
+        "md": { "path": "radius.m", "existingCss": "--r-m" },
+        "lg": { "path": "radius.l", "existingCss": "--r-l" },
+        "xl": { "status": "absent; keep local/unset" }
+      },
+      "notes": [
+        "alxnko.dev wraps --c-accent, --c-accent-fill, --c-on-accent and --c-focus with var(--rgb-*, fallback); alias canonical properties to those existing properties in the same scope so custom RGB accent still works.",
+        "space[0] is 0 and is not emitted today; keep 0 as a literal or a local alias, not a canonical token."
+      ]
+    },
+    "quiet": {
+      "consumers": [
+        {
+          "repo": "meowquiz",
+          "apps": ["meowquiz"],
+          "source": "design/tokens.json",
+          "output": "src/styles/tokens.gen.css"
+        }
+      ],
+      "colors": {
+        "bg": { "path": "presets.quiet.{mode}.bg", "existingCss": "--bg" },
+        "surface": { "path": "presets.quiet.{mode}.surface", "existingCss": "--surface" },
+        "surface-raised": { "path": "presets.quiet.{mode}.raised", "existingCss": "--raised" },
+        "fg": { "path": "presets.quiet.{mode}.text", "existingCss": "--text" },
+        "fg-muted": { "path": "presets.quiet.{mode}.muted", "existingCss": "--muted" },
+        "line": { "path": "presets.quiet.{mode}.line", "existingCss": "--line" },
+        "accent": { "path": "presets.quiet.{mode}.accent", "existingCss": "--accent" },
+        "on-accent": { "path": "presets.quiet.{mode}.accentInk", "existingCss": "--accent-ink" },
+        "accent-text": { "path": "presets.quiet.{mode}.accentText", "existingCss": "--accent-text" },
+        "success": { "path": "presets.quiet.{mode}.success", "existingCss": "--success" },
+        "warning": { "path": "presets.quiet.{mode}.warning", "existingCss": "--warning" },
+        "danger": { "path": "presets.quiet.{mode}.danger", "existingCss": "--danger" },
+        "info": { "path": "presets.quiet.{mode}.info", "existingCss": "--info" },
+        "focus": { "path": "presets.quiet.{mode}.focus", "existingCss": "--focus" },
+        "scrim": { "path": "presets.quiet.{mode}.scrim", "existingCss": "--scrim" }
+      },
+      "typography": {
+        "scale": {
+          "status": "deferred",
+          "reason": "MeowQuiz has no type-scale tokens; font sizes are CSS literals. Do not invent values or map Graphite sizes during additive adoption."
+        },
+        "weights": {
+          "regular": { "existingCss": null, "status": "new canonical variable; current CSS literals include 400" },
+          "medium": { "existingCss": null, "status": "new canonical variable; current CSS literals include 500" },
+          "semibold": { "existingCss": null, "status": "new canonical variable; current CSS literals include 600" },
+          "bold": { "existingCss": null, "status": "new canonical variable; current CSS literals include 700" }
+        }
+      },
+      "spacing": {
+        "1": { "path": "space.xs", "existingCss": "--space-xs" },
+        "2": { "path": "space.sm", "existingCss": "--space-sm" },
+        "3": { "path": "space.md", "existingCss": "--space-md" },
+        "4": { "path": "space.lg", "existingCss": "--space-lg" },
+        "5": { "path": "space.xl", "existingCss": "--space-xl" },
+        "6": { "path": "space.xxl", "existingCss": "--space-xxl" },
+        "7": { "path": "space.xxxl", "existingCss": "--space-xxxl" },
+        "8": { "path": "space.huge", "existingCss": "--space-huge" }
+      },
+      "radius": {
+        "sm": { "path": "radius.sm", "existingCss": "--radius-sm" },
+        "md": { "path": "radius.md", "existingCss": "--radius-md" },
+        "lg": { "path": "radius.lg", "existingCss": "--radius-lg" },
+        "xl": { "path": "radius.xl", "existingCss": "--radius-xl" }
+      },
+      "notes": [
+        "MeowQuiz runtime appearance overrides --bg, --surface, --accent, --accent-text, --focus and related variables inline on :root; emit canonical aliases in the same root/theme blocks referencing those variables.",
+        "brand, control, faint, sunken, elevation, team colors, scrimFloor and legacy accent/background remain local identity tokens."
+      ]
+    }
+  },
+  "generation": {
+    "runtimeDependencies": false,
+    "approach": "Each repo's existing build-time generator appends --meow-* aliases inside every theme/scoping block, keeping current custom properties authoritative during migration. Aliases reference existing local custom properties, not duplicated raw values.",
+    "themeScopes": {
+      "meowerse": [
+        ":root",
+        ":root[data-theme=\"light\"]",
+        "@media (prefers-color-scheme: light) :root:not([data-theme=\"dark\"])",
+        ".mw-theme--dark",
+        ".mw-theme--light"
+      ],
+      "alxnko.dev": [
+        ":root",
+        ":root[data-theme=\"light\"]",
+        "@media (prefers-color-scheme: light) :root:not([data-theme=\"dark\"])"
+      ],
+      "meowquiz": [":root", "[data-theme=\"light\"]"]
+    },
+    "units": {
+      "typographyScale": "input whole px, emit rem as value / 16",
+      "spacing": "emit px",
+      "radius": "emit px"
+    },
+    "checks": [
+      "Keep existing exact-CSS --check/CI checks; add a MeowQuiz tokens:check mode because bun run check currently regenerates tokens.gen.css in place before CI diffs it.",
+      "Add a local schema/mapping test that asserts every canonical v1 property is emitted in each required theme scope and no canonical key is misspelled."
+    ]
+  },
+  "drift": {
+    "local": [
+      "Generated canonical CSS matches committed output and local token source mapping.",
+      "Every v1 canonical property exists in required theme blocks for each profile.",
+      "Contrast guards run against resolved local values (including custom appearance paths where applicable)."
+    ],
+    "crossRepo": [
+      "Graphite canonical values remain identical between @meowerse/ui and alxnko.dev via the existing tokens-drift check plus canonical property comparison; keep allowed-local exclusions explicit.",
+      "Quiet is validated against schema and role coverage, not compared for value equality with Graphite; intentional visual divergence stays.",
+      "Do not treat a missing sibling checkout in CI as a pass for a release gate: keep release/local hard failure, or check out both token files explicitly where cross-repo CI parity is required."
+    ]
+  },
+  "accessibility": {
+    "requiredContrastPairs": [
+      ["fg", "bg", 4.5],
+      ["fg", "surface", 4.5],
+      ["fg", "surface-raised", 4.5],
+      ["fg-muted", "bg", 4.5],
+      ["fg-muted", "surface", 4.5],
+      ["fg-muted", "surface-raised", 4.5],
+      ["accent-text", "bg", 4.5],
+      ["accent-text", "surface", 4.5],
+      ["accent-text", "surface-raised", 4.5],
+      ["on-accent", "accent", 4.5],
+      ["focus", "bg", 3],
+      ["focus", "surface", 3],
+      ["focus", "surface-raised", 3]
+    ],
+    "statusHandling": "Status roles are semantic colors, not automatically safe text colors. Check concrete text/icon pairs when used; fill/border/decorative usage must be tested against its adjacent surface or documented as non-text.",
+    "knownGaps": [
+      {
+        "profile": "quiet",
+        "mode": "light",
+        "pair": "warning on bg/surface",
+        "ratios": [1.66, 1.83],
+        "minimum": 4.5,
+        "action": "Do not use warning as text without a darkened light-theme value or dedicated warning ink token; current MeowQuiz test does not check warning contrast."
+      },
+      {
+        "profile": "quiet",
+        "mode": "dark/light",
+        "pair": "faint on bg/surface",
+        "ratios": {
+          "dark": [3.65, 3.43],
+          "light": [3.02, 3.34]
+        },
+        "action": "faint is a lower-contrast local role; do not map it to Graphite fgSubtle (which is guarded at 4.5) or promote it as shared text."
+      }
+    ],
+    "keepLocalGuards": [
+      "Meowerse existing CONTRAST_PAIRS, input/focus boundary pairs and geometry/color guards.",
+      "alxnko.dev ANSI, line visibility, dynamic RGB accent checks and scene-token checks.",
+      "MeowQuiz scrimFloor, teamInk/team-slot contrast, web manifest theme synchronization and custom appearance contrast-nudging tests."
+    ]
+  },
+  "migration": {
+    "versioning": "schemaVersion is an integer. Additive optional roles/profiles stay in v1; renaming/removing a required role or changing a property's meaning requires v2 plus a compatibility period. Token value changes are reviewed normal token changes, not schema bumps.",
+    "phases": [
+      {
+        "phase": 0,
+        "name": "Audit and contract",
+        "status": "this branch",
+        "scope": "Docs and proposal JSON only; no production/UI changes."
+      },
+      {
+        "phase": 1,
+        "name": "Additive canonical aliases",
+        "scope": "Emit --meow-* aliases in each existing generator and theme scope; keep old vars and visual output unchanged. Add exact-CSS check for MeowQuiz. Verify runtime custom accent/appearance paths still resolve.",
+        "acceptance": "No production CSS value changes; all existing tests pass; each profile exposes v1 properties in every theme block."
+      },
+      {
+        "phase": 2,
+        "name": "Contract and contrast gates",
+        "scope": "Add local canonical mapping/schema tests, canonical contrast pairs, and cross-repo drift comparison for Graphite; document Quiet warning gap and defer or fix with visual review.",
+        "acceptance": "CI catches canonical property drift and missing roles locally; cross-repo drift check is explicit and non-silent at release."
+      },
+      {
+        "phase": 3,
+        "name": "Adopt canonical references",
+        "scope": "New UI uses --meow-* first; migrate runtime override code (alxnko.dev RGB accent, MeowQuiz appearance) to set both canonical and legacy vars as needed. Tokenize MeowQuiz typography only in a separate reviewed pass.",
+        "acceptance": "All migrated callsites pass visual/accessibility checks; legacy vars still work for unmigrated code."
+      },
+      {
+        "phase": 4,
+        "name": "Retire legacy layer",
+        "scope": "Remove deprecated local vars/aliases only after references reach zero; bump schemaVersion only for breaking contract changes.",
+        "acceptance": "No stale references; rollback path documented."
+      }
+    ],
+    "openBeforeAdoption": [
+      "Choose a canonical home for the schema file outside audit docs and how copies are synced/checked across repos.",
+      "Decide whether MeowQuiz typography scale is tokenized later and what its values are; do not import Graphite's scale silently.",
+      "Resolve or explicitly constrain Quiet light warning text usage; make warning role text or non-text in the shared contract.",
+      "Decide whether cross-repo drift runs in CI with explicit checkout or remains a release/local hard gate."
+    ]
+  }
+}
