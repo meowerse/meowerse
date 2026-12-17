@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { readCookies, corsHeaders, randomId } from "./security";
+import { readCookies, corsHeaders, errorTag, randomId } from "./security";
 import type { Env } from "./types";
 
 describe("randomId", () => {
@@ -26,6 +26,23 @@ describe("readCookies", () => {
   });
   it("skips a malformed segment with no '='", () => {
     expect(readCookies("bare; a=1")).toEqual({ a: "1" });
+  });
+});
+
+describe("errorTag", () => {
+  it("returns only a safe code or class name, never message or stack", () => {
+    const err = Object.assign(new Error("secret-driver-dsn token=abc"), { code: "E_DRIVER" });
+    err.stack = "Error: secret-stack\n at db.ts:1";
+    expect(errorTag(err)).toBe("E_DRIVER");
+    expect(errorTag(err)).not.toMatch(/secret|token/);
+  });
+  it("falls back to error name, then unknown; rejects unsafe values", () => {
+    expect(errorTag(new TypeError("secret-message"))).toBe("TypeError");
+    expect(errorTag({ code: "bad code with spaces", name: "RangeError" })).toBe("RangeError");
+    expect(errorTag({ code: 42 })).toBe("42");
+    expect(errorTag({ name: "secret name", message: "secret" })).toBe("unknown");
+    expect(errorTag(null)).toBe("unknown");
+    expect(errorTag("secret-string")).toBe("unknown");
   });
 });
 

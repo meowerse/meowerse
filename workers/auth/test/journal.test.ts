@@ -376,3 +376,27 @@ test("M3 checkpoint older than 15 minutes that cannot advance raises ONE journal
   await scheduledJournal(w2.s.deps, w2.s.env as never);
   expect(w2.alerts().filter((t) => t.includes("journal_checkpoint_stale"))).toHaveLength(0);
 });
+
+test("journal failure logs only a safe error code/class, never raw driver message, stack or secrets", async () => {
+  const w = await world();
+  await w.s.raw.execute("INSERT INTO journal_pending (id, at, kind, body) VALUES ('jr_log', 1, 'client_deleted', '{}')");
+  const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const coded = Object.assign(new Error("secret-driver-dsn postgres://user:pass"), { code: "D1_BOOM" });
+    coded.stack = "Error: token=secret-token\n at d1.ts:1";
+    w.j.ctl.onRun = (sql) => { if (sql.startsWith("INSERT OR IGNORE INTO journal")) throw coded; };
+    expect(await w.flush()).toBe(0);
+    expect(spy).toHaveBeenCalledWith("journal_flush_failed", "D1_BOOM");
+    expect(JSON.stringify(spy.mock.calls)).not.toMatch(/secret|postgres|token/i);
+
+    spy.mockClear();
+    const plain = new Error("secret-plain-driver-message");
+    plain.stack = "Error: secret-stack\n at d1.ts:2";
+    w.j.ctl.onRun = (sql) => { if (sql.startsWith("INSERT OR IGNORE INTO journal")) throw plain; };
+    expect(await w.flush()).toBe(0);
+    expect(spy).toHaveBeenCalledWith("journal_flush_failed", "Error");
+    expect(JSON.stringify(spy.mock.calls)).not.toMatch(/secret|postgres|token/i);
+  } finally {
+    spy.mockRestore();
+  }
+});

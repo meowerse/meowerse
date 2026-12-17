@@ -7,6 +7,21 @@
   "name": "bot0",
   "main": "src/index.js",
   "compatibility_date": "2025-06-01",
+  // Privacy-safe Workers Logs: persist app console logs, never platform invocation logs
+  // (the webhook URL path carries PATH_SECRET and headers include IP). No external destinations.
+  "observability": {
+    "enabled": true,
+    "redact_query_string": true,
+    "head_sampling_rate": 1,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1,
+      "invocation_logs": false,
+      "persist": true,
+      "destinations": []
+    },
+    "traces": { "enabled": false }
+  },
   "workers_dev": true
   // BOT_KV is referenced optionally in code (env?.BOT_KV). No KV namespace is
   // currently bound in production. To enable sleep-mode dedup, create one and add:

@@ -15,6 +15,22 @@
   "name": "meowerse-auth-bot",
   "main": "src/index.ts",
   "compatibility_date": "2025-06-01",
+  // Privacy-safe Workers Logs: never persist invocation logs (the webhook URL path carries
+  // PATH_SECRET and headers include IP), and redact query strings if invocation logs are ever re-enabled.
+  // No external destinations.
+  "observability": {
+    "enabled": true,
+    "redact_query_string": true,
+    "head_sampling_rate": 1,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1,
+      "invocation_logs": false,
+      "persist": true,
+      "destinations": []
+    },
+    "traces": { "enabled": false }
+  },
   // In-zone custom domain (wrangler auto-provisions the DNS record + cert). Disabling
   // workers_dev removes the WAF-bypassing *.workers.dev URL — flipped to false only
   // AFTER the Telegram webhook is re-pointed to the custom domain (kept true during

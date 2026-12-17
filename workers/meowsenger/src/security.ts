@@ -64,6 +64,15 @@ export function corsHeaders(origin: string | null, env: Env): Record<string, str
 /** Cache-Control for every private/authenticated response (safe-by-default). */
 export const NO_STORE = "no-store";
 
+/** Safe error tag: code or class name only, never raw message/stack/args (which may carry secrets or PII). */
+export function errorTag(e: unknown): string {
+  const x = e as { code?: unknown; name?: unknown } | null;
+  const code = typeof x?.code === "string" || typeof x?.code === "number" ? String(x.code) : "";
+  if (/^[A-Za-z0-9_.:-]{1,64}$/.test(code)) return code;
+  const name = typeof x?.name === "string" ? x.name : "";
+  return /^[A-Za-z0-9_$]{1,64}$/.test(name) ? name : "unknown";
+}
+
 /**
  * JSON response. Safe by default: `Cache-Control: private, no-store` unless the
  * caller's `extra` supplies its own Cache-Control (matched case-insensitively, since
