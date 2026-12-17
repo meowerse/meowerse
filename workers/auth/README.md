@@ -61,18 +61,36 @@ Production runs with `SKIP_MIGRATIONS=1`, so apply the additive migration once b
 its new columns. It adds `id`, `scopes`, `expires_at` and `last_used_at`, assigns public ids to existing rows, adds
 the `trg_mgmt_tokens_id` AFTER INSERT trigger (so old-worker inserts without an id during rollout/rollback get one),
 and leaves existing tokens non-expiring (`expires_at NULL`) with `clients:write` scope so current integrations keep
-working and are explicitly surfaced as legacy in the UI. It contains an idempotent `UPDATE` backfill and trigger
-(plain `ALTER TABLE` re-runs stop at duplicate-column errors, as expected), so run it with `turso db shell`
-(`apply-sql.ts` accepts only additive DDL and refuses the file):
+working and are explicitly surfaced as legacy in the UI. The raw SQL file is additive but **not fully rerunnable**:
+its `ALTER TABLE ... ADD COLUMN` statements are unconditional and stop at duplicate-column errors, including after a
+partial apply. `apply-sql.ts` accepts only additive DDL and refuses the file (it includes an `UPDATE` backfill and
+trigger).
+
+Safe fallback when the Turso CLI is unavailable (idempotent, interruption-safe, dry-run/read-only by default; uses
+the same `DATABASE_URL` / `DATABASE_AUTH_TOKEN` env names as `schema-preflight.ts` and never logs them):
 
 ```bash
-turso db shell <db> < workers/auth/schema-management-tokens.sql
+bun workers/auth/scripts/apply-management-tokens.ts            # dry run / read-only check
+bun workers/auth/scripts/apply-management-tokens.ts --apply    # add missing columns/backfill/indexes/trigger + verify
 bun workers/auth/scripts/schema-preflight.ts   # expect schema_diff=none, mgmt_token_missing_ids=0, mgmt_token_id_trigger=present
 ```
 
-See [docs/runbooks/management-tokens.md](../../docs/runbooks/management-tokens.md) for checks, rollback (revoke
-expired/unscoped rows before old code; id backfill/trigger before re-upgrade) and API examples. Do not drop the new
-columns while any new-format token may still be in use.
+`--apply` inspects `pragma_table_info('management_tokens')` before each `ADD COLUMN`, skips existing columns (so a
+partial apply can be finished), backfills NULL ids, creates both indexes and the trigger `IF NOT EXISTS`, verifies
+4 columns / 2 indexes / trigger / `missing_ids=0`, exits nonzero with a clear message on failure, and never drops
+anything. With the Turso CLI available, the raw file may instead be applied once in a single shot:
+
+```bash
+turso db shell <db> < workers/auth/schema-management-tokens.sql
+bun workers/auth/scripts/schema-preflight.ts
+```
+
+Do not re-run the raw file after a partial apply; finish with `apply-management-tokens.ts --apply` (or the SQL
+remediation in the runbook). See [docs/runbooks/management-tokens.md](../../docs/runbooks/management-tokens.md) for
+checks, rollback (prefer a compatible worker/hotfix preserving expiry/scopes; before reverting to an old worker, if
+any finite-lifetime/scope-restricted unrevoked tokens exist, revoke ALL currently unrevoked tokens and verify 0, as
+old code ignores `expires_at`/`scopes`) and API examples. Do not drop the new columns while any new-format token may
+still be in use.
 
 ## Develop
 

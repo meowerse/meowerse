@@ -51,19 +51,38 @@ Production Auth runs on Turso with `SKIP_MIGRATIONS=1`. The schema change is add
 `last_used_at`, backfills ids for existing rows, creates `idx_mgmt_tokens_id` / `idx_mgmt_tokens_owner` and adds the
 `trg_mgmt_tokens_id` AFTER INSERT trigger. The trigger assigns `mt_...` ids to rows inserted without one by the old
 worker during the migration-to-deploy window or after a rollback (the unique index allows multiple NULL ids, which
-would otherwise list as `id: ""` and collide in the UI). The file includes an idempotent `UPDATE` backfill and
-idempotent trigger, but plain `ALTER TABLE` cannot be conditional: `apply-sql.ts` (additive DDL only) deliberately
-refuses the whole file, so run it with `turso db shell` and once only. A re-run stops at duplicate-column errors;
-that is expected. If an earlier partial apply already added the columns but not the trigger, use the idempotent
-backfill/trigger remediation SQL in the rollback section instead (still before deploy).
+would otherwise list as `id: ""` and collide in the UI). Never run production from this branch; the owner applies it.
+
+Two application paths are supported:
+
+- **Safe fallback without the Turso CLI (preferred; idempotent and interruption-safe):**
+  `workers/auth/scripts/apply-management-tokens.ts` connects through the same environment names as
+  `schema-preflight.ts` (`DATABASE_URL`, optional `DATABASE_AUTH_TOKEN`; never printed). Without `--apply` it is a
+  read-only dry run that prints the missing pieces. With `--apply` it inspects `pragma_table_info('management_tokens')`
+  before each `ADD COLUMN` (skipping columns that already exist, so a partial apply can be finished), backfills NULL
+  ids, creates both indexes and the trigger with `IF NOT EXISTS`, verifies the postconditions (4 columns, 2 indexes,
+  trigger, `missing_ids=0`), exits nonzero with a clear message on failure, and never drops anything:
+  ```bash
+  bun workers/auth/scripts/apply-management-tokens.ts            # dry run / read-only check
+  bun workers/auth/scripts/apply-management-tokens.ts --apply    # apply missing pieces and verify
+  ```
+- **Single-shot raw SQL when the Turso CLI is available:**
+  `turso db shell <db> < workers/auth/schema-management-tokens.sql`. The raw file is additive and backwards compatible,
+  but it is **not fully rerunnable**: its `ALTER TABLE ... ADD COLUMN` statements are unconditional, so a re-run
+  (including after a partial apply) stops at duplicate-column errors. Do not re-run the raw file after a partial apply;
+  use `apply-management-tokens.ts --apply` to add the remaining columns/indexes/backfill/trigger.
+  `apply-sql.ts` (additive DDL only) deliberately refuses the whole file before running anything because it includes
+  the `UPDATE` backfill and trigger.
 
 1. Verify the base table exists:
    `turso db shell <db> "SELECT name FROM sqlite_master WHERE type='table' AND name='management_tokens';"` (expect 1 row).
-2. Apply: `turso db shell <db> < workers/auth/schema-management-tokens.sql`.
-3. STOP CHECK: expect all four columns, both indexes, the trigger and zero null ids:
+   Without the Turso CLI, the helper script performs this STOP check itself and exits nonzero if the table is missing.
+2. Apply using one of the paths above (the script without `--apply` first to review the plan).
+3. STOP CHECK: expect all four columns, both indexes, the trigger and zero null ids (the script verifies these same
+   postconditions and prints `columns=4/4 indexes=2/2 trigger=present missing_ids=0` before exiting 0):
    ```sql
-   SELECT column FROM pragma_table_info('management_tokens')
-    WHERE column IN ('id','scopes','expires_at','last_used_at'); -- 4 rows
+   SELECT name FROM pragma_table_info('management_tokens')
+    WHERE name IN ('id','scopes','expires_at','last_used_at'); -- 4 rows
    SELECT name FROM sqlite_master WHERE type='index'
     AND name IN ('idx_mgmt_tokens_id','idx_mgmt_tokens_owner'); -- 2 rows
    SELECT name FROM sqlite_master WHERE type='trigger'
@@ -77,32 +96,44 @@ backfill/trigger remediation SQL in the rollback section instead (still before d
 5. Deploy the Auth worker through the normal gate/deploy path (`bash infra/cloudflare/deploy-auth.sh` after preflight).
 6. Post-deploy check: run `bun workers/auth/scripts/schema-preflight.ts` again and confirm `schema_diff=none`,
    `mgmt_token_missing_ids=0`, `mgmt_token_id_trigger=present`, plus
-   `SELECT COUNT(*) AS missing_ids FROM management_tokens WHERE id IS NULL; -- 0` via `turso db shell`.
+   `SELECT COUNT(*) AS missing_ids FROM management_tokens WHERE id IS NULL; -- 0` via `turso db shell` (or any local
+   libSQL client; without Turso CLI, `bun workers/auth/scripts/apply-management-tokens.ts` dry run reports
+   `already applied ... missing_ids=0`).
    Then verify `/account#management-tokens` lists tokens, shows legacy warnings for old ones, and can create/revoke one.
    No production migration or deploy is performed by this branch.
 
-**Rollback:** old code does not enforce `expires_at` or `scopes`, and the old UI has no token list, create or revoke
-controls. Simply redeploying it would make expired tokens valid again and let unscoped rows bypass the
+**Rollback:** Old code ignores `expires_at` and `scopes`, and the old UI has no token list, create or revoke controls.
+Simply redeploying it would make expired/finite-lifetime tokens valid again and let unscoped rows bypass the
 `clients:write` check, while lifecycle controls (names, required expiry, scope display, list, individual revoke,
-revoke-all, last-used) disappear from the dashboard. Do not drop the columns/indexes/trigger while new-format tokens
-may exist. Procedure:
+revoke-all, last-used) disappear from the dashboard. Do not silently weaken expiration or scopes. Do not drop the
+columns/indexes/trigger while new-format tokens may exist.
 
-1. While the new worker is still deployed, revoke every expired or unscoped row (applies across owners; safe and
-   idempotent; use the UI/API or `turso db shell`):
+Preferred rollback: deploy a compatible Worker/hotfix that still enforces `expires_at` and `scopes` with the additive
+schema in place. Only if you must redeploy a pre-migration Auth worker, follow this procedure:
+
+1. While the new worker is still deployed, check whether any unrevoked token depends on finite lifetime or scope
+   enforcement (the old worker would ignore both):
    ```sql
-   UPDATE management_tokens
-      SET revoked_at = datetime('now')
+   SELECT COUNT(*) AS affected
+     FROM management_tokens
     WHERE revoked_at IS NULL
-      AND ((expires_at IS NOT NULL AND expires_at <= unixepoch())
-           OR scopes IS NULL OR scopes <> '["clients:write"]');
+      AND (expires_at IS NOT NULL OR scopes IS NULL OR scopes <> '["clients:write"]');
    ```
-   If you cannot accept old code ignoring future expiry, revoke all tokens from the UI/API before rolling back and
-   recreate them after re-upgrading.
-2. Redeploy the previous Auth worker. The added columns/indexes/trigger stay; old code ignores them. Existing
-   non-revoked tokens keep working. During rollback the old worker may insert rows without `id`/`expires_at`; the
-   trigger fills `id`, and `scopes` defaults to `["clients:write"]`. These rows show as legacy after re-upgrade.
-3. Before re-upgrading, remediate any NULL ids (safe to re-run; also re-creates the trigger if missing). Use
-   `turso db shell`, not `apply-sql.ts`:
+2. If `affected > 0`, revoke **ALL** currently unrevoked tokens before redeploying the old worker (use the UI/API or
+   SQL; the old worker cannot list/revoke them and would accept expired/finite-lifetime tokens and bypass scopes):
+   ```sql
+   UPDATE management_tokens SET revoked_at = datetime('now') WHERE revoked_at IS NULL;
+   SELECT COUNT(*) AS unrevoked FROM management_tokens WHERE revoked_at IS NULL; -- expect 0 (STOP if > 0)
+   ```
+   Do not proceed while `unrevoked > 0`; tokens must be recreated after re-upgrading (choose the compatible hotfix if
+   all integrations must stay live). If `affected = 0`, only non-expiring default-scope legacy rows remain and old
+   code keeps equivalent enforcement.
+3. Redeploy the previous Auth worker. The added columns/indexes/trigger stay; old code ignores them. During rollback
+   the old worker may insert rows without `id`/`expires_at`; the trigger fills `id`, and `scopes` defaults to
+   `["clients:write"]`. These rows show as legacy after re-upgrade.
+4. Before re-upgrading, remediate any NULL ids and ensure the columns/indexes/trigger are present. Run
+   `bun workers/auth/scripts/apply-management-tokens.ts --apply` (safe to re-run; it skips existing columns and
+   recreates missing indexes/trigger/backfill). If using `turso db shell` instead:
    ```sql
    UPDATE management_tokens SET id = 'mt_' || lower(hex(randomblob(12))) WHERE id IS NULL;
    CREATE TRIGGER IF NOT EXISTS trg_mgmt_tokens_id
@@ -115,8 +146,9 @@ may exist. Procedure:
    Then verify `SELECT COUNT(*) AS missing_ids FROM management_tokens WHERE id IS NULL; -- 0`, run
    `bun workers/auth/scripts/schema-preflight.ts` (`schema_diff=none`, `mgmt_token_missing_ids=0`,
    `mgmt_token_id_trigger=present`), and only then deploy the new worker. If the migration was never applied at all,
-   apply the full `schema-management-tokens.sql` file first instead of this remediation snippet.
-4. Legacy rows with `expires_at IS NULL` remain non-expiring and are explicitly flagged in the new UI; revoke and
+   apply the full migration first (`apply-management-tokens.ts --apply`, or the full
+   `schema-management-tokens.sql` file once via `turso db shell`) instead of this remediation snippet.
+5. Legacy rows with `expires_at IS NULL` remain non-expiring and are explicitly flagged in the new UI; revoke and
    replace them when convenient.
 
 ## Tests / evidence
@@ -124,6 +156,13 @@ may exist. Procedure:
 - `workers/auth/test/management-tokens.test.ts`: validation, hash-only storage, expiry/scopes, throttled last-used,
   list without secret/hash, individual/all revocation, legacy compatibility, account deletion cleanup, migration file
   and schema diff.
+- `workers/auth/test/management-tokens-migration.test.ts`: local libSQL rehearsal of
+  `workers/auth/scripts/apply-management-tokens.ts`: dry run leaves schema untouched, legacy row migration keeps
+  tokens valid, old-worker inserts get trigger ids, partial application succeeds, re-run is idempotent, missing base
+  table stops, postcondition failure exits nonzero, and `schema-preflight.ts` expects
+  `schema_diff=none`, `mgmt_token_missing_ids=0`, `mgmt_token_id_trigger=present` afterwards.
+- `workers/auth/scripts/apply-management-tokens.ts`: owner-run safe fallback when the Turso CLI is unavailable
+  (dry-run by default; idempotent/interruption-safe `--apply`; verifies columns/indexes/trigger/ids; never drops).
 - `workers/auth/test/management-tokens.http.test.ts`: session/CSRF auth, rate limits, security headers, management API
   auth/scope/expiry, last-used throttle, revocation, legacy rows, audit events/secrets.
 - `workers/auth/test/delete-account-atomic.test.ts`, `delete-account-race.test.ts`, `accounts.test.ts`: deletion cleanup.
