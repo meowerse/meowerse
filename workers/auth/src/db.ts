@@ -379,12 +379,16 @@ export function prodDeps(env: Env): Deps {
  * PROD ONE-SHOT (management token lifecycle; additive columns + backfill, run ONCE BEFORE deploying the worker that
  * reads them): `workers/auth/schema-management-tokens.sql` adds id/scopes/expires_at/last_used_at, gives every existing
  * row a public id, and keeps existing tokens as explicitly non-expiring legacy tokens (expires_at NULL) with the
- * least-privilege clients:write scope. It contains an idempotent UPDATE backfill and an AFTER INSERT trigger that
- * assigns ids to old-worker rows, so run it with `turso db shell` (apply-sql.ts accepts only additive DDL and would
- * refuse the file before running anything). Verify with `bun workers/auth/scripts/schema-preflight.ts` expecting
- * `schema_diff=none`, `mgmt_token_missing_ids=0` and `mgmt_token_id_trigger=present` before deploy. Rollback needs the
- * runbook procedure (revoke expired/unscoped rows before old code; backfill/trigger before re-upgrade); the new
- * columns/indexes/trigger stay and old code ignores them.
+ * least-privilege clients:write scope. It also adds an idempotent UPDATE backfill and an AFTER INSERT trigger that
+ * assigns ids to old-worker rows. Prefer `bun workers/auth/scripts/apply-management-tokens.ts --apply` (dry run
+ * without --apply; idempotent/interruption-safe: skips existing columns, backfills ids, creates indexes/trigger IF NOT
+ * EXISTS, verifies postconditions; works without turso CLI). The raw file may instead be applied once with
+ * `turso db shell`, but it is not fully rerunnable after a partial apply (unconditional ALTER TABLE); `apply-sql.ts`
+ * refuses the file (UPDATE/trigger). Verify with `bun workers/auth/scripts/schema-preflight.ts` expecting
+ * `schema_diff=none`, `mgmt_token_missing_ids=0` and `mgmt_token_id_trigger=present` before deploy. Rollback: prefer a
+ * compatible worker/hotfix preserving expires_at/scopes; before reverting to old code, if any unrevoked finite-lifetime
+ * or scope-restricted token exists, revoke ALL currently unrevoked tokens and verify count 0 (see runbook). The new
+ * columns/indexes/trigger stay and old code ignores them; never drop columns while new-format tokens may exist.
  *
  * PROD ONE-SHOT (account self-deletion step-up table; additive, idempotent, safe to re-run). Apply BEFORE
  * enabling ACCOUNT_DELETE_ENABLED. Until then the cron prune of this table is skipped (housekeeping checks

@@ -1,12 +1,20 @@
 -- Auth (Turso/libSQL): management personal access token lifecycle migration.
 -- Production runs SKIP_MIGRATIONS=1, so this is applied BY HAND, ONCE, BEFORE deploying the Auth worker that reads the
 -- new columns. Additive and backwards compatible: existing token rows stay valid as legacy non-expiring tokens.
--- The columns are added once (a re-run stops at duplicate-column errors, which is expected). The data backfill
--- (UPDATE ... WHERE id IS NULL) and the AFTER INSERT trigger are idempotent and safe to re-run.
--- Because this file includes an idempotent data backfill (UPDATE) and a trigger, run it with `turso db shell`, not
--- apply-sql.ts (which accepts only additive DDL and refuses the whole file before running anything).
+-- This raw file is NOT fully rerunnable: its ALTER TABLE statements are unconditional and stop at duplicate-column
+-- errors, including after a partial apply. Prefer the idempotent, interruption-safe helper (works without the turso
+-- CLI, inspects pragma_table_info before each ADD COLUMN, and is dry-run/read-only unless --apply is passed):
+--
+--   bun workers/auth/scripts/apply-management-tokens.ts            # dry run / read-only check
+--   bun workers/auth/scripts/apply-management-tokens.ts --apply    # apply missing pieces and verify postconditions
+--
+-- If the turso CLI is available, this file can instead be applied once in a single shot (do NOT re-run it after a
+-- partial apply; use the helper script to finish missing columns/indexes/backfill/trigger):
 --
 --   turso db shell <db> < workers/auth/schema-management-tokens.sql
+--
+-- The data backfill (UPDATE ... WHERE id IS NULL), indexes and trigger are idempotent and safe to re-run.
+-- apply-sql.ts accepts only additive DDL and refuses this file (UPDATE/trigger) before running anything.
 --
 -- STOP CHECK (before):
 --   SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'management_tokens';  -- expect 1 row
@@ -36,8 +44,8 @@ BEGIN
 END;
 
 -- STOP CHECK 1 (after, BEFORE deploying the worker):
---   SELECT column FROM pragma_table_info('management_tokens')
---    WHERE column IN ('id','scopes','expires_at','last_used_at');  -- expect 4 rows
+--   SELECT name FROM pragma_table_info('management_tokens')
+--    WHERE name IN ('id','scopes','expires_at','last_used_at');  -- expect 4 rows
 --   SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_mgmt_tokens_id','idx_mgmt_tokens_owner'); -- expect 2 rows
 --   SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_mgmt_tokens_id'; -- expect 1 row
 --   SELECT COUNT(*) AS missing_ids FROM management_tokens WHERE id IS NULL; -- expect 0
@@ -48,7 +56,17 @@ END;
 --   SELECT COUNT(*) AS missing_ids FROM management_tokens WHERE id IS NULL; -- expect 0
 --   Open /account as a developer: legacy tokens must appear with "legacy · never expires"; a new token must show expiry.
 --
--- Rollback requires more than redeploying old code: old code ignores expires_at/scopes and the old UI has no token
--- list/revoke. Revoke expired/unscoped rows BEFORE redeploying the old worker, and (re)apply the id backfill/trigger
--- before re-upgrading. The full procedure is in docs/runbooks/management-tokens.md. The new columns/indexes/trigger
--- stay and old code ignores them; do not drop columns while any new-format token might still be in use.
+-- Rollback: do not silently weaken expiration or scopes by redeploying an old worker that ignores expires_at/scopes.
+-- Preferred: deploy a compatible Worker/hotfix that still enforces both. If reverting to the old worker, first check
+-- whether any unrevoked finite-lifetime or scope-enforced token exists:
+--   SELECT COUNT(*) AS affected FROM management_tokens
+--    WHERE revoked_at IS NULL
+--      AND (expires_at IS NOT NULL OR scopes IS NULL OR scopes <> '["clients:write"]');
+-- If affected > 0, revoke ALL currently unrevoked tokens before reverting (the old worker has no list/revoke and would
+-- accept expired/finite-lifetime tokens and bypass scope checks):
+--   UPDATE management_tokens SET revoked_at = datetime('now') WHERE revoked_at IS NULL;
+--   SELECT COUNT(*) AS unrevoked FROM management_tokens WHERE revoked_at IS NULL;  -- expect 0 (STOP if > 0)
+-- If affected = 0, only non-expiring default-scope legacy tokens remain and old code keeps equivalent enforcement.
+-- Before re-upgrading, (re)apply the id backfill/trigger (or run apply-management-tokens.ts --apply). The new
+-- columns/indexes/trigger stay and old code ignores them; never drop columns while any new-format token may exist.
+-- Full procedure: docs/runbooks/management-tokens.md.
