@@ -135,8 +135,12 @@ export const SCHEMA: string[] = [
   )`,
   `CREATE TABLE IF NOT EXISTS management_tokens (
     token_hash TEXT PRIMARY KEY, owner_account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
-    label TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')), revoked_at TEXT
+    label TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')), revoked_at TEXT,
+    id TEXT, scopes TEXT NOT NULL DEFAULT '["clients:write"]',
+    expires_at INTEGER, last_used_at INTEGER
   )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_mgmt_tokens_id ON management_tokens(id)`,
+  `CREATE INDEX IF NOT EXISTS idx_mgmt_tokens_owner ON management_tokens(owner_account_id, revoked_at)`,
   // --- Telegram ticket (slice 2) ---
   `CREATE TABLE IF NOT EXISTS login_tickets (
     ticket_id  TEXT PRIMARY KEY, nonce_hash TEXT NOT NULL,
@@ -364,6 +368,14 @@ export function prodDeps(env: Env): Deps {
  *     code_hash TEXT, attempts INTEGER NOT NULL DEFAULT 0,
  *     tg_id TEXT, tg_username TEXT, tg_display TEXT
  *   );"
+ *
+ * PROD ONE-SHOT (management token lifecycle; additive columns + backfill, run ONCE BEFORE deploying the worker that
+ * reads them): `workers/auth/schema-management-tokens.sql` adds id/scopes/expires_at/last_used_at, gives every existing
+ * row a public id, and keeps existing tokens as explicitly non-expiring legacy tokens (expires_at NULL) with the
+ * least-privilege clients:write scope. It contains one idempotent UPDATE backfill, so run it with `turso db shell`
+ * (apply-sql.ts accepts only DDL and would refuse the file before running anything). Verify with
+ * `bun workers/auth/scripts/schema-preflight.ts` expecting `schema_diff=none` before deploy. Rollback of the worker
+ * deploy = previous version; the new columns/indexes stay and old code ignores them.
  *
  * PROD ONE-SHOT (account self-deletion step-up table; additive, idempotent, safe to re-run). Apply BEFORE
  * enabling ACCOUNT_DELETE_ENABLED. Until then the cron prune of this table is skipped (housekeeping checks

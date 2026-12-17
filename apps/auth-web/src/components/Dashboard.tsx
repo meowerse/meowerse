@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Button, Field, Card, Checkbox, RadioGroup, Code, Alert, ConfirmDialog, useToast, Skeleton, StatusLine, clearSessionCache } from "@meowerse/ui";
-import { listClients, createClient, deleteClient, rotateClientSecret, updateClient, postManagementToken, type ClientSummary } from "../lib/authApi";
+import { listClients, createClient, deleteClient, rotateClientSecret, updateClient, type ClientSummary } from "../lib/authApi";
 
 const SCOPE_OPTIONS = ["openid", "profile", "telegram", "verified", "offline_access"];
 
@@ -18,7 +18,6 @@ export default function Dashboard({ base }: { base: string }) {
   const [busy, setBusy] = useState(false);
   const [created, setCreated] = useState<{ clientId: string; clientSecret?: string } | null>(null);
   const [rotated, setRotated] = useState<{ clientId: string; secret: string } | null>(null);
-  const [mgmtToken, setMgmtToken] = useState<string | null>(null);
   const [toDelete, setToDelete] = useState<ClientSummary | null>(null);
 
   const [name, setName] = useState("");
@@ -38,7 +37,7 @@ export default function Dashboard({ base }: { base: string }) {
 
   /** Everything that belongs to the signed-in account: dropped when it is gone or may be a different one. */
   function resetAccountState() {
-    setClients([]); setCsrf(""); setCreated(null); setRotated(null); setMgmtToken(null); setToDelete(null); setLoaded(false);
+    setClients([]); setCsrf(""); setCreated(null); setRotated(null); setToDelete(null); setLoaded(false);
     setError(""); setName(""); setDisplayName(""); setRedirect("");
   }
 
@@ -111,8 +110,6 @@ export default function Dashboard({ base }: { base: string }) {
     else toast({ message: "could not update the app", variant: "error" });
   }
 
-  async function onMgmtToken() { const r = await postManagementToken(base, csrf); if (r.token) setMgmtToken(r.token); }
-
   if (signedOut) return <Alert variant="error">please <a href="/login?next=%2Fdevelopers">sign in</a> to manage your apps.</Alert>;
   if (!loaded && loadError) {
     return (
@@ -175,19 +172,13 @@ export default function Dashboard({ base }: { base: string }) {
       </Card>
 
       <Card title="config-as-code (iac)">
-        <p className="mw-muted">mint a management token to provision apps from <code className="mono" data-case="preserve">auth.config.ts</code> with <code className="mono" data-case="preserve">@meowerse/auth</code>.</p>
-        <Button variant="secondary" onClick={onMgmtToken} disabled={!loaded}>generate management token</Button>
-        {mgmtToken && (
-          <div style={{ marginTop: "var(--gap-md)" }}>
-            <p>management token (shown once): <Code value={mgmtToken} copy /></p>
-            <pre className="mono" data-case="preserve">{`import { defineAuthClient } from "@meowerse/auth";
+        <p className="mw-muted">create a management token in <a href="/account#management-tokens">account settings</a> to provision apps from <code className="mono" data-case="preserve">auth.config.ts</code> with <code className="mono" data-case="preserve">@meowerse/auth</code>.</p>
+        <pre className="mono" data-case="preserve">{`import { defineAuthClient } from "@meowerse/auth";
 export default defineAuthClient({
   name: "my-app",
   redirectUris: ["https://your.app/callback"],
   scopes: ["openid", "profile"],
 });`}</pre>
-          </div>
-        )}
       </Card>
 
       <ConfirmDialog open={!!toDelete} onCancel={() => setToDelete(null)} onConfirm={doDelete}

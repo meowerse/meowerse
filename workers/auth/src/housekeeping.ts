@@ -59,7 +59,9 @@ function sqliteTs(epochSeconds: number): string {
  *    access tokens die <= ACCESS_TTL later; keep until that + RETENTION_GRACE.
  *  - oauth_codes never redeemed: no family exists; expiry + RETENTION_GRACE.
  * rate_limits: windows are minutes, so a bucket idle for RATE_LIMIT_RETENTION is dead (last_at, falling back to window_start).
- * Not cleaned: login_requests (no writer), management_tokens (no expiry column).
+ * management_tokens: expiring tokens one day past expires_at and revoked tokens one day past revoked_at are deleted;
+ * legacy tokens (expires_at NULL, not revoked) are kept so existing integrations are never silently broken.
+ * Not cleaned: login_requests (no writer).
  * Account deletion removes the account-keyed rows above immediately (accounts.ts), independent of this.
  * rate_limits rows keyed stepup:<accountId> are not removed by account deletion; they age out here.
  */
@@ -76,6 +78,8 @@ function targets(now: number): Target[] {
     { key: "sessions", table: "sessions", where: "absolute_expires_at < ?", args: [cutoff] },
     // Delete confirmations live 5 min; used/expired rows are dead one day past expiry.
     { key: "account_delete_confirmations", table: "account_delete_confirmations", where: "expires_at < ?", args: [cutoff] },
+    // Management tokens: expired/revoked rows are dead one day past expiry/revocation; legacy non-expiring rows stay.
+    { key: "management_tokens", table: "management_tokens", where: "(expires_at IS NOT NULL AND expires_at < ?) OR (revoked_at IS NOT NULL AND revoked_at < ?)", args: [cutoff, sqliteTs(cutoff)] },
     // introspect() returns inactive for expired or missing rows alike (ACCESS_TTL is 15 min).
     { key: "access_tokens", table: "access_tokens", where: "expires_at < ?", args: [cutoff] },
     {

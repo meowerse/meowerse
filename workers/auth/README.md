@@ -23,8 +23,15 @@ the `ASSETS` binding). Design spec:
 | GET | `/logout` | server-side session revoke |
 | POST | `/token/revoke` · `/token/introspect` | RFC 7009 / 7662 (503 + Retry-After when the store is unavailable) |
 | POST | `/api/account/sessions/revoke-all` | sign out everywhere else (session + csrf; rate limited 5/h) |
+| GET | `/api/dev/tokens` | list active management tokens (no secret/hash; name, expiry, scope, last-used; session auth; rate limited) |
+| POST | `/api/dev/tokens` | create a management token (session + csrf; name, expiry 30/90/180/365 days, scope `clients:write`; secret returned once; hash stored; rate limited 20/h) |
+| POST | `/api/dev/tokens/revoke` | revoke one owned management token (session + csrf; rate limited 60/h) |
+| POST | `/api/dev/tokens/revoke-all` | revoke every management token for the owner (session + csrf; rate limited 10/h) |
+| PUT/POST | `/mgmt/v1/clients` | idempotent client upsert by name (Bearer management token needing `clients:write`; per-IP + per-owner rate limit; updates throttled `last_used_at`) |
 | POST | `/lifecycle/subject-status` | gone subs, tombstone time, revocation checkpoint and reported RP-session revocations for lifecycle recipients in any status (Basic auth) |
 | POST | `/lifecycle/session-revocations` | a lifecycle client reports its locally revoked session ids (Basic auth, 204) |
+
+Management tokens are also managed in the account settings UI (`/account#management-tokens`): create with a name and expiry, copy the secret once, list active tokens (expiring and legacy), revoke one or all, and see last-used metadata. Tokens are owner-scoped, hash-only at rest (SHA-256 `token_hash`), expire automatically, and carry the least-privilege `clients:write` scope. Existing pre-migration tokens stay valid with `expires_at NULL` and are shown as **legacy · never expires** until the owner revokes and replaces them.
 
 ## Secrets (set once, never committed)
 
@@ -47,6 +54,22 @@ trusts `http://localhost:4321` and loopback origins; production `CORS_ORIGINS` n
 
 `BRAND_OWNER_ACCOUNT_IDS` (var, comma-separated account ids; empty by default): accounts allowed to register
 client display names that match protected meowerse brand names (in addition to `acct_system`).
+
+## Management-token migration (owner-run, before deploy)
+
+Production runs with `SKIP_MIGRATIONS=1`, so apply the additive migration once before deploying a worker that uses
+its new columns. It adds `id`, `scopes`, `expires_at` and `last_used_at`, assigns public ids to existing rows, and
+leaves existing tokens non-expiring (`expires_at NULL`) with `clients:write` scope so current integrations keep
+working and are explicitly surfaced as legacy in the UI. It contains one idempotent `UPDATE` backfill, so run it with
+`turso db shell` (which also works for the other files in that directory):
+
+```bash
+turso db shell <db> < workers/auth/schema-management-tokens.sql
+bun workers/auth/scripts/schema-preflight.ts   # expect schema_diff=none before deploy
+```
+
+See [docs/runbooks/management-tokens.md](../../docs/runbooks/management-tokens.md) for checks, rollback and API examples.
+Do not drop the new columns while any new-format token may still be in use.
 
 ## Develop
 

@@ -53,8 +53,13 @@ import {
   deleteClient,
   rotateSecret,
   updateClient,
-  createManagementToken,
-  verifyManagementToken,
+  createManagementTokenRecord,
+  listManagementTokens,
+  revokeManagementToken,
+  revokeAllManagementTokens,
+  authenticateManagementToken,
+  MANAGEMENT_SCOPES,
+  MANAGEMENT_TOKEN_TTL_DAYS,
   upsertClientByName,
   brandOwnerIds,
 } from "./dashboard";
@@ -1207,6 +1212,16 @@ async function handleDev(req: Request, env: Env, deps: Deps, cors: Record<string
   if (sub === "clients" && req.method === "GET") {
     return json({ clients: await listClients(db, session.accountId), csrf: session.csrf }, 200, { ...cors, ...securityHeaders() });
   }
+  const sec = { ...cors, ...securityHeaders() };
+  if (sub === "tokens" && req.method === "GET") {
+    if (!(await checkRateLimit(db, `mgmt-token-list:${session.accountId}`, { limit: 120, windowSec: 60, now: now(deps) })).allowed) return tooMany("rate_limited", 60, sec);
+    return json({
+      tokens: await listManagementTokens(db, session.accountId, now(deps)),
+      scopes: [...MANAGEMENT_SCOPES],
+      expiryOptions: [...MANAGEMENT_TOKEN_TTL_DAYS],
+      csrf: session.csrf,
+    }, 200, sec);
+  }
   const p = await readParams(req);
   if (!validateCsrf(p.csrf ?? "", session.csrf)) return json({ error: "bad_csrf" }, 403, cors);
 
@@ -1248,10 +1263,28 @@ async function handleDev(req: Request, env: Env, deps: Deps, cors: Record<string
     return r.ok ? json({ ok: true }, 200, cors) : json({ error: r.error }, 400, cors);
   }
   if (sub === "tokens") {
-    const token = await createManagementToken(db, session.accountId, p.label);
-    if (token === null) return accountGone(cors);
+    if (!(await checkRateLimit(db, `mgmt-token-create:${session.accountId}`, { limit: 20, windowSec: 3600, now: now(deps) })).allowed) return tooMany("rate_limited", 3600, sec);
+    const res = await createManagementTokenRecord(db, session.accountId, {
+      name: p.name ?? p.label,
+      expiresInDays: p.expires_in_days,
+      scopes: p.scopes ?? p.scope,
+      now: now(deps),
+    });
+    if (!res.ok) return res.error === "account_gone" ? accountGone(sec) : json({ error: res.error }, 400, sec);
     await recordAudit(deps, req, { event: "mgmt_token.create", accountId: session.accountId });
-    return json({ token }, 200, { ...cors, ...securityHeaders() });
+    return json({ token: res.token, tokenInfo: res.tokenInfo }, 200, sec);
+  }
+  if (sub === "tokens/revoke") {
+    if (!(await checkRateLimit(db, `mgmt-token-revoke:${session.accountId}`, { limit: 60, windowSec: 3600, now: now(deps) })).allowed) return tooMany("rate_limited", 3600, sec);
+    const revoked = await revokeManagementToken(db, session.accountId, p.token_id ?? "");
+    if (revoked) await recordAudit(deps, req, { event: "mgmt_token.revoke", accountId: session.accountId });
+    return json({ ok: revoked }, 200, sec);
+  }
+  if (sub === "tokens/revoke-all") {
+    if (!(await checkRateLimit(db, `mgmt-token-revoke-all:${session.accountId}`, { limit: 10, windowSec: 3600, now: now(deps) })).allowed) return tooMany("rate_limited", 3600, sec);
+    const revoked = await revokeAllManagementTokens(db, session.accountId);
+    if (revoked > 0) await recordAudit(deps, req, { event: "mgmt_token.revoke_all", accountId: session.accountId });
+    return json({ ok: true, revoked }, 200, sec);
   }
   return json({ error: "not_found" }, 404, cors);
 }
@@ -1462,12 +1495,20 @@ async function handleAccount(req: Request, env: Env, deps: Deps, cors: Record<st
 
 /** Management API for config-as-code IaC (PAT-authed upsert by name). Spec §9. */
 async function handleMgmt(req: Request, env: Env, deps: Deps, cors: Record<string, string>): Promise<Response> {
+  const sec = { ...cors, ...securityHeaders() };
+  if (!(await ipThrottle(req, env, deps, "mgmt", 120, 60))) return tooMany("rate_limited", 60, sec);
   const auth = req.headers.get("Authorization") ?? "";
   const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
-  const ownerId = await verifyManagementToken(deps.getDb(), token);
-  if (!ownerId) return json({ error: "unauthorized" }, 401, cors);
+  const db = deps.getDb();
+  const principal = await authenticateManagementToken(db, token, now(deps));
+  if (!principal) return json({ error: "unauthorized" }, 401, { ...sec, "WWW-Authenticate": 'Bearer realm="management"' });
+  const rl = await checkRateLimit(db, `mgmt-api:${principal.ownerId}`, { limit: 120, windowSec: 60, now: now(deps) });
+  if (!rl.allowed) return tooMany("rate_limited", 60, sec);
+  if (!principal.scopes.includes("clients:write")) {
+    return json({ error: "insufficient_scope" }, 403, { ...sec, "WWW-Authenticate": 'Bearer error="insufficient_scope", scope="clients:write"' });
+  }
   const p = await readParams(req);
-  const res = await upsertClientByName(deps.getDb(), ownerId, {
+  const res = await upsertClientByName(db, principal.ownerId, {
     name: p.name ?? "",
     displayName: p.display_name,
     clientType: p.client_type ?? "public",
@@ -1477,10 +1518,10 @@ async function handleMgmt(req: Request, env: Env, deps: Deps, cors: Record<strin
     allowOfflineAccess: asBool(p.offline),
   }, { brandOwners: brandOwnerIds(env.BRAND_OWNER_ACCOUNT_IDS) });
   if (!("error" in res) && (res.created || !res.unchanged)) {
-    await recordAudit(deps, req, { event: res.created ? "client.create" : "client.update", accountId: ownerId, clientId: res.clientId });
+    await recordAudit(deps, req, { event: res.created ? "client.create" : "client.update", accountId: principal.ownerId, clientId: res.clientId });
   }
-  if ("error" in res && res.error === "account_gone") return accountGone(cors);
-  return "error" in res ? json({ error: res.error }, 400, cors) : json(res, 200, { ...cors, ...securityHeaders() });
+  if ("error" in res && res.error === "account_gone") return accountGone(sec);
+  return "error" in res ? json({ error: res.error }, 400, sec) : json(res, 200, sec);
 }
 
 const CACHE_1H = { "Cache-Control": "public, max-age=3600" };

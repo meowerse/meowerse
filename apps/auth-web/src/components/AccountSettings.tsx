@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Button, Field, Card, Badge, Alert, ConfirmDialog, useToast, Skeleton, StatusLine, clearSessionCache } from "@meowerse/ui";
 import { getAccount, postAccountPassword, postRevokeAll, getGrants, revokeGrant, unlinkTelegram, deleteAccount, startAccountDelete, wantsDeleteReauth, type AccountInfo, type Grant } from "../lib/authApi";
+import ManagementTokens from "./ManagementTokens";
 
 // Shared by the danger zone and final confirmation. Keep in sync with privacy.astro.
 export const CONNECTED_SERVICES_NOTICE =
@@ -277,6 +278,13 @@ export default function AccountSettings({ base }: { base: string }) {
       </Card>
 
       {grantsFailed && grantsLoaded && <StatusLine state="fail" action={<Button size="sm" variant="secondary" onClick={reload} disabled={refreshing}>try again</Button>}>couldn't refresh your connected apps.</StatusLine>}
+
+      <div id="management-tokens">
+        <Card title="management tokens">
+          <ManagementTokens key={acct.csrf} base={base} csrf={acct.csrf} />
+        </Card>
+      </div>
+
       {acct.hasPassword !== acct.telegram.linked && (
         <Alert variant="info">
           {acct.hasPassword ? "this account has only one sign-in method. if you lose it, the account cannot be recovered. link telegram to add a second method." : "this account has only one sign-in method. if you lose it, the account cannot be recovered. adding a password to a telegram-only account is coming soon."}

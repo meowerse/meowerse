@@ -343,25 +343,222 @@ export async function rotateSecret(db: DbClient, ownerId: string, clientId: stri
   return { ok: true, clientSecret: secret };
 }
 
-/** Mint an owner-scoped management PAT (for the config-as-code provisioner). */
-export async function createManagementToken(db: DbClient, ownerId: string, label?: string): Promise<string | null> {
-  const token = "mgmt_" + randomId(32);
-  const st = guardedInsert("management_tokens", "token_hash, owner_account_id, label", "?, ?, ?", [await sha256Hex(token), ownerId, label ?? null], accountPresent(ownerId));
-  const r = await db.execute(st);
-  return r.rowsAffected === 1 ? token : null; // null: the owner account no longer exists
+/** Management API scopes. Least privilege: a token can only provision/update its owner's clients, never read accounts or mint OIDC tokens. */
+export const MANAGEMENT_SCOPES = ["clients:write"] as const;
+export type ManagementScope = (typeof MANAGEMENT_SCOPES)[number];
+export const DEFAULT_MANAGEMENT_SCOPES: readonly ManagementScope[] = ["clients:write"];
+export const MANAGEMENT_TOKEN_TTL_DAYS = [30, 90, 180, 365] as const;
+export type ManagementTokenTtlDays = (typeof MANAGEMENT_TOKEN_TTL_DAYS)[number];
+export const DEFAULT_MANAGEMENT_TOKEN_TTL_DAYS: ManagementTokenTtlDays = 30;
+export const MANAGEMENT_TOKEN_LAST_USED_UPDATE_SEC = 300;
+export const MANAGEMENT_TOKEN_NAME_MAX = 60;
+export const DEFAULT_MANAGEMENT_TOKEN_NAME = "management token";
+
+export interface ManagementTokenSummary {
+  id: string;
+  name: string;
+  createdAt: string | null;
+  /** Unix seconds; null only for a legacy (pre-expiry) token, explicitly flagged. */
+  expiresAt: number | null;
+  legacy: boolean;
+  scopes: string[];
+  lastUsedAt: number | null;
 }
 
-/** Resolve a management PAT to its owner id, or null if unknown/revoked. */
-export async function verifyManagementToken(db: DbClient, token: string): Promise<string | null> {
-  if (!token) return null;
+export interface ManagementPrincipal {
+  ownerId: string;
+  scopes: string[];
+  tokenHash: string;
+}
+
+const MGMT_NAME_RE = /^[\p{L}\p{N}][\p{L}\p{N} ._-]*$/u;
+const MGMT_NAME_SECRET_RE = /(?:^|[^A-Za-z0-9])(?:mgmt|mws|mw|rt|code|acct|sess)_[A-Za-z0-9_-]{6,}|eyJ[A-Za-z0-9_-]{4,}\.|[A-Za-z0-9_-]{40,}/i;
+
+/** Validate a human-readable token name and reject pasted credentials / opaque secret-shaped text. */
+export function normalizeManagementTokenName(raw: unknown): { ok: true; name: string } | { ok: false; error: "invalid_name" } {
+  if (typeof raw !== "string") return { ok: false, error: "invalid_name" };
+  const name = raw.trim();
+  if (name.length < 1 || name.length > MANAGEMENT_TOKEN_NAME_MAX || !MGMT_NAME_RE.test(name) || MGMT_NAME_SECRET_RE.test(name)) {
+    return { ok: false, error: "invalid_name" };
+  }
+  return { ok: true, name };
+}
+
+export function parseManagementTokenTtlDays(raw: unknown): ManagementTokenTtlDays | null {
+  if (raw === undefined || raw === null || raw === "") return DEFAULT_MANAGEMENT_TOKEN_TTL_DAYS;
+  const n = typeof raw === "number" ? raw : typeof raw === "string" && /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : NaN;
+  return (MANAGEMENT_TOKEN_TTL_DAYS as readonly number[]).includes(n) ? (n as ManagementTokenTtlDays) : null;
+}
+
+export function normalizeManagementScopes(raw: unknown): { ok: true; scopes: string[] } | { ok: false; error: "invalid_scope" } {
+  if (raw === undefined || raw === null) return { ok: true, scopes: [...DEFAULT_MANAGEMENT_SCOPES] };
+  const list = Array.isArray(raw)
+    ? raw.map((v) => (typeof v === "string" ? v.trim() : ""))
+    : typeof raw === "string"
+      ? raw.trim().split(/[\s,]+/).filter(Boolean)
+      : [];
+  if (list.length === 0) return { ok: false, error: "invalid_scope" };
+  const allowed = new Set<string>(MANAGEMENT_SCOPES);
+  const seen = new Set<string>();
+  for (const s of list) {
+    if (!allowed.has(s)) return { ok: false, error: "invalid_scope" };
+    seen.add(s);
+  }
+  return { ok: true, scopes: MANAGEMENT_SCOPES.filter((s) => seen.has(s)) };
+}
+
+function parseStoredScopes(raw: unknown): string[] {
+  if (raw == null || raw === "") return [...DEFAULT_MANAGEMENT_SCOPES];
+  try {
+    const parsed = JSON.parse(String(raw)) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const allowed = new Set<string>(MANAGEMENT_SCOPES);
+    return [...new Set(parsed.filter((s): s is string => typeof s === "string" && allowed.has(s)))];
+  } catch {
+    return [];
+  }
+}
+
+function isoFromSqlite(v: unknown): string | null {
+  if (v == null) return null;
+  const s = String(v);
+  const ms = Date.parse(s.includes("T") ? s : s.replace(" ", "T") + "Z");
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : s;
+}
+
+export interface CreateManagementTokenInput {
+  name?: string;
+  expiresInDays?: number | string;
+  scopes?: string[] | string;
+  now?: number;
+}
+export type CreateManagementTokenResult =
+  | { ok: true; token: string; tokenInfo: ManagementTokenSummary }
+  | { ok: false; error: "invalid_name" | "invalid_expiry" | "invalid_scope" | "account_gone" };
+
+/** Create an owner-scoped management PAT. The secret is returned once; only its SHA-256 is stored. */
+export async function createManagementTokenRecord(db: DbClient, ownerId: string, input: CreateManagementTokenInput = {}): Promise<CreateManagementTokenResult> {
+  const rawName = input.name === undefined ? DEFAULT_MANAGEMENT_TOKEN_NAME : input.name;
+  const nameCheck = normalizeManagementTokenName(rawName);
+  if (!nameCheck.ok) return nameCheck;
+  const days = parseManagementTokenTtlDays(input.expiresInDays);
+  if (days === null) return { ok: false, error: "invalid_expiry" };
+  const scopeCheck = normalizeManagementScopes(input.scopes);
+  if (!scopeCheck.ok) return scopeCheck;
+  const now = input.now ?? Math.floor(Date.now() / 1000);
+  const token = "mgmt_" + randomId(32);
+  const tokenHash = await sha256Hex(token);
+  const id = "mt_" + randomId(12);
+  const expiresAt = now + days * 86400;
+  const scopes = scopeCheck.scopes;
+  const st = guardedInsert(
+    "management_tokens",
+    "id, token_hash, owner_account_id, label, scopes, expires_at, last_used_at, created_at",
+    "?, ?, ?, ?, ?, ?, NULL, datetime(?, 'unixepoch')",
+    [id, tokenHash, ownerId, nameCheck.name, JSON.stringify(scopes), expiresAt, now],
+    accountPresent(ownerId),
+  );
+  const r = await db.execute(st);
+  if (r.rowsAffected !== 1) return { ok: false, error: "account_gone" }; // null account: owner no longer exists
+  return {
+    ok: true,
+    token,
+    tokenInfo: { id, name: nameCheck.name, createdAt: new Date(now * 1000).toISOString(), expiresAt, legacy: false, scopes, lastUsedAt: null },
+  };
+}
+
+/** Legacy convenience wrapper retained for existing callers/tests; returns only the one-time secret. */
+export async function createManagementToken(
+  db: DbClient,
+  ownerId: string,
+  label?: string,
+  opts: { expiresInDays?: number | string; scopes?: string[] | string; now?: number } = {},
+): Promise<string | null> {
+  const r = await createManagementTokenRecord(db, ownerId, { name: label, ...opts });
+  return r.ok ? r.token : null;
+}
+
+/** List active (unrevoked, unexpired) management tokens for an owner, without secrets or hashes. */
+export async function listManagementTokens(db: DbClient, ownerId: string, now: number = Math.floor(Date.now() / 1000)): Promise<ManagementTokenSummary[]> {
   const r = await db.execute({
-    sql: `SELECT owner_account_id, revoked_at FROM management_tokens WHERE token_hash = ?
-          AND EXISTS (SELECT 1 FROM accounts WHERE id = management_tokens.owner_account_id)`,
-    args: [await sha256Hex(token)],
+    sql: `SELECT id, label, created_at, expires_at, last_used_at, scopes
+          FROM management_tokens
+          WHERE owner_account_id = ? AND revoked_at IS NULL
+            AND (expires_at IS NULL OR expires_at > ?)
+          ORDER BY created_at DESC, id DESC`,
+    args: [ownerId, now],
+  });
+  return r.rows.map((row) => {
+    const expiresRaw = row.expires_at;
+    const label = row.label == null ? "" : String(row.label).trim();
+    return {
+      id: row.id == null ? "" : String(row.id),
+      name: label || DEFAULT_MANAGEMENT_TOKEN_NAME,
+      createdAt: isoFromSqlite(row.created_at),
+      expiresAt: expiresRaw == null ? null : Number(expiresRaw),
+      legacy: expiresRaw == null,
+      scopes: parseStoredScopes(row.scopes),
+      lastUsedAt: row.last_used_at == null ? null : Number(row.last_used_at),
+    };
+  });
+}
+
+/** Revoke one owned management token by its public id. */
+export async function revokeManagementToken(db: DbClient, ownerId: string, id: string): Promise<boolean> {
+  if (!id) return false;
+  const r = await db.execute({
+    sql: "UPDATE management_tokens SET revoked_at = datetime('now') WHERE id = ? AND owner_account_id = ? AND revoked_at IS NULL",
+    args: [id, ownerId],
+  });
+  return (r.rowsAffected ?? 0) === 1;
+}
+
+/** Revoke every unrevoked management token for an owner; returns the number revoked. */
+export async function revokeAllManagementTokens(db: DbClient, ownerId: string): Promise<number> {
+  const r = await db.execute({
+    sql: "UPDATE management_tokens SET revoked_at = datetime('now') WHERE owner_account_id = ? AND revoked_at IS NULL",
+    args: [ownerId],
+  });
+  return r.rowsAffected ?? 0;
+}
+
+/**
+ * Resolve a management PAT to its owner + scopes. Unknown, revoked, expired, orphaned or missing-account tokens are
+ * rejected. `last_used_at` is written at most once per MGMT_LAST_USED_UPDATE_SEC (bounded write frequency).
+ */
+export async function authenticateManagementToken(db: DbClient, token: string, now: number = Math.floor(Date.now() / 1000)): Promise<ManagementPrincipal | null> {
+  if (!token) return null;
+  const tokenHash = await sha256Hex(token);
+  const r = await db.execute({
+    sql: `SELECT token_hash, owner_account_id, scopes, expires_at, revoked_at, last_used_at
+          FROM management_tokens WHERE token_hash = ?
+            AND revoked_at IS NULL
+            AND (expires_at IS NULL OR expires_at > ?)
+            AND EXISTS (SELECT 1 FROM accounts WHERE id = management_tokens.owner_account_id)`,
+    args: [tokenHash, now],
   });
   const row = r.rows[0];
   if (!row || row.revoked_at != null) return null;
-  return String(row.owner_account_id);
+  if (row.expires_at != null && Number(row.expires_at) <= now) return null;
+  const lastUsed = row.last_used_at == null ? null : Number(row.last_used_at);
+  if (lastUsed === null || now - lastUsed >= MANAGEMENT_TOKEN_LAST_USED_UPDATE_SEC) {
+    try {
+      await db.execute({
+        sql: `UPDATE management_tokens SET last_used_at = ?
+              WHERE token_hash = ? AND revoked_at IS NULL AND (last_used_at IS NULL OR last_used_at <= ?)`,
+        args: [now, tokenHash, now - MANAGEMENT_TOKEN_LAST_USED_UPDATE_SEC],
+      });
+    } catch {
+      console.error("mgmt_token_last_used_failed"); // metadata write failure must not break the API call
+    }
+  }
+  return { ownerId: String(row.owner_account_id), scopes: parseStoredScopes(row.scopes), tokenHash };
+}
+
+/** Backwards-compatible owner-only resolver; use authenticateManagementToken for scope checks. */
+export async function verifyManagementToken(db: DbClient, token: string, now: number = Math.floor(Date.now() / 1000)): Promise<string | null> {
+  const p = await authenticateManagementToken(db, token, now);
+  return p ? p.ownerId : null;
 }
 
 /**

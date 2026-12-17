@@ -153,8 +153,48 @@ export function deleteClient(base: string, csrf: string, clientId: string): Prom
 export function rotateClientSecret(base: string, csrf: string, clientId: string): Promise<{ ok?: boolean; clientSecret?: string; error?: string }> {
   return postJson(`${base}/api/dev/clients/rotate-secret`, { csrf, client_id: clientId });
 }
-export function postManagementToken(base: string, csrf: string): Promise<{ token?: string; error?: string }> {
-  return postJson(`${base}/api/dev/tokens`, { csrf });
+export interface ManagementToken {
+  id: string;
+  name: string;
+  createdAt: string | null;
+  expiresAt: number | null;
+  legacy: boolean;
+  scopes: string[];
+  lastUsedAt: number | null;
+}
+
+export interface ManagementTokenList {
+  tokens?: ManagementToken[];
+  scopes?: string[];
+  expiryOptions?: number[];
+  csrf?: string;
+  error?: string;
+}
+
+export function listManagementTokens(base: string): Promise<ManagementTokenList> {
+  return getJson<ManagementTokenList>(`${base}/api/dev/tokens`);
+}
+
+export function postManagementToken(
+  base: string,
+  csrf: string,
+  name?: string,
+  expiresInDays?: number,
+  scopes?: string[],
+): Promise<{ token?: string; tokenInfo?: ManagementToken; error?: string }> {
+  const body: Record<string, unknown> = { csrf };
+  if (name !== undefined) body.name = name;
+  if (expiresInDays !== undefined) body.expires_in_days = String(expiresInDays);
+  if (scopes !== undefined) body.scopes = scopes.join(" ");
+  return postJson(`${base}/api/dev/tokens`, body);
+}
+
+export function revokeManagementToken(base: string, csrf: string, tokenId: string): Promise<{ ok?: boolean; error?: string }> {
+  return postJson(`${base}/api/dev/tokens/revoke`, { csrf, token_id: tokenId });
+}
+
+export function revokeAllManagementTokens(base: string, csrf: string): Promise<{ ok?: boolean; revoked?: number; error?: string }> {
+  return postJson(`${base}/api/dev/tokens/revoke-all`, { csrf });
 }
 
 export async function tgStatus(base: string, ticketId: string): Promise<{ ready: boolean; next?: NextStep; error?: string }> {

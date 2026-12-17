@@ -31,6 +31,8 @@ export type AuditEvent =
   | "client.delete"
   | "client.secret_rotate"
   | "mgmt_token.create"
+  | "mgmt_token.revoke"
+  | "mgmt_token.revoke_all"
   | "account.delete_stepup_fail"
   | "account.delete";
 

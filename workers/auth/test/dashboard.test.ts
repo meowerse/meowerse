@@ -137,17 +137,21 @@ test("updateClient: owner-scoped; not-found + bad redirect rejected; updates sco
 
 test("management tokens: create + verify; revoked/unknown → null", async () => {
   const log: { sql: string; args: unknown[] }[] = [];
-  const tok = await createManagementToken(routedDb([], log), "o", "ci");
+  const tok = await createManagementToken(routedDb([], log), "o", "ci", { now: 1000 });
   if (tok === null) throw new Error("management token not created");
   expect(tok.startsWith("mgmt_")).toBe(true);
   const ins = log.find((c) => c.sql.includes("INSERT INTO management_tokens"));
-  expect(ins?.args[0]).toBe(await sha256Hex(tok));
+  expect(ins?.args[0]).toMatch(/^mt_/); // public id, not a secret/hash
+  expect(ins?.args[1]).toBe(await sha256Hex(tok));
+  expect(ins?.args[3]).toBe("ci");
+  expect(ins?.args[4]).toBe('["clients:write"]');
+  expect(ins?.args[5]).toBe(1000 + 30 * 86400);
 
-  const valid = routedDb([[/FROM management_tokens WHERE token_hash/, () => ({ rows: [{ owner_account_id: "o", revoked_at: null }] })]]);
-  expect(await verifyManagementToken(valid, tok)).toBe("o");
+  const valid = routedDb([[/FROM management_tokens WHERE token_hash/, () => ({ rows: [{ owner_account_id: "o", revoked_at: null, scopes: '["clients:write"]', expires_at: 1000 + 86400 }] })]]);
+  expect(await verifyManagementToken(valid, tok, 1000)).toBe("o");
   const revoked = routedDb([[/FROM management_tokens WHERE token_hash/, () => ({ rows: [{ owner_account_id: "o", revoked_at: "2026" }] })]]);
-  expect(await verifyManagementToken(revoked, tok)).toBeNull();
-  expect(await verifyManagementToken(routedDb([]), "")).toBeNull();
+  expect(await verifyManagementToken(revoked, tok, 1000)).toBeNull();
+  expect(await verifyManagementToken(routedDb([]), "", 1000)).toBeNull();
 });
 
 test("upsertClientByName: create when new, unchanged on identical, update on diff, not_owner guard", async () => {

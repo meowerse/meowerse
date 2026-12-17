@@ -389,6 +389,7 @@ describe("AccountSettings password change rotates the session", () => {
       const u = String(url);
       if (init?.method === "POST") { posts.push({ url: u, ...JSON.parse(String(init.body)) }); return json({ ok: true, csrf: "c-new" }); }
       if (u.endsWith("/grants")) return json({ error: "boom" }, 500); // leaves a "try again" that reloads WITHOUT resetting the form
+      if (u.endsWith("/api/dev/tokens")) return json({ tokens: [], scopes: ["clients:write"], expiryOptions: [30, 90, 180, 365] });
       return ++accountGets === 1 ? json(WITH_PW) : new Promise<Response>((r) => { late = r; });
     });
     page();
