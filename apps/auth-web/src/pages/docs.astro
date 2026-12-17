@@ -185,7 +185,7 @@ const scopes = [
 
     <Card title="config-as-code">
       <div class="mw-prose">
-        <p>Skip the dashboard: declare a client in <code>auth.config.ts</code> and apply it idempotently with a management token (create one under <a href="/developers">developers</a>).</p>
+        <p>Skip the dashboard: declare a client in <code>auth.config.ts</code> and apply it idempotently with a management token (create one with a name and expiry under <a href="/account#management-tokens">account settings</a>; tokens are scoped to <code>clients:write</code> and can only manage your own apps).</p>
         <Code code={iac} lang="ts" themes={themes} />
         <Code code={provisionCode} lang="ts" themes={themes} />
       </div>

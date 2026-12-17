@@ -190,6 +190,16 @@ describe("Dashboard one-time secrets, mutations and timeouts (PR-21 review 2)", 
   });
 });
 
+describe("Dashboard management-token entry point", () => {
+  it("links to account settings for create/list/revoke instead of minting unseen tokens", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => json({ clients: [], csrf: "c" }));
+    render(<ToastProvider><Dashboard base="https://api" /></ToastProvider>);
+    const link = await screen.findByRole("link", { name: "account settings" });
+    expect(link.getAttribute("href")).toBe("/account#management-tokens");
+    expect(screen.queryByRole("button", { name: "generate management token" })).toBeNull();
+  });
+});
+
 describe("Dashboard refresh-token toggle (M7)", () => {
   it("create form sends offline=true when 'allow refresh tokens' is ticked", async () => {
     const calls: { url: string; body: Record<string, string> }[] = [];

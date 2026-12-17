@@ -22,6 +22,9 @@ import {
   deleteClient,
   rotateClientSecret,
   postManagementToken,
+  listManagementTokens,
+  revokeManagementToken,
+  revokeAllManagementTokens,
 } from "./authApi";
 
 afterEach(() => {
@@ -141,6 +144,25 @@ test("dashboard mutation helpers + tg kind + granular consent scopes", async () 
   const mt = mockJson({ token: "mgmt_t" });
   expect((await postManagementToken("http://x", "c")).token).toBe("mgmt_t");
   expect(mt.mock.calls[0][0]).toBe("http://x/api/dev/tokens");
+
+  const mt2 = mockJson({ token: "mgmt_t2", tokenInfo: { id: "mt_1", name: "CI", expiresAt: 123, legacy: false, scopes: ["clients:write"], createdAt: null, lastUsedAt: null } });
+  await postManagementToken("http://x", "csrf1", "CI", 90, ["clients:write"]);
+  expect(mt2.mock.calls[0][0]).toBe("http://x/api/dev/tokens");
+  expect(JSON.parse(mt2.mock.calls[0][1].body)).toEqual({ csrf: "csrf1", name: "CI", expires_in_days: "90", scopes: "clients:write" });
+
+  const lt = mockJson({ tokens: [], scopes: ["clients:write"], expiryOptions: [30, 90, 180, 365], csrf: "c" });
+  expect((await listManagementTokens("http://x")).scopes).toEqual(["clients:write"]);
+  expect(lt.mock.calls[0][0]).toBe("http://x/api/dev/tokens");
+
+  const rv = mockJson({ ok: true });
+  await revokeManagementToken("http://x", "csrf1", "mt_1");
+  expect(rv.mock.calls[0][0]).toBe("http://x/api/dev/tokens/revoke");
+  expect(JSON.parse(rv.mock.calls[0][1].body)).toEqual({ csrf: "csrf1", token_id: "mt_1" });
+
+  const ra = mockJson({ ok: true, revoked: 2 });
+  await revokeAllManagementTokens("http://x", "csrf1");
+  expect(ra.mock.calls[0][0]).toBe("http://x/api/dev/tokens/revoke-all");
+  expect(JSON.parse(ra.mock.calls[0][1].body)).toEqual({ csrf: "csrf1" });
 
   const tg = mockJson({ ticketId: "t", deepLink: "d" });
   await tgStart("http://x", "VERIFY_EXISTING", { csrf: "c1", currentPassword: "pw" });

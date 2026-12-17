@@ -111,6 +111,26 @@ test("access_tokens: expiry + 1 day margin", async () => {
   expect(await count(db, "access_tokens")).toBe(1);
 });
 
+test("management_tokens: expired/revoked rows past expiry+margin are deleted; legacy non-expiring rows stay", async () => {
+  const db = await freshDb();
+  await db.execute("INSERT OR IGNORE INTO accounts (id, username) VALUES ('a1','alice')");
+  const cut = NOW - HOUSEKEEPING_MARGIN;
+  const add = (id: string, exp: number | null, revoked: string | null = null) =>
+    db.execute({
+      sql: "INSERT INTO management_tokens (id, token_hash, owner_account_id, label, expires_at, revoked_at) VALUES (?, ?, 'a1', 't', ?, ?)",
+      args: [id, `hash_${id}`, exp, revoked],
+    });
+  await add("expired_past", cut - 1);
+  await add("expired_edge", cut);
+  await add("live", NOW + 100);
+  await add("legacy", null);
+  await add("revoked_past", null, ts(cut - 1));
+  await add("revoked_edge", null, ts(cut));
+  const r = await runHousekeeping(db, NOW);
+  expect(r.deleted.management_tokens).toBe(2);
+  expect(await ids(db, "id", "management_tokens")).toEqual(["expired_edge", "legacy", "live", "revoked_edge"]);
+});
+
 async function addRefresh(db: DbClient, hash: string, family: string, abs: number, opts: { idle?: number; used?: boolean } = {}) {
   await db.execute({
     sql: "INSERT INTO refresh_tokens (token_hash, family_id, client_id, account_id, scope, used_at, idle_expires_at, absolute_expires_at) VALUES (?, ?, 'c', 'a1', 's', ?, ?, ?)",
@@ -301,12 +321,12 @@ test("scheduledHousekeeping logs one counts-only line; swallows errors", async (
   try {
     await scheduledHousekeeping({ getDb: () => db }, NOW);
     expect(log).toHaveBeenCalledTimes(1);
-    expect(log.mock.calls[0]![0]).toBe("housekeeping audit_log=1 rate_limits=0 login_tickets=0 login_ticket_ctx=0 sessions=0 account_delete_confirmations=0 access_tokens=0 refresh_tokens=0 oauth_codes_consumed=0 oauth_codes_unredeemed=0 lifecycle_outbox=0 account_tombstones=0 account_revocations=0 rp_session_revocations=0 audit_minimised=0");
+    expect(log.mock.calls[0]![0]).toBe("housekeeping audit_log=1 rate_limits=0 login_tickets=0 login_ticket_ctx=0 sessions=0 account_delete_confirmations=0 management_tokens=0 access_tokens=0 refresh_tokens=0 oauth_codes_consumed=0 oauth_codes_unredeemed=0 lifecycle_outbox=0 account_tombstones=0 account_revocations=0 rp_session_revocations=0 audit_minimised=0");
     await expect(scheduledHousekeeping({ getDb: () => { throw new Error("no db"); } }, NOW)).resolves.toBeUndefined();
     expect(err).toHaveBeenCalledWith("housekeeping_failed");
     const bad: DbClient = { execute: async () => { throw new Error("x"); }, batch: async () => [] };
     await scheduledHousekeeping({ getDb: () => bad }, NOW);
-    expect(log.mock.calls[1]![0]).toContain("failed=audit_log,rate_limits,login_tickets,login_ticket_ctx,sessions,account_delete_confirmations,access_tokens,refresh_tokens,oauth_codes_consumed,oauth_codes_unredeemed,lifecycle_outbox,account_tombstones,account_revocations,rp_session_revocations");
+    expect(log.mock.calls[1]![0]).toContain("failed=audit_log,rate_limits,login_tickets,login_ticket_ctx,sessions,account_delete_confirmations,management_tokens,access_tokens,refresh_tokens,oauth_codes_consumed,oauth_codes_unredeemed,lifecycle_outbox,account_tombstones,account_revocations,rp_session_revocations");
   } finally {
     log.mockRestore();
     err.mockRestore();

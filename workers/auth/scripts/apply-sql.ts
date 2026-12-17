@@ -25,7 +25,9 @@ export function splitStatements(text: string): string[] {
     const ch = text[i]!;
     if (!q && ch === "-" && text[i + 1] === "-") { while (i < text.length && text[i] !== "\n") i++; cur += "\n"; continue; }
     if (ch === "'") q = !q;
-    if (ch === ";" && !q) { if (cur.trim()) out.push(cur.trim()); cur = ""; } else cur += ch;
+    // shortcut: a trigger body is kept intact until its trailing END; a CASE ... END inside one would need real tokenizing.
+    const inTrigger = /^\s*create\s+trigger\b/i.test(cur) && !/\bend\s*$/i.test(cur);
+    if (ch === ";" && !q && !inTrigger) { if (cur.trim()) out.push(cur.trim()); cur = ""; } else cur += ch;
   }
   if (cur.trim()) out.push(cur.trim());
   return out;
