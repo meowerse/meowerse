@@ -60,7 +60,8 @@ these settings in production, the owner must:
    Repository config does not prove dashboard/account-level state.
 3. Confirm there is no account-level Logpush job, Tail Worker or other destination exporting Worker
    logs outside Cloudflare, and record the account retention setting.
-4. Spot-check `wrangler tail` (live only) for representative requests to confirm app logs still appear
-   and no URL/query/header invocation metadata is persisted.
+4. Spot-check app logs with `wrangler tail` (live only) to confirm app logs still appear, and check
+   persisted Workers Logs in the dashboard/query (for example `cf observability tail`) to confirm
+   no URL/query/header invocation metadata is persisted.
 5. If future operations need invocation logs, do not flip `invocation_logs` on without an owner privacy
    review; keep `redact_query_string: true` and verify headers/IP are not retained.

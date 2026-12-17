@@ -72,6 +72,8 @@ function errorTag(e: unknown): string {
   const x = e as { code?: unknown; name?: unknown } | null;
   const code = typeof x?.code === "string" || typeof x?.code === "number" ? String(x.code) : "";
   if (/^[A-Za-z0-9_.:-]{1,64}$/.test(code)) return code;
+  const message = typeof x?.message === "string" ? x.message : "";
+  if (/^journal_[a-z0-9_]{1,48}$/.test(message)) return message;
   const name = typeof x?.name === "string" ? x.name : "";
   return /^[A-Za-z0-9_$]{1,64}$/.test(name) ? name : "unknown";
 }
