@@ -69,7 +69,7 @@ interface Pending {
 
 /** Safe error tag: code or class name only, never raw driver message/stack (which may carry secrets or PII). */
 function errorTag(e: unknown): string {
-  const x = e as { code?: unknown; name?: unknown } | null;
+  const x = e as { code?: unknown; name?: unknown; message?: unknown } | null;
   const code = typeof x?.code === "string" || typeof x?.code === "number" ? String(x.code) : "";
   if (/^[A-Za-z0-9_.:-]{1,64}$/.test(code)) return code;
   const message = typeof x?.message === "string" ? x.message : "";
