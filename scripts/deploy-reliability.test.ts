@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, chmodSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -57,6 +57,12 @@ test("service map is valid and workspace dependency closures are covered", () =>
   expect(services.commonPaths).toEqual(["bun.lock", "package.json", "tsconfig.base.json", "bunfig.toml", "turbo.json"]);
   expect(services.services["auth-bot"]?.paths).toEqual(["workers/auth-bot", "packages/auth-shared"]);
   expect(services.services.api?.paths).toContain("packages/ts-shared");
+  expect(services.services.auth?.dependsOn).toEqual([]);
+  expect(services.services["auth-bot"]?.dependsOn).toEqual(["auth"]);
+  expect(services.services.meowsenger?.dependsOn).toEqual(["auth"]);
+  // meowsenger preflight handles its D1 schema check; no duplicate schema command.
+  expect(services.services.meowsenger?.schemaPreflight).toBeNull();
+  expect(services.services.auth?.schemaPreflight).toBe("bun workers/auth/scripts/schema-preflight.ts --deploy-check");
 
   // Derive the real workspace:* closure from package.json manifests and require the map to cover it.
   const pkgByDir = new Map<string, { name: string; deps: string[] }>();
@@ -108,6 +114,105 @@ test("service map is valid and workspace dependency closures are covered", () =>
   }
   // brand is a non-package asset dependency for the UI-bearing services.
   for (const svc of ["web", "auth", "meowsenger"]) expect(services.services[svc]!.paths).toContain("packages/brand");
+});
+
+test("service-info validate rejects dependency cycles, non-topological deployOrder and overlarge depth", () => {
+  const makeFixture = (mutate: (map: any) => void) => {
+    const dir = mkdtempSync(join(tmpdir(), "meowerse-map-"));
+    mkdirSync(join(dir, "infra"), { recursive: true });
+    writeFileSync(join(dir, "infra", "deploy-a.sh"), "#!/usr/bin/env bash\nexit 0\n");
+    writeFileSync(join(dir, "infra", "preflight-a.sh"), "#!/usr/bin/env bash\nexit 0\n");
+    const map: any = {
+      version: 1,
+      commonPaths: ["package.json"],
+      deployOrder: ["a", "b"],
+      services: {
+        a: {
+          paths: ["workers/a"],
+          deployScript: "infra/deploy-a.sh",
+          preflightScripts: ["infra/preflight-a.sh"],
+          schemaPreflight: "bun schema.ts --check",
+          requiredEnv: ["TOKEN"],
+          provider: "cloudflare-worker",
+          dependsOn: [],
+          smoke: "curl",
+        },
+        b: {
+          paths: ["workers/b"],
+          deployScript: "infra/deploy-a.sh",
+          preflightScripts: [],
+          schemaPreflight: null,
+          requiredEnv: [],
+          provider: "cloudflare-pages",
+          dependsOn: ["a"],
+          smoke: "curl",
+        },
+      },
+    };
+    mutate(map);
+    writeFileSync(join(dir, "infra", "services.json"), JSON.stringify(map));
+    return dir;
+  };
+  const run = (dir: string) =>
+    sp("python3", [join(INFRA, "service-info.py"), "validate"], ROOT, { MEOWERSE_ROOT: dir });
+
+  let dir = makeFixture(() => {});
+  try {
+    const ok = run(dir);
+    expect(ok.status, ok.stderr).toBe(0);
+  } finally {
+    cleanup(dir);
+  }
+
+  dir = makeFixture((m) => {
+    m.services.a.dependsOn = ["b"];
+  });
+  try {
+    const r = run(dir);
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain("cycle");
+  } finally {
+    cleanup(dir);
+  }
+
+  dir = makeFixture((m) => {
+    m.deployOrder = ["b", "a"];
+  });
+  try {
+    const r = run(dir);
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain("deployOrder must place dependency 'a' before 'b'");
+  } finally {
+    cleanup(dir);
+  }
+
+  dir = makeFixture((m) => {
+    m.services.b.dependsOn = ["missing"];
+  });
+  try {
+    const r = run(dir);
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain("unknown service 'missing'");
+  } finally {
+    cleanup(dir);
+  }
+
+  dir = makeFixture((m) => {
+    m.deployOrder = ["a", "b", "c", "d", "e"];
+    for (const name of ["c", "d", "e"]) {
+      m.services[name] = {
+        ...m.services.b,
+        dependsOn: [name === "c" ? "b" : name === "d" ? "c" : "d"],
+      };
+    }
+  });
+  try {
+    const r = run(dir);
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain("dependency layers");
+  } finally {
+    cleanup(dir);
+  }
 });
 
 test("change plan handles accumulated multi-commit changes, shared paths and deploy order", () => {
@@ -163,6 +268,39 @@ test("change plan handles accumulated multi-commit changes, shared paths and dep
     expect(sharedPlan.services.web.changed).toBe(false);
   } finally {
     cleanup(dir);
+  }
+});
+
+test("change plan detects renames on both old and new service paths (no rename collapsing)", () => {
+  const dir = makeRepo();
+  const outDir = mkdtempSync(join(tmpdir(), "meowerse-plan-out-"));
+  try {
+    writeFileSync(join(dir, "workers/api/moved.ts"), "export const x = 1;\n");
+    const base = commitAll(dir, "base with api file");
+    expect(sp("git", ["mv", "workers/api/moved.ts", "workers/auth-bot/moved.ts"], dir).status).toBe(0);
+    const head = commitAll(dir, "rename api file to auth-bot");
+    const planFile = join(outDir, "rename-plan.json");
+    const r = sp("bun", [PLAN, "--base", base, "--head", head, "--plan-out", planFile], dir);
+    expect(r.status, r.stderr).toBe(0);
+    const plan = JSON.parse(readFileSync(planFile, "utf8"));
+    expect(plan.changedFiles).toEqual(["workers/api/moved.ts", "workers/auth-bot/moved.ts"]);
+    expect(plan.services.api.changed).toBe(true);
+    expect(plan.services["auth-bot"].changed).toBe(true);
+    expect(plan.changedServices).toEqual(["api", "auth-bot"]);
+
+    // Deletion also marks the old service changed.
+    expect(sp("git", ["rm", "-q", "workers/api/index.txt"], dir).status).toBe(0);
+    const deleted = commitAll(dir, "delete api file");
+    const delFile = join(outDir, "delete-plan.json");
+    const rDel = sp("bun", [PLAN, "--base", head, "--head", deleted, "--plan-out", delFile], dir);
+    expect(rDel.status, rDel.stderr).toBe(0);
+    const delPlan = JSON.parse(readFileSync(delFile, "utf8"));
+    expect(delPlan.changedFiles).toEqual(["workers/api/index.txt"]);
+    expect(delPlan.services.api.changed).toBe(true);
+    expect(delPlan.services["auth-bot"].changed).toBe(false);
+  } finally {
+    cleanup(dir);
+    cleanup(outDir);
   }
 });
 
@@ -297,6 +435,135 @@ test("record-deploy CLI parses fake wrangler output, captures provider ids, reco
   }
 });
 
+test("record-deploy preserves all records under concurrent processes, recovers stale locks and cleans locks on error", async () => {
+  const dir = makeRepo();
+  try {
+    commitAll(dir, "base");
+    const stateFile = join(dir, "state.json");
+    const lockDir = `${stateFile}.lock`;
+    const names = ["api", "worker", "web", "auth", "auth-bot", "meowsenger"];
+    const results = await Promise.all(
+      names.map(
+        (svc) =>
+          new Promise<{ status: number | null; stderr: string }>((resolve) => {
+            const child = spawn("bun", [join(INFRA, "deploy-record.ts"), svc], {
+              cwd: ROOT,
+              env: {
+                ...process.env,
+                DEPLOY_ROOT: dir,
+                DEPLOY_STATE_FILE: stateFile,
+                DEPLOY_PROVIDER_ID: `provider-${svc}`,
+                DEPLOY_PROVIDER_ID_KIND: "test",
+                DEPLOY_ACTOR: "test",
+                DEPLOY_RUN: "concurrency",
+                DEPLOY_AT: "2026-12-18T00:00:00.000Z",
+                DEPLOY_LOCK_TIMEOUT_MS: "30000",
+              },
+            });
+            let stderr = "";
+            child.stderr.on("data", (d) => (stderr += String(d)));
+            child.on("close", (status) => resolve({ status, stderr }));
+          }),
+      ),
+    );
+    for (const [i, r] of results.entries()) expect(r.status, `${names[i]}: ${r.stderr}`).toBe(0);
+    const state = JSON.parse(readFileSync(stateFile, "utf8"));
+    expect(Object.keys(state).sort()).toEqual([...names].sort());
+    for (const svc of names) expect(state[svc].providerId).toBe(`provider-${svc}`);
+    expect(existsSync(lockDir)).toBe(false);
+
+    // Stale lock left by a crashed process is broken and cleaned up.
+    mkdirSync(lockDir);
+    writeFileSync(join(lockDir, "owner"), "dead-owner\n0\n999999\n");
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(lockDir, old, old);
+    const staleEnv = {
+      DEPLOY_ROOT: dir,
+      DEPLOY_STATE_FILE: stateFile,
+      DEPLOY_PROVIDER_ID: "provider-api-2",
+      DEPLOY_PROVIDER_ID_KIND: "test",
+      DEPLOY_LOCK_STALE_MS: "50",
+      DEPLOY_LOCK_TIMEOUT_MS: "2000",
+    };
+    const stale = sp("bun", [join(INFRA, "deploy-record.ts"), "api"], ROOT, staleEnv);
+    expect(stale.status, stale.stderr).toBe(0);
+    expect(JSON.parse(readFileSync(stateFile, "utf8")).api.providerId).toBe("provider-api-2");
+    expect(existsSync(lockDir)).toBe(false);
+
+    // Malformed state fails closed but still releases the lock.
+    writeFileSync(stateFile, "{not json\n");
+    const malformed = sp("bun", [join(INFRA, "deploy-record.ts"), "api"], ROOT, staleEnv);
+    expect(malformed.status).not.toBe(0);
+    expect(malformed.stderr).toContain("malformed deploy state");
+    expect(existsSync(lockDir)).toBe(false);
+  } finally {
+    cleanup(dir);
+  }
+});
+
+test("provider parsers prefer documented deployment fields and ignore aliases/old versions", () => {
+  const dir = makeRepo();
+  try {
+    commitAll(dir, "base");
+    const stateFile = join(dir, "state.json");
+    const outFile = join(dir, "deploy.out");
+    const env = {
+      DEPLOY_ROOT: dir,
+      DEPLOY_STATE_FILE: stateFile,
+      DEPLOY_OUTPUT_FILE: outFile,
+      DEPLOY_ACTOR: "test",
+      DEPLOY_RUN: "parser",
+      DEPLOY_AT: "2026-12-18T00:00:00.000Z",
+    };
+    const record = (svc: string, output: string) => {
+      writeFileSync(outFile, output);
+      const r = sp("bun", [join(INFRA, "deploy-record.ts"), svc], ROOT, env);
+      expect(r.status, r.stderr).toBe(0);
+      return JSON.parse(readFileSync(stateFile, "utf8"))[svc];
+    };
+
+    // Wrangler prints deployment URL first, then a separate alias URL line.
+    let rec = record(
+      "web",
+      "✨ Deployment complete! Take a peek over at https://abc12345.meowerse-web.pages.dev\n✨ Deployment alias URL: https://meowerse-web.pages.dev\n",
+    );
+    expect(rec.providerId).toBe("https://abc12345.meowerse-web.pages.dev");
+    expect(rec.providerIdKind).toBe("pages-deployment-url");
+
+    rec = record(
+      "web",
+      JSON.stringify({
+        type: "pages-deploy-detailed",
+        deployment_id: "dep-json-1",
+        url: "https://abc12345.meowerse-web.pages.dev",
+        alias: "https://meowerse-web.pages.dev",
+      }),
+    );
+    expect(rec.providerId).toBe("dep-json-1");
+    expect(rec.providerIdKind).toBe("pages-deployment-id");
+
+    rec = record("web", JSON.stringify({ type: "pages-deploy", url: "https://abc12345.meowerse-web.pages.dev" }));
+    expect(rec.providerId).toBe("https://abc12345.meowerse-web.pages.dev");
+
+    rec = record("web", JSON.stringify({ url: "https://evil.example/not-a-deployment" }));
+    expect(rec.providerId).toBeNull();
+    expect(rec.providerIdStatus).toBe("unavailable");
+
+    const oldId = "11111111-1111-4111-8111-111111111111";
+    const newId = "22222222-2222-4222-8222-222222222222";
+    rec = record("worker", `Version ID: ${oldId}\nCurrent Version ID: ${newId}\n`);
+    expect(rec.providerId).toBe(newId);
+    expect(rec.providerIdKind).toBe("worker-version-id");
+    rec = record(
+      "worker",
+      `${JSON.stringify({ type: "deploy", version_id: oldId })}\n${JSON.stringify({ type: "deploy", version_id: newId })}\n`,
+    );
+    expect(rec.providerId).toBe(newId);
+  } finally {
+    cleanup(dir);
+  }
+});
+
 test("deploy-status displays legacy short and new full records, provider ids, and all services", () => {
   const dir = makeRepo();
   try {
@@ -326,7 +593,7 @@ test("deploy-status displays legacy short and new full records, provider ids, an
           at: "2026-12-18T00:00:00.000Z",
         },
         web: { sha: webSource.slice(0, 7), at: "local" },
-        "auth-bot": { sha: "abc", sourceCommit: "none", provider: "cloudflare-worker", providerId: null, providerIdStatus: "unavailable", at: "local" },
+        "auth-bot": { sha: "deadbee", sourceCommit: "none", deployedHead: head, provider: "cloudflare-worker", providerId: null, providerIdStatus: "unavailable", at: "local" },
       }),
     );
     const env = { DEPLOY_ROOT: dir, DEPLOY_STATE_FILE: stateFile };
@@ -339,10 +606,31 @@ test("deploy-status displays legacy short and new full records, provider ids, an
     expect(short.stdout).toContain(webSource.slice(0, 12));
     expect(short.stdout).toContain("unavailable");
     expect(short.stdout).toContain("up-to-date");
+    const botLine = short.stdout.split("\n").find((line) => line.startsWith("auth-bot"));
+    expect(botLine, "auth-bot row present").toBeDefined();
+    expect(botLine).toContain("none");
+    expect(botLine).not.toContain("deadbee");
+    expect(botLine).not.toContain("(legacy)");
     const full = sp("bash", [STATUS, "--full"], dir, env);
     expect(full.status, full.stderr).toBe(0);
     expect(full.stdout).toContain(apiSource);
     expect(full.stdout).toContain(webSource);
+  } finally {
+    cleanup(dir);
+  }
+});
+
+test("deploy-status is read-only and never creates a missing state file", () => {
+  const dir = makeRepo();
+  try {
+    commitAll(dir, "base");
+    const missingState = join(dir, "does-not-exist", "deploy-state.json");
+    const r = sp("bash", [STATUS], dir, { DEPLOY_ROOT: dir, DEPLOY_STATE_FILE: missingState });
+    expect(r.status, r.stderr).toBe(0);
+    for (const svc of services.deployOrder) expect(r.stdout).toContain(svc);
+    expect(r.stdout).toContain("never deployed");
+    expect(existsSync(missingState)).toBe(false);
+    expect(existsSync(dirname(missingState))).toBe(false);
   } finally {
     cleanup(dir);
   }
@@ -443,17 +731,161 @@ test("auth-bot preflight verifies secret names only and fails closed", () => {
   }
 });
 
+test("run-preflights executes every map preflight then schemaPreflight and fails closed", () => {
+  const dir = mkdtempSync(join(tmpdir(), "meowerse-preflights-"));
+  try {
+    mkdirSync(join(dir, "infra"), { recursive: true });
+    const log = join(dir, "order.log");
+    writeFileSync(join(dir, "infra", "pre.sh"), '#!/usr/bin/env bash\nprintf "preflight\\n" >> "$MARKER_LOG"\n');
+    writeFileSync(join(dir, "infra", "schema.sh"), '#!/usr/bin/env bash\nprintf "schema:%s\\n" "$*" >> "$MARKER_LOG"\n');
+    const writeMap = (over: Record<string, unknown>) => {
+      writeFileSync(
+        join(dir, "infra", "services.json"),
+        JSON.stringify({
+          version: 1,
+          commonPaths: ["package.json"],
+          deployOrder: ["demo"],
+          services: {
+            demo: {
+              paths: ["workers/demo"],
+              deployScript: "infra/pre.sh",
+              preflightScripts: ["infra/pre.sh"],
+              schemaPreflight: "bash infra/schema.sh --deploy-check",
+              requiredEnv: [],
+              provider: "cloudflare-worker",
+              dependsOn: [],
+              smoke: "curl",
+              ...over,
+            },
+          },
+        }),
+      );
+    };
+    const run = () =>
+      sp("bash", [join(INFRA, "run-preflights.sh"), "demo"], ROOT, { DEPLOY_ROOT: dir, MARKER_LOG: log });
+
+    writeMap({});
+    expect(run().status, "passing preflights").toBe(0);
+    expect(readFileSync(log, "utf8").trim().split("\n")).toEqual(["preflight", "schema:--deploy-check"]);
+
+    writeFileSync(log, "");
+    writeFileSync(join(dir, "infra", "pre.sh"), '#!/usr/bin/env bash\nprintf "preflight\\n" >> "$MARKER_LOG"\nexit 3\n');
+    const failed = run();
+    expect(failed.status).not.toBe(0);
+    expect(failed.stderr).toContain("preflight script 'infra/pre.sh' failed");
+    expect(readFileSync(log, "utf8").trim()).toBe("preflight");
+
+    writeFileSync(log, "");
+    writeMap({ preflightScripts: ["infra/missing.sh"] });
+    const missing = run();
+    expect(missing.status).not.toBe(0);
+    expect(missing.stderr).toContain("does not exist");
+    expect(readFileSync(log, "utf8").trim()).toBe("");
+
+    writeFileSync(log, "");
+    writeFileSync(join(dir, "infra", "pre.sh"), '#!/usr/bin/env bash\nprintf "preflight\\n" >> "$MARKER_LOG"\n');
+    writeFileSync(join(dir, "infra", "schema.sh"), '#!/usr/bin/env bash\nprintf "schema:%s\\n" "$*" >> "$MARKER_LOG"\nexit 1\n');
+    writeMap({});
+    const schemaFailed = run();
+    expect(schemaFailed.status).not.toBe(0);
+    expect(schemaFailed.stderr).toContain("schema preflight failed");
+    expect(readFileSync(log, "utf8").trim().split("\n")).toEqual(["preflight", "schema:--deploy-check"]);
+  } finally {
+    cleanup(dir);
+  }
+});
+
+test("deploy-steps validates all planned services up front and scopes Turso secrets to auth only", () => {
+  const dir = mkdtempSync(join(tmpdir(), "meowerse-steps-"));
+  const log = join(dir, "deploy.log");
+  try {
+    const scripts = {
+      api: '#!/usr/bin/env bash\nprintf "api url=%s token=%s\\n" "${DATABASE_URL:+set}" "${DATABASE_AUTH_TOKEN:+set}" >> "$MARKER_LOG"\n',
+      auth: '#!/usr/bin/env bash\nprintf "auth url=%s token=%s\\n" "${DATABASE_URL:+set}" "${DATABASE_AUTH_TOKEN:+set}" >> "$MARKER_LOG"\n',
+      "auth-bot": '#!/usr/bin/env bash\nprintf "bot url=%s token=%s\\n" "${DATABASE_URL:+set}" "${DATABASE_AUTH_TOKEN:+set}" >> "$MARKER_LOG"\n',
+    };
+    const paths: Record<string, string> = {};
+    for (const [svc, body] of Object.entries(scripts)) {
+      paths[svc] = join(dir, `${svc}.sh`);
+      writeFileSync(paths[svc]!, body);
+    }
+    const steps = join(dir, "steps.tsv");
+    writeFileSync(steps, `api\t${paths.api}\nauth\t${paths.auth}\nauth-bot\t${paths["auth-bot"]}\n`);
+    const baseEnv: Record<string, string> = {
+      DEPLOY_ROOT: ROOT,
+      MARKER_LOG: log,
+      CLOUDFLARE_API_TOKEN: "test-token",
+      CLOUDFLARE_ACCOUNT_ID: "test-account",
+      DATABASE_URL: "test-db-url",
+      DATABASE_AUTH_TOKEN: "test-db-token",
+    };
+
+    // Missing credential for a later planned service fails before any script runs.
+    const missing = sp("bash", [join(INFRA, "deploy-steps.sh"), "check-env", steps], ROOT, {
+      ...baseEnv,
+      DATABASE_URL: "",
+    });
+    expect(missing.status).not.toBe(0);
+    expect(missing.stderr).toContain("missing required env DATABASE_URL for planned service auth");
+    expect(existsSync(log)).toBe(false);
+
+    const checked = sp("bash", [join(INFRA, "deploy-steps.sh"), "check-env", steps], ROOT, baseEnv);
+    expect(checked.status, checked.stderr).toBe(0);
+    expect(checked.stdout).toContain("deploy env ok");
+
+    const ran = sp("bash", [join(INFRA, "deploy-steps.sh"), "run", steps], ROOT, baseEnv);
+    expect(ran.status, ran.stderr).toBe(0);
+    const lines = readFileSync(log, "utf8").trim().split("\n");
+    expect(lines).toEqual(["api url= token=", "auth url=set token=set", "bot url= token="]);
+    // Never print secret values.
+    expect(ran.stdout + ran.stderr).not.toContain("test-db-url");
+    expect(ran.stdout + ran.stderr).not.toContain("test-db-token");
+  } finally {
+    cleanup(dir);
+  }
+});
+
 test("justfile and package deploy entries consult the canonical service map/shared scripts", () => {
   const just = readFileSync(join(ROOT, "justfile"), "utf8");
   expect(just).toContain("deploy-auth-bot");
-  expect(just).toContain("bash infra/run-deploy.sh {{svc}}");
-  expect(just).toContain("bun scripts/deploy-plan.ts --base");
+  expect(just).toContain("bash infra/run-deploy.sh {{quote(svc)}}");
+  expect(just).toContain("bun scripts/deploy-plan.ts --base {{quote(base)}}");
   const run = readFileSync(join(INFRA, "run-deploy.sh"), "utf8");
   expect(run).toContain("service-info.py");
   expect(run).toContain("deploy-script");
-  const authBotPkg = JSON.parse(readFileSync(join(ROOT, "workers/auth-bot/package.json"), "utf8")) as { scripts: Record<string, string> };
-  expect(authBotPkg.scripts.deploy).toBe("bash ../../infra/cloudflare/deploy-auth-bot.sh");
+  const pkgDirs: Record<string, string> = {
+    api: "workers/api",
+    worker: "workers/edge",
+    auth: "workers/auth",
+    "auth-bot": "workers/auth-bot",
+    meowsenger: "workers/meowsenger",
+  };
+  for (const [svc, dir] of Object.entries(pkgDirs)) {
+    const pkg = JSON.parse(readFileSync(join(ROOT, dir, "package.json"), "utf8")) as { scripts: Record<string, string> };
+    expect(pkg.scripts.deploy, svc).toBe(`bash ../../${services.services[svc]!.deployScript}`);
+  }
   const wf = readFileSync(join(ROOT, ".github/workflows/deploy.yml"), "utf8");
   expect(wf).toContain("bun scripts/deploy-plan.ts --base");
+  expect(wf).toContain("bash infra/deploy-steps.sh check-env");
+  expect(wf).toContain("bash infra/deploy-steps.sh run");
   expect(wf).toContain("actions/upload-artifact@");
+});
+
+test("just deploy/deploy-plan quote arguments so malicious input cannot execute", () => {
+  const dir = mkdtempSync(join(tmpdir(), "meowerse-just-"));
+  try {
+    const marker = join(dir, "pwned");
+    const injected = `api$(touch ${marker})`;
+    const deploy = sp("just", ["--justfile", join(ROOT, "justfile"), "deploy", injected], ROOT);
+    expect(deploy.status).not.toBe(0);
+    expect(existsSync(marker)).toBe(false);
+    const base = sp("just", ["--justfile", join(ROOT, "justfile"), "deploy-plan", `master; touch ${marker}`], ROOT);
+    expect(base.status).not.toBe(0);
+    expect(existsSync(marker)).toBe(false);
+    const listed = sp("just", ["--justfile", join(ROOT, "justfile"), "--list"], ROOT);
+    expect(listed.status, listed.stderr).toBe(0);
+    expect(listed.stdout).toContain("deploy svc");
+  } finally {
+    cleanup(dir);
+  }
 });

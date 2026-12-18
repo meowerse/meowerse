@@ -5,9 +5,11 @@ for that service.
 
 ```
 infra/
-  services.json # authoritative service map (paths, scripts, preflights, env, deploy order)
+  services.json # authoritative service map (paths, scripts, preflights, env, deploy order, dependsOn)
   deploy-guard.sh # shared pre-deploy guard called by every deploy script
-  deploy-record.ts # provider-id parser + deploy state recorder (legacy compatible)
+  run-preflights.sh # shared preflight runner (preflightScripts + schemaPreflight from services.json)
+  deploy-steps.sh # CI plan-step env validation + per-service DB secret scoping
+  deploy-record.ts # provider-id parser + locked deploy state recorder (legacy compatible)
   cloudflare/   # Terraform (zone, DNS, Pages, R2) — state in Terraform Cloud
   turso/        # libSQL DB — Platform API bootstrap script
 ```

@@ -8,9 +8,8 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$root"
 bash infra/deploy-guard.sh auth
-bash infra/cloudflare/preflight-auth.sh
+bash infra/run-preflights.sh auth
 # Every SCHEMA table/column/index must already exist in prod Turso (SKIP_MIGRATIONS=1); needs DATABASE_URL / DATABASE_AUTH_TOKEN from .env.
-bun workers/auth/scripts/schema-preflight.ts --deploy-check
 ASTRO_TELEMETRY_DISABLED=1 bun run --filter @meowerse/auth-web build
 read -r -a wrangler_cmd <<<"${WRANGLER_CMD:-bunx wrangler}"
 out="$(mktemp)"

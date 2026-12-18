@@ -62,6 +62,8 @@
         "../../infra/cloudflare/preflight-auth.sh",
         "../../infra/cloudflare/preflight-meowsenger.sh",
         "../../infra/cloudflare/deploy-auth.sh",
+        "../../infra/run-preflights.sh",
+        "../../infra/deploy-steps.sh",
         "../../scripts/schema-diff.ts",
         "../../.github/workflows/deploy.yml"
       ],
@@ -72,6 +74,7 @@
       "inputs": [
         "$TURBO_DEFAULT$",
         "../../infra/cloudflare/preflight-meowsenger.sh",
+        "../../infra/run-preflights.sh",
         "../../scripts/schema-diff.ts"
       ],
       "outputs": ["coverage/**"]
@@ -96,6 +99,8 @@
         "../../infra/deploy-status.sh",
         "../../infra/deploy-guard.sh",
         "../../infra/record-deploy.sh",
+        "../../infra/run-preflights.sh",
+        "../../infra/deploy-steps.sh",
         "../../infra/cloudflare/deploy.tf",
         "../../infra/cloudflare/redirects.tf",
         "../../infra/cloudflare/deploy-api.sh",

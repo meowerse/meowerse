@@ -8,6 +8,7 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$root"
 bash infra/deploy-guard.sh api
+bash infra/run-preflights.sh api
 read -r -a wrangler_cmd <<<"${WRANGLER_CMD:-bunx wrangler}"
 out="$(mktemp)"
 trap 'rm -f "$out"' EXIT

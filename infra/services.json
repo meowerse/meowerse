@@ -63,7 +63,7 @@
       "paths": ["workers/meowsenger", "apps/meowsenger-web", "packages/auth-shared", "packages/auth-sdk", "packages/ts-shared", "packages/ui", "packages/brand"],
       "deployScript": "infra/cloudflare/deploy-meowsenger.sh",
       "preflightScripts": ["infra/cloudflare/preflight-meowsenger.sh"],
-      "schemaPreflight": "bun workers/meowsenger/scripts/lifecycle-ops.ts schema",
+      "schemaPreflight": null,
       "requiredEnv": ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"],
       "provider": "cloudflare-worker",
       "dependsOn": ["auth"],

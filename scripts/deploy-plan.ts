@@ -99,7 +99,9 @@ export function planChanges(root: string, baseRef: string | undefined, headRef?:
   const anc = spawnSync("git", ["merge-base", "--is-ancestor", base, head], { cwd: root, encoding: "utf8" });
   if (anc.status !== 0) throw new Error(`base ${base} is not an ancestor of head ${head}`);
 
-  const diff = git(root, ["diff", "--name-only", "-z", base, head]);
+  // --no-renames keeps the old path in the diff too: rename detection would
+  // otherwise emit only the new path and could skip the service losing the file.
+  const diff = git(root, ["diff", "--no-renames", "--name-only", "-z", base, head]);
   if (diff.status !== 0) throw new Error(`git diff failed: ${String(diff.stderr || "").trim()}`);
   const changedFiles = (typeof diff.stdout === "string" ? diff.stdout : diff.stdout.toString("utf8")).split("\0").filter(Boolean).sort();
   const commonChanged = changedFiles.some((f) => servicesFile.commonPaths.some((p) => pathMatches(f, p)));

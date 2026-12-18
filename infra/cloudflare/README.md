@@ -33,8 +33,11 @@ terraform apply     # infra only: deploy_apps defaults to false
 (`deploy.tf`). To also deploy services whose source changed: `terraform apply -var deploy_apps=true`
 (this is what `just deploy-all` runs; needs bun + wrangler + `.env`). The Terraform service map is
 read from `../services.json` (api, worker, web, auth, auth-bot, meowsenger) with common root build
-inputs included in each hash. Individual services: `just deploy-<name>` (canonical deploy order:
-auth before auth-bot and meowsenger). See `docs/runbooks/deployment-reliability.md`.
+inputs included in each hash. `dependsOn` is enforced via Terraform dependency layers
+(`deploy_0..3`; layer 1 waits for layer 0), so auth deploys before auth-bot and meowsenger;
+independent services within one layer can deploy in parallel and `infra/deploy-record.ts` locks
+the shared state file. Individual services: `just deploy-<name>`. See
+`docs/runbooks/deployment-reliability.md`.
 
 **Warning:** with the default (false) a plain `terraform apply` shows the `terraform_data.deploy[*]`
 resources as state-only destroys (nothing is deployed or undeployed). The next `just deploy-all` then

@@ -6,6 +6,7 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$root"
 bash infra/deploy-guard.sh web
+bash infra/run-preflights.sh web
 ASTRO_TELEMETRY_DISABLED=1 bun run --filter @meowerse/web build
 read -r -a wrangler_cmd <<<"${WRANGLER_CMD:-bunx wrangler}"
 out="$(mktemp)"

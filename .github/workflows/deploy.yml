@@ -46,6 +46,17 @@ jobs:
           mkdir -p "$(dirname "$DEPLOY_STATE_FILE")"
           [ -f "$DEPLOY_STATE_FILE" ] || printf '{}\n' > "$DEPLOY_STATE_FILE"
 
+      - name: Validate deploy environment for all planned services
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_AUTH_TOKEN: ${{ secrets.DATABASE_AUTH_TOKEN }}
+          DEPLOY_STEPS_FILE: ${{ runner.temp }}/deploy-steps.tsv
+        run: |
+          set -euo pipefail
+          bash infra/deploy-steps.sh check-env "$DEPLOY_STEPS_FILE"
+
       - run: bun install --frozen-lockfile
 
       - name: Deploy changed services via shared scripts
@@ -62,16 +73,7 @@ jobs:
           DEPLOY_STATE_FILE: ${{ runner.temp }}/meowerse-deploy-state.json
         run: |
           set -euo pipefail
-          if [ ! -s "$DEPLOY_STEPS_FILE" ]; then
-            echo "no changed services to deploy"
-            exit 0
-          fi
-          while IFS=$'\t' read -r service script; do
-            [ -n "$service" ] || continue
-            echo "::group::Deploy $service via $script"
-            bash "$script"
-            echo "::endgroup::"
-          done < "$DEPLOY_STEPS_FILE"
+          bash infra/deploy-steps.sh run "$DEPLOY_STEPS_FILE"
 
       - name: Upload deploy record artifact
         if: always()

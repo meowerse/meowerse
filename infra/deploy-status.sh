@@ -18,7 +18,6 @@ export MEOWERSE_ROOT="$root"
 # shellcheck disable=SC1091
 . "$script_dir/services.sh"
 state="${DEPLOY_STATE_FILE:-$root/infra/deploy-state.json}"
-[ -f "$state" ] || echo '{}' > "$state"
 
 display() {
   local sha="$1"
@@ -39,6 +38,19 @@ print(value if isinstance(value, str) else "")
 PY
 }
 
+has_field() {
+  python3 - "$state" "$1" "$2" <<'PY'
+import json, sys
+state, svc, key = sys.argv[1:4]
+try:
+    data = json.load(open(state))
+except Exception:
+    data = {}
+entry = data.get(svc, {})
+print("yes" if isinstance(entry, dict) and key in entry else "no")
+PY
+}
+
 if [ "$full" = 1 ]; then dep_w=42; src_w=42; else dep_w=22; src_w=22; fi
 print_row() {
   local svc="$1" dep_display="$2" src_display="$3" dirty="$4" provider="$5" status="$6"
@@ -50,9 +62,10 @@ printf '%-11s %-*s %-*s %-6s %-28s %s\n' SERVICE "$dep_w" DEPLOYED "$src_w" SOUR
 for svc in $(services_list); do
   src_full="$(service_source_commit "$root" "$svc")"
   dirty="$(service_dirty "$root" "$svc")"
-  dep_raw="$(field "$svc" sourceCommit)"
   legacy=0
-  if [ -z "$dep_raw" ] || [ "$dep_raw" = none ]; then
+  if [ "$(has_field "$svc" sourceCommit)" = yes ]; then
+    dep_raw="$(field "$svc" sourceCommit)"
+  else
     dep_raw="$(field "$svc" sha)"
     legacy=1
   fi
@@ -67,7 +80,7 @@ for svc in $(services_list); do
     [ -n "$expanded" ] && dep_full="$expanded"
   fi
   dep_display="$(display "$dep_full")"
-  if [ "$legacy" = 1 ] || [ "$(field "$svc" deployedHead)" = "" ]; then
+  if [ "$legacy" = 1 ]; then
     dep_display="${dep_display} (legacy)"
   fi
   provider="$(field "$svc" providerId)"

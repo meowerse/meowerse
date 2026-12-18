@@ -51,11 +51,11 @@ deploy-status:
 
 # Plan changed services for a base..head range from infra/services.json.
 deploy-plan base:
-    bun scripts/deploy-plan.ts --base "{{base}}"
+    bun scripts/deploy-plan.ts --base {{quote(base)}}
 
 # Deploy one service by name (see infra/services.json for the canonical map).
 deploy svc:
-    bash infra/run-deploy.sh {{svc}}
+    bash infra/run-deploy.sh {{quote(svc)}}
 
 # Deploy the api (Cloudflare Worker) via the shared deploy script.
 deploy-api: (deploy "api")

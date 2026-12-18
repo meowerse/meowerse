@@ -32,34 +32,41 @@ test("deploy preflight: passes only when STATE_SECRET and JOURNAL_KEY are listed
   expect(ok.stdout + ok.stderr).not.toMatch(/secret_text|AUTH_SIGNING/);
 });
 
-test("auth deploy goes through the shared script: guard, preflight-auth, schema-preflight --deploy-check, then deploy + record", () => {
+test("auth deploy goes through the shared script: guard, shared preflight runner (map), then deploy + record", () => {
   const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { scripts: Record<string, string> };
   expect(pkg.scripts.deploy).toBe("bash ../../infra/cloudflare/deploy-auth.sh");
   const sh = readFileSync(new URL("../../../infra/cloudflare/deploy-auth.sh", import.meta.url), "utf8");
   const guard = sh.indexOf("infra/deploy-guard.sh auth");
-  const pre = sh.indexOf("infra/cloudflare/preflight-auth.sh");
-  const schema = sh.indexOf("bun workers/auth/scripts/schema-preflight.ts --deploy-check");
+  const pre = sh.indexOf("infra/run-preflights.sh auth");
   const deploy = sh.indexOf("wrangler_cmd");
   const record = sh.indexOf("infra/record-deploy.sh auth");
   expect(guard).toBeGreaterThan(-1);
   expect(guard).toBeLessThan(pre);
-  expect(pre).toBeLessThan(schema);
-  expect(schema).toBeLessThan(deploy);
+  expect(pre).toBeLessThan(deploy);
   expect(deploy).toBeLessThan(record);
+  // Deploy scripts consume the service map via the shared runner, not hardcoded commands.
+  expect(sh).not.toContain("preflight-auth.sh");
+  expect(sh).not.toContain("schema-preflight.ts");
 
   const services = JSON.parse(readFileSync(new URL("../../../infra/services.json", import.meta.url), "utf8")) as {
-    services: Record<string, { requiredEnv: string[]; schemaPreflight: string | null }>;
+    services: Record<string, { requiredEnv: string[]; schemaPreflight: string | null; preflightScripts: string[] }>;
   };
   expect(services.services.auth?.requiredEnv).toEqual(
     expect.arrayContaining(["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID", "DATABASE_URL", "DATABASE_AUTH_TOKEN"]),
   );
   expect(services.services.auth?.schemaPreflight).toBe("bun workers/auth/scripts/schema-preflight.ts --deploy-check");
+  expect(services.services.auth?.preflightScripts).toContain("infra/cloudflare/preflight-auth.sh");
+  expect(services.services.meowsenger?.schemaPreflight).toBeNull();
+  expect(services.services.meowsenger?.preflightScripts).toContain("infra/cloudflare/preflight-meowsenger.sh");
 });
 
-test("deploy workflow runs the shared auth script via the service plan and passes Turso secrets explicitly", () => {
+test("deploy workflow validates env for all planned services, scopes secrets through deploy-steps and uses shared scripts", () => {
   const wf = readFileSync(new URL("../../../.github/workflows/deploy.yml", import.meta.url), "utf8");
   expect(wf).toContain("bun scripts/deploy-plan.ts --base");
-  expect(wf).toContain('bash "$script"');
+  expect(wf).toContain("bash infra/deploy-steps.sh check-env");
+  expect(wf).toContain("bash infra/deploy-steps.sh run");
+  expect(wf.indexOf("bash infra/deploy-steps.sh check-env")).toBeLessThan(wf.indexOf("bun install --frozen-lockfile"));
+  expect(wf.indexOf("bun install --frozen-lockfile")).toBeLessThan(wf.indexOf("bash infra/deploy-steps.sh run"));
   expect(wf).toContain("EXPECTED_SHA: ${{ github.sha }}");
   expect(wf).toContain("secrets.DATABASE_URL");
   expect(wf).toContain("secrets.DATABASE_AUTH_TOKEN");

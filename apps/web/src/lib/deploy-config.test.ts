@@ -54,21 +54,42 @@ describe("deploy config", () => {
     expect(services.services["auth-bot"]!.paths).toContain("packages/auth-shared");
   });
 
-  it("every deploy script uses the shared guard, preflight (where defined) and record path", () => {
+  it("every deploy script uses the shared guard, preflight runner and record path", () => {
     for (const [name, svc] of Object.entries(services.services)) {
       const sh = read(svc.deployScript);
       expect(sh, name).toContain(`bash infra/deploy-guard.sh ${name}`);
+      expect(sh, name).toContain(`bash infra/run-preflights.sh ${name}`);
       expect(sh, name).toContain(`bash infra/record-deploy.sh ${name}`);
       expect(sh, name).toContain("DEPLOY_OUTPUT_FILE");
-      for (const pre of svc.preflightScripts) expect(sh, name).toContain(`bash ${pre}`);
-      expect(sh.indexOf("infra/deploy-guard.sh"), name).toBeLessThan(sh.indexOf("infra/record-deploy.sh"));
+      const guard = sh.indexOf(`bash infra/deploy-guard.sh ${name}`);
+      const preflight = sh.indexOf(`bash infra/run-preflights.sh ${name}`);
+      const record = sh.indexOf(`bash infra/record-deploy.sh ${name}`);
+      expect(guard, name).toBeLessThan(preflight);
+      expect(preflight, name).toBeLessThan(record);
+      // Preflight commands come from services.json via the runner, not hardcoded here.
+      for (const pre of svc.preflightScripts) expect(sh, name).not.toContain(pre);
+      expect(sh, name).not.toContain("schema-preflight.ts");
     }
     const auth = read("infra/cloudflare/deploy-auth.sh");
-    expect(auth).toContain("bun workers/auth/scripts/schema-preflight.ts --deploy-check");
-    expect(auth.indexOf("preflight-auth.sh")).toBeLessThan(auth.indexOf("schema-preflight.ts"));
-    expect(auth.indexOf("schema-preflight.ts")).toBeLessThan(auth.indexOf('"${wrangler_cmd[@]}" deploy'));
-    const bot = read("infra/cloudflare/deploy-auth-bot.sh");
-    expect(bot).toContain("preflight-auth-bot.sh");
+    expect(auth).toContain("infra/run-preflights.sh auth");
+    expect(read("infra/run-preflights.sh")).toContain("service-info.py");
+    expect(read("infra/run-preflights.sh")).toContain("schema-preflight");
+    expect(services.services.auth?.schemaPreflight).toBe("bun workers/auth/scripts/schema-preflight.ts --deploy-check");
+    expect(services.services.meowsenger?.schemaPreflight).toBeNull();
+  });
+
+  it("worker package deploy scripts route through the canonical deploy scripts", () => {
+    const dirs: Record<string, string> = {
+      api: "workers/api",
+      worker: "workers/edge",
+      auth: "workers/auth",
+      "auth-bot": "workers/auth-bot",
+      meowsenger: "workers/meowsenger",
+    };
+    for (const [name, dir] of Object.entries(dirs)) {
+      const pkg = JSON.parse(read(`${dir}/package.json`)) as { scripts: Record<string, string> };
+      expect(pkg.scripts.deploy, name).toBe(`bash ../../${services.services[name]!.deployScript}`);
+    }
   });
 
   it("CI deploys web to production, not a preview (W-11)", () => {
@@ -85,9 +106,16 @@ describe("deploy config", () => {
     expect(tf).toContain("svc.paths");
     expect(tf).not.toContain("workers/api");
     expect(tf).not.toContain("workers/auth-bot");
+    // dependsOn is enforced with layered resources; deploy graph is precondition-checked.
+    expect(tf).toContain("svc.dependsOn");
+    expect(tf).toContain("terraform_data.deploy_graph_guard");
+    expect(tf).toContain("terraform_data.deploy_0");
+    expect(tf).toContain("terraform_data.deploy_1");
+    expect(tf).toContain("depends_on");
+    expect(tf).toContain("dependsOn graph is invalid");
   });
 
-  it("deploy workflow requires an explicit base, plans from services.json, and runs shared scripts", () => {
+  it("deploy workflow validates all planned env up front, scopes secrets and runs shared scripts", () => {
     const wf = read(".github/workflows/deploy.yml");
     expect(wf).toMatch(/workflow_dispatch:\s*\n\s*inputs:\s*\n\s*base_sha:\s*\n\s*description:[^\n]+\n\s*required: true/);
     expect(wf).toContain("bun scripts/deploy-plan.ts --base");
@@ -104,7 +132,18 @@ describe("deploy config", () => {
     for (const svc of Object.values(services.services)) {
       expect(wf).not.toContain(svc.deployScript);
     }
-    expect(wf).toContain('bash "$script"');
+    expect(wf).toContain("bash infra/deploy-steps.sh check-env");
+    expect(wf).toContain("bash infra/deploy-steps.sh run");
+    const checkEnv = wf.indexOf("bash infra/deploy-steps.sh check-env");
+    const install = wf.indexOf("bun install --frozen-lockfile");
+    const run = wf.indexOf("bash infra/deploy-steps.sh run");
+    expect(checkEnv).toBeGreaterThan(-1);
+    expect(checkEnv).toBeLessThan(install);
+    expect(install).toBeLessThan(run);
+    // Plan step has no credential env; validation/deploy use shared scripts.
+    const planStep = wf.slice(wf.indexOf("- name: Plan changed services"), wf.indexOf("- name: Validate deploy environment"));
+    expect(planStep).not.toContain("secrets.");
+    expect(read("infra/deploy-steps.sh")).toContain("env -u DATABASE_URL -u DATABASE_AUTH_TOKEN");
   });
 
   it("deploy-status reads services from the map and both legacy and current state", () => {
@@ -112,9 +151,11 @@ describe("deploy config", () => {
     expect(status).toContain("services_list");
     expect(status).not.toContain("for svc in api web worker auth meowsenger");
     expect(status).toContain("sourceCommit");
+    expect(status).toContain("has_field");
     expect(status).toContain("providerId");
     expect(status).toContain("--full");
     expect(status).toContain("legacy");
+    expect(status).not.toContain("echo '{}' > \"$state\"");
   });
 
   it("meow.alxnko.eu.org redirects to meow.alxnko.dev, not alxnko.dev (B24, W-15)", () => {
