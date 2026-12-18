@@ -42,7 +42,8 @@ Schema checked against the installed Wrangler `4.173.1` `config-schema.json`
 ## Verification
 
 ```bash
-bun test scripts/observability-config.test.ts
+bun run test:root
+bun run observability:preflight
 bun run --filter @meowerse/api-worker test
 bun run --filter @meowerse/auth-worker test
 bun run --filter @meowerse/meowsenger-worker test

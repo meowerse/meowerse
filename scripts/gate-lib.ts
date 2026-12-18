@@ -31,6 +31,7 @@ export const STAGES: Stage[] = [
   { name: "lint", cmd: ["bun", "run", "lint"], deps: ["install"], slots: 4 },
   { name: "typecheck", cmd: ["bun", "run", "typecheck"], deps: ["install", "lint"], slots: 2 },
   { name: "typecheck-selftest", cmd: ["bun", "run", "typecheck:selftest"], deps: ["install", "typecheck"], slots: 2, reusable: true },
+  { name: "root-tests", cmd: ["bun", "run", "test:root"], deps: ["install"], slots: 2 },
   { name: "test", cmd: ["bun", "run", "test"], deps: ["install", "typecheck", "build-meowsenger-web"], slots: 5 },
   { name: "build-web", cmd: ["bun", "run", "--filter", "@meowerse/web", "build"], turboCmd: ["bunx", "turbo", "run", "build", "--filter=@meowerse/web"], cleanDirs: ["apps/web/dist"], deps: ["install", "lint"], slots: 2 },
   { name: "build-meowsenger-web", cmd: ["bun", "run", "--filter", "@meowerse/meowsenger-web", "build"], turboCmd: ["bunx", "turbo", "run", "build", "--filter=@meowerse/meowsenger-web"], cleanDirs: ["apps/meowsenger-web/dist"], deps: ["install", "lint"], slots: 1 },
@@ -40,7 +41,7 @@ export const STAGES: Stage[] = [
 ];
 
 /** Bump when the gate's own semantics change (stages, verdict rules, hash rules): older ledger entries stop being reusable. */
-export const GATE_VERSION = 5;
+export const GATE_VERSION = 6;
 /** Exit codes: 0 pass (or reused green), 1 stage failed, 2 usage error, 3 INVALID (tree dirty at start or changed during the run), 4 timed out waiting for another gate's lock. */
 export const EXIT = { pass: 0, fail: 1, usage: 2, invalid: 3, lock: 4 } as const;
 

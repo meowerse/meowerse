@@ -17,6 +17,10 @@ test: test-js
 test-js:
     bun run test
 
+# Run root gate, observability and security tests (outside the Turbo workspace).
+test-root:
+    bun run test:root
+
 # Run all linters (JS/TS workspaces via Turbo).
 lint: lint-js
 
