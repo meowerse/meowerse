@@ -438,10 +438,10 @@ test("record-deploy CLI parses fake wrangler output, captures provider ids, reco
 
 test("record-deploy preserves all records under concurrent processes and handles lock/stale/malformed state", async () => {
   const dir = makeRepo();
+  const lockFile = join(tmpdir(), `meowerse-deploy-state-${createHash("sha256").update(join(dir, "state.json")).digest("hex").slice(0, 16)}.lock`);
   try {
     commitAll(dir, "base");
     const stateFile = join(dir, "state.json");
-    const lockFile = join(tmpdir(), `meowerse-deploy-state-${createHash("sha256").update(stateFile).digest("hex").slice(0, 16)}.lock`);
     const names = ["api", "worker", "web", "auth", "auth-bot", "meowsenger"];
     // A stale leftover lock file from a crashed deploy must not confuse kernel flock.
     writeFileSync(lockFile, "dead-owner\n0\n999999\n");
@@ -492,27 +492,43 @@ test("record-deploy preserves all records under concurrent processes and handles
     const malformed = sp("bun", [join(INFRA, "deploy-record.ts"), "api"], ROOT, nextEnv);
     expect(malformed.status).not.toBe(0);
     expect(malformed.stderr).toContain("malformed deploy state");
+    expect(malformed.stderr).not.toContain("deploy state lock unavailable");
     writeFileSync(stateFile, "{}\n");
     const recovered = sp("bun", [join(INFRA, "deploy-record.ts"), "api"], ROOT, nextEnv);
     expect(recovered.status, recovered.stderr).toBe(0);
 
     // If another process holds the flock longer than the timeout, fail closed without writing.
     const before = readFileSync(stateFile, "utf8");
-    const holder = Bun.spawn(["flock", "-x", lockFile, "sleep", "3"], { stdio: ["ignore", "ignore", "ignore"] });
+    const holder = spawn("flock", ["-x", lockFile, "sleep", "30"], { detached: true, stdio: "ignore" });
+    const holderClosed = new Promise<void>((resolve) => holder.on("close", () => resolve()));
     try {
-      await new Promise((r) => setTimeout(r, 150));
-      const held = sp("bun", [join(INFRA, "deploy-record.ts"), "api"], ROOT, { ...nextEnv, DEPLOY_LOCK_TIMEOUT_MS: "100" });
-      expect(held.status).not.toBe(0);
-      expect(held.stderr).toContain("deploy state lock unavailable");
+      // Wait until the holder actually owns the lock rather than guessing with a fixed sleep.
+      let held = false;
+      for (let i = 0; i < 100 && !held; i++) {
+        const probe = spawnSync("flock", ["-n", lockFile, "true"], { stdio: "ignore" });
+        held = probe.status !== 0;
+        if (!held) await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(held, "holder acquired lock").toBe(true);
+      const timed = sp("bun", [join(INFRA, "deploy-record.ts"), "api"], ROOT, { ...nextEnv, DEPLOY_LOCK_TIMEOUT_MS: "100" });
+      expect(timed.status).toBe(75);
+      expect(timed.stderr).toContain("deploy state lock unavailable");
       expect(readFileSync(stateFile, "utf8")).toBe(before);
     } finally {
-      holder.kill();
-      await holder.exited;
+      if (holder.pid) {
+        try {
+          process.kill(-holder.pid, "SIGKILL");
+        } catch {
+          holder.kill("SIGKILL");
+        }
+      }
+      await holderClosed;
     }
     const after = sp("bun", [join(INFRA, "deploy-record.ts"), "api"], ROOT, nextEnv);
     expect(after.status, after.stderr).toBe(0);
   } finally {
     cleanup(dir);
+    rmSync(lockFile, { force: true });
   }
 });
 

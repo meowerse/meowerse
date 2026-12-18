@@ -271,6 +271,7 @@ export interface RecordDeployOptions {
   now?: Date;
 }
 
+/** Low-level writer; CLI callers execute this under the deploy-state flock. */
 export function recordDeploy(opts: RecordDeployOptions): { record: DeployRecord; stateFile: string } {
   const env = opts.env ?? process.env;
   const services = loadServices(opts.root);
@@ -361,18 +362,20 @@ if (import.meta.main) {
     const lockFile = deployStateLockPath(stateFile);
     const flock = spawnSync(
       "flock",
-      ["-w", String(Math.max(1, Math.ceil(timeoutMs / 1000))), lockFile, process.execPath, scriptPath, ...argv],
+      ["-E", "75", "-w", String(Math.max(1, Math.ceil(timeoutMs / 1000))), lockFile, process.execPath, scriptPath, ...argv],
       { stdio: "inherit", env: { ...process.env, DEPLOY_RECORD_LOCKED: "1" } },
     );
     if (flock.error) {
       console.error(`ERROR: could not acquire deploy state lock with flock: ${flock.error.message}`);
       process.exit(1);
     }
-    if (flock.status !== 0) {
-      console.error(`ERROR: deploy state lock unavailable for ${service} (flock exit ${flock.status ?? "unknown"})`);
-      process.exit(flock.status ?? 1);
+    if (flock.status === 75) {
+      console.error(`ERROR: deploy state lock unavailable for ${service} (timed out after ${Math.ceil(timeoutMs / 1000)}s)`);
+      process.exit(75);
     }
-    process.exit(0);
+    // Any other nonzero status belongs to the locked child (malformed state, git failure, etc.);
+    // propagate it without a misleading lock diagnostic.
+    process.exit(flock.status ?? 1);
   }
   const [service, legacyLabel] = argv;
   if (!service) {

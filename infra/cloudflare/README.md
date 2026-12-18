@@ -39,7 +39,7 @@ independent services within one layer can deploy in parallel and `infra/deploy-r
 the shared state file. Individual services: `just deploy-<name>`. See
 `docs/runbooks/deployment-reliability.md`.
 
-**Warning:** with the default (false) a plain `terraform apply` shows the `terraform_data.deploy_0..3[*]`
+**Warning:** with the default (false) a plain `terraform apply` shows the `terraform_data.deploy_0` through `terraform_data.deploy_3`
 resources as state-only destroys (nothing is deployed or undeployed). The next `just deploy-all` then
 recreates them and redeploys **all** services from the local checkout, so run it from a fresh master,
 or use `just deploy-<name>` for one service.
