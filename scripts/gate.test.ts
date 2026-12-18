@@ -690,7 +690,7 @@ for (let i = 0; i < 60; i++) appendLedger(${JSON.stringify(path)}, { w: process.
 test("concurrent gates: the same candidate is serialized (and waits), different candidates overlap, the shared ledger stays whole", async () => {
   const f = mkFixture();
   try {
-    const sp = (cwd: string) => Bun.spawn(["bun", GATE, "--only", "lint"], { cwd, env: { ...f.env, GATE_FX_SLEEP: "1.5" }, stdout: "pipe", stderr: "pipe" });
+    const sp = (cwd: string) => Bun.spawn(["bun", GATE, "--only", "lint"], { cwd, env: { ...f.env, GATE_FX_SLEEP: "4" }, stdout: "pipe", stderr: "pipe" });
     // same tree twice from the same worktree
     const a = sp(f.dir);
     await until(() => logLines(f).length >= 1);
