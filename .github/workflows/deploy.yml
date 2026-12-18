@@ -1,8 +1,14 @@
 name: deploy
 # Manual-only for now — we deploy locally (`just deploy-*`). Re-enable auto by
 # adding a `push:` trigger when ready. Does NOT push back to the deploy branch.
+# workflow_dispatch requires an explicit base_sha; there is no HEAD~1 fallback.
 on:
   workflow_dispatch:
+    inputs:
+      base_sha:
+        description: "Required base commit SHA to diff from (explicit, never HEAD~1)"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -14,101 +20,69 @@ concurrency:
 jobs:
   deploy:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       ASTRO_TELEMETRY_DISABLED: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-          fetch-depth: 0   # need previous commit to diff changed paths
+          fetch-depth: 0   # explicit base_sha may be many commits back
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with: { bun-version: "1.4.5" }
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: 26
-
-      - name: Detect changed services
-        id: changed
+      - name: Plan changed services
+        id: plan
         env:
-          BASE_SHA: ${{ github.event.before }}
+          BASE_SHA: ${{ inputs.base_sha }}
           HEAD_SHA: ${{ github.sha }}
+          DEPLOY_PLAN_FILE: ${{ runner.temp }}/deploy-plan.json
+          DEPLOY_STEPS_FILE: ${{ runner.temp }}/deploy-steps.tsv
+          DEPLOY_STATE_FILE: ${{ runner.temp }}/meowerse-deploy-state.json
         run: |
-          base="$BASE_SHA"
-          # fall back to first-parent if before is all-zeros (first push)
-          if ! git cat-file -e "$base" 2>/dev/null; then base="$(git rev-parse HEAD~1 2>/dev/null || git rev-parse HEAD)"; fi
-          diff="$(git diff --name-only "$base" "$HEAD_SHA")"
-          echo "$diff"
-          grep -qE '^(workers/api/|packages/ts-shared/)' <<<"$diff" && echo "api=1" >> "$GITHUB_OUTPUT" || echo "api=0" >> "$GITHUB_OUTPUT"
-          grep -qE '^(apps/web/|packages/ui/|packages/brand/)' <<<"$diff" && echo "web=1" >> "$GITHUB_OUTPUT" || echo "web=0" >> "$GITHUB_OUTPUT"
-          grep -qE '^workers/edge/' <<<"$diff" && echo "worker=1" >> "$GITHUB_OUTPUT" || echo "worker=0" >> "$GITHUB_OUTPUT"
-          grep -qE '^(workers/auth/|apps/auth-web/|packages/auth-shared/|packages/ui/|packages/brand/)' <<<"$diff" && echo "auth=1" >> "$GITHUB_OUTPUT" || echo "auth=0" >> "$GITHUB_OUTPUT"
-          grep -qE '^(workers/meowsenger/|apps/meowsenger-web/|packages/auth-shared/|packages/auth-sdk/|packages/ui/|packages/brand/)' <<<"$diff" && echo "meowsenger=1" >> "$GITHUB_OUTPUT" || echo "meowsenger=0" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          bun scripts/deploy-plan.ts --base "$BASE_SHA" --head "$HEAD_SHA" --plan-out "$DEPLOY_PLAN_FILE" --steps-out "$DEPLOY_STEPS_FILE" --github-output "$GITHUB_OUTPUT"
+          mkdir -p "$(dirname "$DEPLOY_STATE_FILE")"
+          [ -f "$DEPLOY_STATE_FILE" ] || printf '{}\n' > "$DEPLOY_STATE_FILE"
+
+      - name: Validate deploy environment for all planned services
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_AUTH_TOKEN: ${{ secrets.DATABASE_AUTH_TOKEN }}
+          DEPLOY_STEPS_FILE: ${{ runner.temp }}/deploy-steps.tsv
+        run: |
+          set -euo pipefail
+          bash infra/deploy-steps.sh check-env "$DEPLOY_STEPS_FILE"
 
       - run: bun install --frozen-lockfile
 
-      - name: Deploy api (Cloudflare Worker)
-        if: steps.changed.outputs.api == '1' && env.CF != ''
+      - name: Deploy changed services via shared scripts
         env:
-          CF: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_AUTH_TOKEN: ${{ secrets.DATABASE_AUTH_TOKEN }}
+          EXPECTED_SHA: ${{ github.sha }}
+          BASE_SHA: ${{ inputs.base_sha }}
+          DEPLOY_ACTOR: ${{ github.actor }}
+          DEPLOY_RUN: ${{ github.run_id }}
+          DEPLOY_STEPS_FILE: ${{ runner.temp }}/deploy-steps.tsv
+          DEPLOY_STATE_FILE: ${{ runner.temp }}/meowerse-deploy-state.json
         run: |
           set -euo pipefail
-          (cd workers/api && bunx wrangler deploy)
-          bash infra/record-deploy.sh api "run-$GITHUB_RUN_ID"
+          bash infra/deploy-steps.sh run "$DEPLOY_STEPS_FILE"
 
-      - name: Deploy web (Cloudflare Pages)
-        if: steps.changed.outputs.web == '1' && env.CF != ''
-        env:
-          CF: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: |
-          set -euo pipefail
-          bun run --filter @meowerse/web build
-          # --branch main is required: the Pages project's production branch is "main" and this repo's
-          # default branch is master, so without it wrangler makes a Preview deploy (W-11).
-          bunx wrangler pages deploy apps/web/dist --project-name meowerse-web --branch main --commit-hash "$(git rev-parse HEAD)"
-          bash infra/record-deploy.sh web "run-$GITHUB_RUN_ID"
-
-      - name: Deploy worker (wrangler)
-        if: steps.changed.outputs.worker == '1' && env.CF != ''
-        env:
-          CF: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: |
-          set -euo pipefail
-          (cd workers/edge && bunx wrangler deploy --message "$(git rev-parse --short HEAD)")
-          bash infra/record-deploy.sh worker "run-$GITHUB_RUN_ID"
-
-      - name: Deploy auth (one Worker — UI assets + OIDC IdP)
-        if: steps.changed.outputs.auth == '1' && env.CF != ''
-        env:
-          CF: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: |
-          set -euo pipefail
-          bash infra/cloudflare/preflight-auth.sh
-          bun run --filter @meowerse/auth-web build
-          (cd workers/auth && bunx wrangler deploy)
-          bash infra/record-deploy.sh auth "run-$GITHUB_RUN_ID"
-
-      - name: Deploy meowsenger (one Worker — UI assets + BFF)
-        if: steps.changed.outputs.meowsenger == '1' && env.CF != ''
-        env:
-          CF: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: |
-          set -euo pipefail
-          bash infra/cloudflare/preflight-meowsenger.sh
-          bun run --filter @meowerse/meowsenger-web build
-          (cd workers/meowsenger && bunx wrangler deploy)
-          bash infra/record-deploy.sh meowsenger "run-$GITHUB_RUN_ID"
-      # No commit-back: we never push to the deploy branch from CI. deploy-state
-      # is maintained by local `just deploy-*` runs.
+      - name: Upload deploy record artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: deploy-record-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/deploy-plan.json
+            ${{ runner.temp }}/deploy-steps.tsv
+            ${{ runner.temp }}/meowerse-deploy-state.json
+          if-no-files-found: warn
+          retention-days: 30

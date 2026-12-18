@@ -1,27 +1,50 @@
 #!/usr/bin/env bash
-# Shared service -> source-paths map. Sourced by record-deploy.sh and
-# deploy-status.sh so "deployed version" and "current source version" are
-# computed the SAME way: the SHA of the last commit touching a service's paths.
-# Keep in sync with local.services in infra/cloudflare/deploy.tf.
+# Shared service metadata accessors backed by the authoritative
+# infra/services.json (via service-info.py). Sourced by record-deploy.sh,
+# deploy-status.sh and deploy-guard.sh so "deployed version", dirty checks and
+# change planning use the SAME paths: common root build inputs + service paths.
+#
+# MEOWERSE_ROOT overrides the JSON location for tests (see service-info.py).
+services_list() {
+  local here
+  here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  python3 "$here/service-info.py" order
+}
+
+_service_info() {
+  local here
+  here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  python3 "$here/service-info.py" "$@"
+}
+
+# Effective paths of a service: common build inputs + service-specific paths.
 service_paths() {
-  case "$1" in
-    api)      echo "workers/api packages/ts-shared" ;;   # deployed api = Cloudflare Worker
-    web)      echo "apps/web packages/ui packages/brand" ;;
-    worker)   echo "workers/edge" ;;
-    auth)     echo "workers/auth apps/auth-web packages/auth-shared packages/ui packages/brand" ;; # one Worker: UI assets + OIDC IdP
-    meowsenger)     echo "workers/meowsenger apps/meowsenger-web packages/auth-shared packages/auth-sdk packages/ui packages/brand" ;; # one Worker: UI assets + BFF
-    *)        return 1 ;;
-  esac
+  local here
+  here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  python3 "$here/service-info.py" paths "$1"
 }
 
-# Short SHA of the last commit that touched a service's source paths.
+# Full SHA of the last commit that touched a service's effective paths.
+service_source_commit() {
+  local root="$1" svc="$2" paths_arg
+  local -a path_arr
+  paths_arg="$(service_paths "$svc")"
+  read -r -a path_arr <<<"$paths_arg"
+  git -C "$root" log -1 --format=%H -- "${path_arr[@]}" 2>/dev/null || echo none
+}
+
+# Short SHA (7) of the last commit that touched a service's effective paths.
 service_source_sha() {
-  local root="$1" svc="$2"
-  git -C "$root" log -1 --format=%h -- $(service_paths "$svc") 2>/dev/null || echo none
+  local root="$1" svc="$2" full
+  full="$(service_source_commit "$root" "$svc")"
+  if [ "$full" = none ] || [ -z "$full" ]; then echo none; else echo "${full:0:7}"; fi
 }
 
-# "YES" if a service has uncommitted changes in its paths, else "no".
+# "YES" if a service has uncommitted changes in its effective paths, else "no".
 service_dirty() {
-  local root="$1" svc="$2"
-  git -C "$root" status --porcelain -- $(service_paths "$svc") | grep -q . && echo YES || echo no
+  local root="$1" svc="$2" paths_arg
+  local -a path_arr
+  paths_arg="$(service_paths "$svc")"
+  read -r -a path_arr <<<"$paths_arg"
+  if git -C "$root" status --porcelain -- "${path_arr[@]}" | grep -q .; then echo YES; else echo no; fi
 }

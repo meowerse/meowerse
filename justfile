@@ -45,29 +45,35 @@ tokens:
 tokens-drift:
     bun run --filter @meowerse/ui tokens:drift
 
-# Show deploy status per service: deployed SHA vs source SHA (+ dirty flag).
+# Show deploy status per service: deployed SHA vs source SHA (+ dirty flag, provider id).
 deploy-status:
     bash infra/deploy-status.sh
 
-# Deploy the api (Cloudflare Worker) via wrangler + record version.
-deploy-api:
-    bash -c 'set -a; source .env; set +a; bash infra/cloudflare/deploy-api.sh'
+# Plan changed services for a base..head range from infra/services.json.
+deploy-plan base:
+    bun scripts/deploy-plan.ts --base {{quote(base)}}
 
-# Deploy the web app to Cloudflare Pages (direct upload) + record version.
-deploy-web:
-    bash -c 'set -a; source .env; set +a; bash infra/cloudflare/deploy-web.sh'
+# Deploy one service by name (see infra/services.json for the canonical map).
+deploy svc:
+    bash infra/run-deploy.sh {{quote(svc)}}
 
-# Deploy the edge worker via wrangler + record version.
-deploy-worker:
-    bash -c 'set -a; source .env; set +a; bash infra/cloudflare/deploy-worker.sh'
+# Deploy the api (Cloudflare Worker) via the shared deploy script.
+deploy-api: (deploy "api")
 
-# Deploy auth (one Worker: builds the UI + serves assets + OIDC IdP) + record version.
-deploy-auth:
-    bash -c 'set -a; source .env; set +a; bash infra/cloudflare/deploy-auth.sh'
+# Deploy the web app to Cloudflare Pages (direct upload) via the shared deploy script.
+deploy-web: (deploy "web")
 
-# Deploy meowsenger (one Worker: builds the UI + serves assets + BFF) + record version.
-deploy-meowsenger:
-    bash -c 'set -a; source .env; set +a; bash infra/cloudflare/deploy-meowsenger.sh'
+# Deploy the edge worker via the shared deploy script.
+deploy-worker: (deploy "worker")
+
+# Deploy auth (one Worker: builds the UI + serves assets + OIDC IdP) via the shared deploy script.
+deploy-auth: (deploy "auth")
+
+# Deploy auth-bot (Telegram webhook Worker) via the shared deploy script; deploy auth first.
+deploy-auth-bot: (deploy "auth-bot")
+
+# Deploy meowsenger (one Worker: builds the UI + serves assets + BFF) via the shared deploy script.
+deploy-meowsenger: (deploy "meowsenger")
 
 # Deploy everything changed via Terraform (infra + apps). `tf apply` UX.
 deploy-all:

@@ -63,7 +63,7 @@ For local dev copy `.dev.vars.example` → `.dev.vars` (gitignored) and fill in.
 bun run dev      # wrangler dev
 bun run test     # vitest run --coverage (90% gate)
 bun run lint     # wrangler deploy --dry-run (validates config + bundle)
-bun run deploy   # wrangler deploy
+bun run deploy   # shared deploy-api.sh: guard, preflight runner, deploy + record (`just deploy-api`)
 ```
 
 ## Testing notes

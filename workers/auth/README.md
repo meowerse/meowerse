@@ -98,5 +98,5 @@ still be in use.
 ```bash
 bun run test     # vitest, 90% coverage gate
 bun run dev      # wrangler dev
-bun run deploy   # wrangler deploy (or `just deploy-auth` from the repo root)
+bun run deploy   # shared deploy-auth.sh: guard, preflight runner, build, deploy + record (`just deploy-auth`)
 ```
