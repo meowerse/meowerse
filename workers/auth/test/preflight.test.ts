@@ -1,6 +1,6 @@
 import { test, expect } from "vitest";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync, chmodSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -32,12 +32,38 @@ test("deploy preflight: passes only when STATE_SECRET and JOURNAL_KEY are listed
   expect(ok.stdout + ok.stderr).not.toMatch(/secret_text|AUTH_SIGNING/);
 });
 
-test("preflight is wired before every auth deploy (package.json deploy script and deploy.yml)", async () => {
-  const { readFileSync } = await import("node:fs");
+test("auth deploy goes through the shared script: guard, preflight-auth, schema-preflight --deploy-check, then deploy + record", () => {
   const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { scripts: Record<string, string> };
-  expect(pkg.scripts.deploy).toMatch(/^bash \.\.\/\.\.\/infra\/cloudflare\/preflight-auth\.sh && wrangler deploy$/);
+  expect(pkg.scripts.deploy).toBe("bash ../../infra/cloudflare/deploy-auth.sh");
+  const sh = readFileSync(new URL("../../../infra/cloudflare/deploy-auth.sh", import.meta.url), "utf8");
+  const guard = sh.indexOf("infra/deploy-guard.sh auth");
+  const pre = sh.indexOf("infra/cloudflare/preflight-auth.sh");
+  const schema = sh.indexOf("bun workers/auth/scripts/schema-preflight.ts --deploy-check");
+  const deploy = sh.indexOf("wrangler_cmd");
+  const record = sh.indexOf("infra/record-deploy.sh auth");
+  expect(guard).toBeGreaterThan(-1);
+  expect(guard).toBeLessThan(pre);
+  expect(pre).toBeLessThan(schema);
+  expect(schema).toBeLessThan(deploy);
+  expect(deploy).toBeLessThan(record);
+
+  const services = JSON.parse(readFileSync(new URL("../../../infra/services.json", import.meta.url), "utf8")) as {
+    services: Record<string, { requiredEnv: string[]; schemaPreflight: string | null }>;
+  };
+  expect(services.services.auth?.requiredEnv).toEqual(
+    expect.arrayContaining(["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID", "DATABASE_URL", "DATABASE_AUTH_TOKEN"]),
+  );
+  expect(services.services.auth?.schemaPreflight).toBe("bun workers/auth/scripts/schema-preflight.ts --deploy-check");
+});
+
+test("deploy workflow runs the shared auth script via the service plan and passes Turso secrets explicitly", () => {
   const wf = readFileSync(new URL("../../../.github/workflows/deploy.yml", import.meta.url), "utf8");
-  const step = wf.slice(wf.indexOf("Deploy auth (one Worker"), wf.indexOf("Deploy meowsenger"));
-  expect(step.indexOf("infra/cloudflare/preflight-auth.sh")).toBeGreaterThan(-1);
-  expect(step.indexOf("infra/cloudflare/preflight-auth.sh")).toBeLessThan(step.indexOf("wrangler deploy"));
+  expect(wf).toContain("bun scripts/deploy-plan.ts --base");
+  expect(wf).toContain('bash "$script"');
+  expect(wf).toContain("EXPECTED_SHA: ${{ github.sha }}");
+  expect(wf).toContain("secrets.DATABASE_URL");
+  expect(wf).toContain("secrets.DATABASE_AUTH_TOKEN");
+  expect(wf).not.toContain("env.CF != ''");
+  expect(wf).not.toMatch(/wrangler deploy/);
+  expect(wf).not.toContain("infra/cloudflare/preflight-auth.sh");
 });

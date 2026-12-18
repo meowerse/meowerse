@@ -8,7 +8,7 @@ What each required check proves, and the audit of anything that can pass without
 |---|---|---|
 | Lint | `just lint` | `astro check` for every app, `tsc --noEmit` for every package, `wrangler deploy --dry-run` for every worker |
 | Typecheck | `just typecheck` | each worker's production code (`tsconfig.json`, no tests) and test code (`tsconfig.test.json`, `@types/node`) type-check with 0 errors; the self-test proves the gate fails on a type error |
-| Root security and gate tests | `bun run test:root` | `scripts/gate.test.ts` and `scripts/observability-config.test.ts` (Bun native JSONC parse, privacy-safe observability, no root log sinks) |
+| Root security and gate tests | `bun run test:root` | `scripts/gate.test.ts`, `scripts/observability-config.test.ts` and `scripts/deploy-reliability.test.ts` (service-map parity, change-plan base/stale handling, provider-id parsing/state, deploy guard, auth-bot preflight) |
 | Test | `just test` | vitest/bun suites with 90% coverage thresholds |
 
 `wrangler --dry-run` only bundles (esbuild strips types), so it is NOT a typecheck; that is why `typecheck` is a separate step.

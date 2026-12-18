@@ -1,0 +1,73 @@
+{
+  "version": 1,
+  "commonPaths": [
+    "bun.lock",
+    "package.json",
+    "tsconfig.base.json",
+    "bunfig.toml",
+    "turbo.json"
+  ],
+  "deployOrder": ["api", "worker", "web", "auth", "auth-bot", "meowsenger"],
+  "services": {
+    "api": {
+      "paths": ["workers/api", "packages/ts-shared"],
+      "deployScript": "infra/cloudflare/deploy-api.sh",
+      "preflightScripts": [],
+      "schemaPreflight": null,
+      "requiredEnv": ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"],
+      "provider": "cloudflare-worker",
+      "dependsOn": [],
+      "smoke": "curl -fsS https://api.meow.alxnko.dev/.well-known/security.txt"
+    },
+    "worker": {
+      "paths": ["workers/edge"],
+      "deployScript": "infra/cloudflare/deploy-worker.sh",
+      "preflightScripts": [],
+      "schemaPreflight": null,
+      "requiredEnv": ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"],
+      "provider": "cloudflare-worker",
+      "dependsOn": [],
+      "smoke": "wrangler tail bot0 (no unexpected errors)"
+    },
+    "web": {
+      "paths": ["apps/web", "packages/ui", "packages/brand"],
+      "deployScript": "infra/cloudflare/deploy-web.sh",
+      "preflightScripts": [],
+      "schemaPreflight": null,
+      "requiredEnv": ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"],
+      "provider": "cloudflare-pages",
+      "dependsOn": [],
+      "smoke": "curl -fsSI https://meow.alxnko.dev/ | head"
+    },
+    "auth": {
+      "paths": ["workers/auth", "apps/auth-web", "packages/auth-shared", "packages/ui", "packages/brand"],
+      "deployScript": "infra/cloudflare/deploy-auth.sh",
+      "preflightScripts": ["infra/cloudflare/preflight-auth.sh"],
+      "schemaPreflight": "bun workers/auth/scripts/schema-preflight.ts --deploy-check",
+      "requiredEnv": ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID", "DATABASE_URL", "DATABASE_AUTH_TOKEN"],
+      "provider": "cloudflare-worker",
+      "dependsOn": [],
+      "smoke": "bun workers/auth/scripts/schema-preflight.ts --post-deploy https://auth.alxnko.dev"
+    },
+    "auth-bot": {
+      "paths": ["workers/auth-bot", "packages/auth-shared"],
+      "deployScript": "infra/cloudflare/deploy-auth-bot.sh",
+      "preflightScripts": ["infra/cloudflare/preflight-auth-bot.sh"],
+      "schemaPreflight": null,
+      "requiredEnv": ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"],
+      "provider": "cloudflare-worker",
+      "dependsOn": ["auth"],
+      "smoke": "curl -sSI https://authbot.alxnko.dev/ (404/403 expected, never 5xx)"
+    },
+    "meowsenger": {
+      "paths": ["workers/meowsenger", "apps/meowsenger-web", "packages/auth-shared", "packages/auth-sdk", "packages/ts-shared", "packages/ui", "packages/brand"],
+      "deployScript": "infra/cloudflare/deploy-meowsenger.sh",
+      "preflightScripts": ["infra/cloudflare/preflight-meowsenger.sh"],
+      "schemaPreflight": "bun workers/meowsenger/scripts/lifecycle-ops.ts schema",
+      "requiredEnv": ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"],
+      "provider": "cloudflare-worker",
+      "dependsOn": ["auth"],
+      "smoke": "curl -fsS https://meowsenger.alxnko.dev/health"
+    }
+  }
+}

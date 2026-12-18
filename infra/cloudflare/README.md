@@ -31,12 +31,15 @@ terraform apply     # infra only: deploy_apps defaults to false
 ## App deploys (`deploy_apps`)
 `deploy_apps` defaults to **false**, so an infra reconcile never redeploys the apps/workers
 (`deploy.tf`). To also deploy services whose source changed: `terraform apply -var deploy_apps=true`
-(this is what `just deploy-all` runs; needs bun + wrangler + `.env`). Individual services: `just deploy-<name>`.
+(this is what `just deploy-all` runs; needs bun + wrangler + `.env`). The Terraform service map is
+read from `../services.json` (api, worker, web, auth, auth-bot, meowsenger) with common root build
+inputs included in each hash. Individual services: `just deploy-<name>` (canonical deploy order:
+auth before auth-bot and meowsenger). See `docs/runbooks/deployment-reliability.md`.
 
-**Warning:** with the default (false) a plain `terraform apply` shows the 5 `terraform_data.deploy[*]`
-as state-only destroys (nothing is deployed or undeployed). The next `just deploy-all` then recreates
-them and redeploys **all** services from the local checkout, so run it from a fresh master, or use
-`just deploy-<name>` for one service.
+**Warning:** with the default (false) a plain `terraform apply` shows the `terraform_data.deploy[*]`
+resources as state-only destroys (nothing is deployed or undeployed). The next `just deploy-all` then
+recreates them and redeploys **all** services from the local checkout, so run it from a fresh master,
+or use `just deploy-<name>` for one service.
 
 **Never apply with an empty `cloudflare_zone_id_dev`:** empty means "alxnko.dev not managed", so the plan
 would DESTROY `edge_cache_dev` and the dev rate-limit ruleset. `just deploy-all` exports

@@ -21,3 +21,7 @@ Telegram webhook worker for "Continue with Telegram". See `wrangler.jsonc` for s
 
 Deploying the bot before the auth worker is safe (describe 404s, the bot fails closed with "link expired") but
 Telegram login is down until the auth worker ships.
+
+Deploy through the shared guarded path: `just deploy-auth-bot` or `bash infra/cloudflare/deploy-auth-bot.sh`
+(guard + `preflight-auth-bot.sh` secret-name check + provider record). `services.json` deployOrder ships auth
+before auth-bot; never bypass `preflight-auth-bot.sh` or record an unverified provider id.

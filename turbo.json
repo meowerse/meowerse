@@ -58,8 +58,10 @@
       "inputs": [
         "$TURBO_DEFAULT$",
         "../../packages/auth-sdk/src/**",
+        "../../infra/services.json",
         "../../infra/cloudflare/preflight-auth.sh",
         "../../infra/cloudflare/preflight-meowsenger.sh",
+        "../../infra/cloudflare/deploy-auth.sh",
         "../../scripts/schema-diff.ts",
         "../../.github/workflows/deploy.yml"
       ],
@@ -89,13 +91,22 @@
       "inputs": [
         "$TURBO_DEFAULT$",
         "../../.github/workflows/deploy.yml",
+        "../../infra/services.json",
         "../../infra/services.sh",
         "../../infra/deploy-status.sh",
+        "../../infra/deploy-guard.sh",
+        "../../infra/record-deploy.sh",
         "../../infra/cloudflare/deploy.tf",
         "../../infra/cloudflare/redirects.tf",
+        "../../infra/cloudflare/deploy-api.sh",
+        "../../infra/cloudflare/deploy-worker.sh",
         "../../infra/cloudflare/deploy-web.sh",
         "../../infra/cloudflare/deploy-auth.sh",
-        "../../infra/cloudflare/deploy-meowsenger.sh"
+        "../../infra/cloudflare/deploy-auth-bot.sh",
+        "../../infra/cloudflare/deploy-meowsenger.sh",
+        "../../infra/cloudflare/preflight-auth.sh",
+        "../../infra/cloudflare/preflight-auth-bot.sh",
+        "../../infra/cloudflare/preflight-meowsenger.sh"
       ],
       "outputs": ["coverage/**"]
     }

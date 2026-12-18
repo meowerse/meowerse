@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
+    "deploy": "bash ../../infra/cloudflare/deploy-auth-bot.sh",
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.test.json",
     "lint": "wrangler deploy --dry-run --outdir tmp/wr-authbot",
     "test": "vitest run --coverage",
