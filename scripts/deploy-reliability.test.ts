@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { spawn, spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync, chmodSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -435,13 +436,15 @@ test("record-deploy CLI parses fake wrangler output, captures provider ids, reco
   }
 });
 
-test("record-deploy preserves all records under concurrent processes, recovers stale locks and cleans locks on error", async () => {
+test("record-deploy preserves all records under concurrent processes and handles lock/stale/malformed state", async () => {
   const dir = makeRepo();
   try {
     commitAll(dir, "base");
     const stateFile = join(dir, "state.json");
-    const lockDir = `${stateFile}.lock`;
+    const lockFile = join(tmpdir(), `meowerse-deploy-state-${createHash("sha256").update(stateFile).digest("hex").slice(0, 16)}.lock`);
     const names = ["api", "worker", "web", "auth", "auth-bot", "meowsenger"];
+    // A stale leftover lock file from a crashed deploy must not confuse kernel flock.
+    writeFileSync(lockFile, "dead-owner\n0\n999999\n");
     const results = await Promise.all(
       names.map(
         (svc) =>
@@ -470,32 +473,44 @@ test("record-deploy preserves all records under concurrent processes, recovers s
     const state = JSON.parse(readFileSync(stateFile, "utf8"));
     expect(Object.keys(state).sort()).toEqual([...names].sort());
     for (const svc of names) expect(state[svc].providerId).toBe(`provider-${svc}`);
-    expect(existsSync(lockDir)).toBe(false);
 
-    // Stale lock left by a crashed process is broken and cleaned up.
-    mkdirSync(lockDir);
-    writeFileSync(join(lockDir, "owner"), "dead-owner\n0\n999999\n");
-    const old = new Date(Date.now() - 60_000);
-    utimesSync(lockDir, old, old);
-    const staleEnv = {
+    // A fresh record still succeeds with the leftover lock file present.
+    writeFileSync(lockFile, "stale-again\n");
+    const nextEnv = {
       DEPLOY_ROOT: dir,
       DEPLOY_STATE_FILE: stateFile,
       DEPLOY_PROVIDER_ID: "provider-api-2",
       DEPLOY_PROVIDER_ID_KIND: "test",
-      DEPLOY_LOCK_STALE_MS: "50",
       DEPLOY_LOCK_TIMEOUT_MS: "2000",
     };
-    const stale = sp("bun", [join(INFRA, "deploy-record.ts"), "api"], ROOT, staleEnv);
+    const stale = sp("bun", [join(INFRA, "deploy-record.ts"), "api"], ROOT, nextEnv);
     expect(stale.status, stale.stderr).toBe(0);
     expect(JSON.parse(readFileSync(stateFile, "utf8")).api.providerId).toBe("provider-api-2");
-    expect(existsSync(lockDir)).toBe(false);
 
-    // Malformed state fails closed but still releases the lock.
+    // Malformed state fails closed, releases the lock, and the next valid record succeeds.
     writeFileSync(stateFile, "{not json\n");
-    const malformed = sp("bun", [join(INFRA, "deploy-record.ts"), "api"], ROOT, staleEnv);
+    const malformed = sp("bun", [join(INFRA, "deploy-record.ts"), "api"], ROOT, nextEnv);
     expect(malformed.status).not.toBe(0);
     expect(malformed.stderr).toContain("malformed deploy state");
-    expect(existsSync(lockDir)).toBe(false);
+    writeFileSync(stateFile, "{}\n");
+    const recovered = sp("bun", [join(INFRA, "deploy-record.ts"), "api"], ROOT, nextEnv);
+    expect(recovered.status, recovered.stderr).toBe(0);
+
+    // If another process holds the flock longer than the timeout, fail closed without writing.
+    const before = readFileSync(stateFile, "utf8");
+    const holder = Bun.spawn(["flock", "-x", lockFile, "sleep", "3"], { stdio: ["ignore", "ignore", "ignore"] });
+    try {
+      await new Promise((r) => setTimeout(r, 150));
+      const held = sp("bun", [join(INFRA, "deploy-record.ts"), "api"], ROOT, { ...nextEnv, DEPLOY_LOCK_TIMEOUT_MS: "100" });
+      expect(held.status).not.toBe(0);
+      expect(held.stderr).toContain("deploy state lock unavailable");
+      expect(readFileSync(stateFile, "utf8")).toBe(before);
+    } finally {
+      holder.kill();
+      await holder.exited;
+    }
+    const after = sp("bun", [join(INFRA, "deploy-record.ts"), "api"], ROOT, nextEnv);
+    expect(after.status, after.stderr).toBe(0);
   } finally {
     cleanup(dir);
   }
@@ -548,6 +563,14 @@ test("provider parsers prefer documented deployment fields and ignore aliases/ol
     rec = record("web", JSON.stringify({ url: "https://evil.example/not-a-deployment" }));
     expect(rec.providerId).toBeNull();
     expect(rec.providerIdStatus).toBe("unavailable");
+
+    rec = record("web", "Project URL: https://meowerse-web.pages.dev\nDocs: https://developers.pages.dev/guide\n");
+    expect(rec.providerId).toBeNull();
+    expect(rec.providerIdStatus).toBe("unavailable");
+
+    rec = record("web", "Project URL: https://meowerse-web.pages.dev\nDeployment: https://abc12345.meowerse-web.pages.dev\n");
+    expect(rec.providerId).toBe("https://abc12345.meowerse-web.pages.dev");
+    expect(rec.providerIdKind).toBe("pages-deployment-url");
 
     const oldId = "11111111-1111-4111-8111-111111111111";
     const newId = "22222222-2222-4222-8222-222222222222";
@@ -790,6 +813,19 @@ test("run-preflights executes every map preflight then schemaPreflight and fails
     expect(schemaFailed.status).not.toBe(0);
     expect(schemaFailed.stderr).toContain("schema preflight failed");
     expect(readFileSync(log, "utf8").trim().split("\n")).toEqual(["preflight", "schema:--deploy-check"]);
+
+    // Malformed schema metadata must be rejected before any preflight runs.
+    writeFileSync(log, "");
+    writeFileSync(join(dir, "infra", "pre.sh"), '#!/usr/bin/env bash\nprintf "preflight\\n" >> "$MARKER_LOG"\n');
+    for (const bad of [[], "", "   "]) {
+      writeMap({ schemaPreflight: bad });
+      const invalid = run();
+      expect(invalid.status, JSON.stringify(bad)).not.toBe(0);
+      expect(invalid.stderr).toContain("services.json validation failed");
+      expect(readFileSync(log, "utf8")).toBe("");
+      const direct = sp("python3", [join(INFRA, "service-info.py"), "schema-preflight", "demo"], ROOT, { MEOWERSE_ROOT: dir });
+      expect(direct.status, JSON.stringify(bad)).not.toBe(0);
+    }
   } finally {
     cleanup(dir);
   }

@@ -209,8 +209,12 @@ def main(argv: list[str]) -> int:
         print(" ".join(svc["preflightScripts"]))
     elif cmd == "schema-preflight":
         val = svc.get("schemaPreflight")
-        if isinstance(val, str) and val:
-            print(val)
+        if val is None:
+            return 0
+        if not isinstance(val, str) or not val.strip():
+            print(f"ERROR: {name}: schemaPreflight must be a non-empty string or null", file=sys.stderr)
+            return 1
+        print(val)
     elif cmd == "required-env":
         for item in svc["requiredEnv"]:
             print(item)

@@ -113,7 +113,10 @@ Never deploy code ahead of its schema:
 
 Every deploy script tees the provider CLI output and calls
 `infra/record-deploy.sh <service>` (backed by `infra/deploy-record.ts`). The
-record contains:
+CLI takes an exclusive kernel `flock` on a temp-dir lock file keyed by the resolved
+state path (`DEPLOY_LOCK_TIMEOUT_MS`, default 15s; requires util-linux `flock`,
+fails closed if unavailable), so parallel Terraform/CI processes cannot lose each
+other's read-modify-write updates. The record contains:
 
 - `sha` and `sourceCommit`: full 40-char SHA of the last commit touching the
   service's effective paths (common + service paths)
@@ -135,12 +138,13 @@ record contains:
 State compatibility:
 
 - Local deploys update `infra/deploy-state.json` (or `DEPLOY_STATE_FILE`).
-  State read-modify-write is guarded by a portable exclusive directory lock
-  (`<stateFile>.lock`, stale after 30s / timeout 15s by default, overridable
-  with `DEPLOY_LOCK_STALE_MS` / `DEPLOY_LOCK_TIMEOUT_MS`), written atomically
-  via temp file + rename, and cleaned on errors. Parallel Terraform local-exec
-  deploys for different services therefore cannot lose each other's records.
-  Commit the updated state via a PR; CI never pushes to master.
+  State read-modify-write runs under an exclusive kernel `flock` on a temp-dir
+  lock file keyed by the resolved state path (`DEPLOY_LOCK_TIMEOUT_MS`, default
+  15s; fails closed if `flock` is unavailable or the wait times out), writes via
+  temp file + atomic rename, and releases on errors. Stale lock files from a
+  crashed process do not block because the kernel owns the lock. Parallel
+  Terraform local-exec deploys for different services therefore cannot lose each
+  other's records. Commit the updated state via a PR; CI never pushes to master.
 - Legacy entries `{ "sha": "<short>", "at": "local" }` stay readable and are
   preserved verbatim when other services are recorded. `deploy-status.sh` is
   read-only (never creates a missing state file), expands legacy short SHAs

@@ -12,6 +12,12 @@ export MEOWERSE_ROOT="$root"
 info="$script_dir/service-info.py"
 cd "$root"
 
+# Fail closed on any malformed map before reading command/script metadata.
+if ! python3 "$info" validate >/dev/null; then
+  echo "ERROR: services.json validation failed; refusing to deploy $svc." >&2
+  exit 1
+fi
+
 if ! preflight_list="$(python3 "$info" preflight-scripts "$svc")"; then
   echo "ERROR: unknown service '$svc' (cannot load preflights)" >&2
   exit 1

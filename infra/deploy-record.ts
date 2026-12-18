@@ -7,8 +7,8 @@
 // A provider id is never fabricated: missing/unparseable output records providerIdStatus=unavailable.
 import { createHash, randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { userInfo } from "node:os";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir, userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -121,7 +121,12 @@ export function parseWorkerDeployOutput(raw: string): ParsedProvider {
 function isPagesDeploymentUrl(value: string): boolean {
   try {
     const parsed = new URL(value);
-    return parsed.protocol === "https:" && /(?:^|\.)pages\.dev$/i.test(parsed.hostname) && !parsed.username && !parsed.password;
+    // A Pages deployment lives at <deployment-hash>.<project>.pages.dev (at least
+    // two subdomain labels). Project URLs (<project>.pages.dev) and docs sites
+    // such as developers.pages.dev are not deployment identifiers.
+    const labels = parsed.hostname.toLowerCase().split(".");
+    const deploymentShape = labels.length >= 4 && labels.at(-2) === "pages" && labels.at(-1) === "dev" && labels[0]!.length >= 2;
+    return parsed.protocol === "https:" && deploymentShape && !parsed.username && !parsed.password;
   } catch {
     return false;
   }
@@ -237,7 +242,6 @@ export function artifactFingerprint(root: string, paths: string[]): string {
   return `sha256:${hash.digest("hex")}`;
 }
 
-const DEFAULT_LOCK_STALE_MS = 30_000;
 const DEFAULT_LOCK_TIMEOUT_MS = 15_000;
 
 function envPositiveInt(env: NodeJS.ProcessEnv, key: string, fallback: number): number {
@@ -247,73 +251,10 @@ function envPositiveInt(env: NodeJS.ProcessEnv, key: string, fallback: number): 
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
 }
 
-function sleepSync(ms: number): void {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
-
-function lockOwner(lockDir: string): string | null {
-  try {
-    return readFileSync(join(lockDir, "owner"), "utf8").split("\n")[0]?.trim() || null;
-  } catch {
-    return null;
-  }
-}
-
-// Portable exclusive lock for the shared deploy-state file (mkdir is atomic on
-// POSIX and Windows). Stale locks older than staleMs are moved aside and removed.
-function acquireStateLock(stateFile: string, staleMs: number, timeoutMs: number): () => void {
-  const lockDir = `${stateFile}.lock`;
-  const token = `${process.pid}-${randomBytes(8).toString("hex")}`;
-  mkdirSync(dirname(stateFile), { recursive: true });
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    try {
-      mkdirSync(lockDir);
-      try {
-        writeFileSync(join(lockDir, "owner"), `${token}\n${Date.now()}\n${process.pid}\n`);
-      } catch (e) {
-        try {
-          rmSync(lockDir, { recursive: true, force: true });
-        } catch {
-          // original error is more useful
-        }
-        throw e;
-      }
-      return () => {
-        try {
-          if (lockOwner(lockDir) === token) rmSync(lockDir, { recursive: true, force: true });
-        } catch {
-          // lock already removed/stolen; nothing left to clean
-        }
-      };
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-    }
-    let stale = false;
-    try {
-      stale = Date.now() - statSync(lockDir).mtimeMs > staleMs;
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === "ENOENT") continue;
-      throw e;
-    }
-    if (stale) {
-      try {
-        const stillOld = Date.now() - statSync(lockDir).mtimeMs > staleMs;
-        if (stillOld) {
-          const staleDir = `${lockDir}.stale-${process.pid}-${randomBytes(4).toString("hex")}`;
-          renameSync(lockDir, staleDir);
-          rmSync(staleDir, { recursive: true, force: true });
-        }
-      } catch {
-        // lost race with release/another cleanup; retry
-      }
-      continue;
-    }
-    if (Date.now() >= deadline) {
-      throw new Error(`timed out waiting for deploy state lock ${lockDir} (stale after ${staleMs}ms)`);
-    }
-    sleepSync(5 + Math.floor(Math.random() * 20));
-  }
+/** Temp-dir flock path keyed by resolved state file (keeps the state dir clean). */
+export function deployStateLockPath(stateFile: string): string {
+  const digest = createHash("sha256").update(resolve(stateFile)).digest("hex").slice(0, 16);
+  return join(tmpdir(), `meowerse-deploy-state-${digest}.lock`);
 }
 
 export interface RecordDeployOptions {
@@ -373,10 +314,7 @@ export function recordDeploy(opts: RecordDeployOptions): { record: DeployRecord;
   };
 
   const stateFile = opts.stateFile ?? env.DEPLOY_STATE_FILE ?? join(opts.root, "infra", "deploy-state.json");
-  const staleMs = envPositiveInt(env, "DEPLOY_LOCK_STALE_MS", DEFAULT_LOCK_STALE_MS);
-  const timeoutMs = envPositiveInt(env, "DEPLOY_LOCK_TIMEOUT_MS", DEFAULT_LOCK_TIMEOUT_MS);
-  const release = acquireStateLock(stateFile, staleMs, timeoutMs);
-  try {
+  {
     let state: Record<string, unknown> = {};
     if (existsSync(stateFile)) {
       const text = readFileSync(stateFile, "utf8").trim();
@@ -404,19 +342,44 @@ export function recordDeploy(opts: RecordDeployOptions): { record: DeployRecord;
       }
       throw e;
     }
-  } finally {
-    release();
   }
   return { record, stateFile };
 }
 
 if (import.meta.main) {
-  const [service, legacyLabel] = process.argv.slice(2);
+  const argv = process.argv.slice(2);
+  const scriptPath = fileURLToPath(import.meta.url);
+  if (!process.env.DEPLOY_RECORD_LOCKED) {
+    const [service] = argv;
+    if (!service) {
+      console.error("usage: deploy-record.ts <service> [legacy-run-label]");
+      process.exit(2);
+    }
+    const root = defaultRoot(dirname(scriptPath));
+    const stateFile = process.env.DEPLOY_STATE_FILE ?? join(root, "infra", "deploy-state.json");
+    const timeoutMs = envPositiveInt(process.env, "DEPLOY_LOCK_TIMEOUT_MS", DEFAULT_LOCK_TIMEOUT_MS);
+    const lockFile = deployStateLockPath(stateFile);
+    const flock = spawnSync(
+      "flock",
+      ["-w", String(Math.max(1, Math.ceil(timeoutMs / 1000))), lockFile, process.execPath, scriptPath, ...argv],
+      { stdio: "inherit", env: { ...process.env, DEPLOY_RECORD_LOCKED: "1" } },
+    );
+    if (flock.error) {
+      console.error(`ERROR: could not acquire deploy state lock with flock: ${flock.error.message}`);
+      process.exit(1);
+    }
+    if (flock.status !== 0) {
+      console.error(`ERROR: deploy state lock unavailable for ${service} (flock exit ${flock.status ?? "unknown"})`);
+      process.exit(flock.status ?? 1);
+    }
+    process.exit(0);
+  }
+  const [service, legacyLabel] = argv;
   if (!service) {
     console.error("usage: deploy-record.ts <service> [legacy-run-label]");
     process.exit(2);
   }
-  const scriptDir = dirname(fileURLToPath(import.meta.url));
+  const scriptDir = dirname(scriptPath);
   const root = defaultRoot(scriptDir);
   const env = process.env;
   const run = env.DEPLOY_RUN || legacyLabel || env.GITHUB_RUN_ID || "local";
