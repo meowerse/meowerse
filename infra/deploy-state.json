@@ -1,22 +1,22 @@
 {
   "api": {
     "at": "local",
-    "sha": "bec7f73"
+    "sha": "d518703"
   },
   "auth": {
     "at": "local",
-    "sha": "18cbf37"
+    "sha": "3d1675a"
   },
   "meowsenger": {
     "at": "local",
-    "sha": "f5be4da"
+    "sha": "d518703"
   },
   "web": {
     "at": "local",
-    "sha": "c1a4ce4"
+    "sha": "d0376ea"
   },
   "worker": {
     "at": "local",
-    "sha": "bec7f73"
+    "sha": "d518703"
   }
 }
