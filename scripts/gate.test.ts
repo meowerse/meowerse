@@ -366,8 +366,9 @@ test("gate.ts exits 3 for dirty tree, 0 for clean, and 1 when a defect is plante
   }
 });
 
-test("gate version is 5 and build stages clean their dist before turbo restores cached outputs", () => {
-  expect(GATE_VERSION).toBe(5);
+test("gate version is 6 and build stages clean their dist before turbo restores cached outputs", () => {
+  expect(GATE_VERSION).toBe(6);
+  expect(STAGES.find((s) => s.name === "root-tests")?.cmd).toEqual(["bun", "run", "test:root"]);
   expect(STAGES.find((s) => s.name === "build-web")?.cleanDirs).toEqual(["apps/web/dist"]);
   expect(STAGES.find((s) => s.name === "build-meowsenger-web")?.cleanDirs).toEqual(["apps/meowsenger-web/dist"]);
   const dir = mkdtempSync(join(tmpdir(), "gate-clean-"));
@@ -495,7 +496,7 @@ function mkFixture(): { dir: string; fx: string; log: string; env: Record<string
   const log = join(fx, "log");
   const w = (rel: string, body: string) => { mkdirSync(dirname(join(dir, rel)), { recursive: true }); writeFileSync(join(dir, rel), body); };
   const st = (n: string) => `sh scripts/run-stage.sh ${n}`;
-  w("package.json", JSON.stringify({ name: "fx", private: true, workspaces: ["apps/*"], scripts: { lint: st("lint"), typecheck: st("typecheck"), "typecheck:selftest": st("typecheck-selftest"), test: st("test") } }));
+  w("package.json", JSON.stringify({ name: "fx", private: true, workspaces: ["apps/*"], scripts: { lint: st("lint"), typecheck: st("typecheck"), "typecheck:selftest": st("typecheck-selftest"), "test:root": st("root-tests"), test: st("test") } }));
   w("apps/web/package.json", JSON.stringify({ name: "@meowerse/web", version: "0.0.0", scripts: { build: st("build-web").replace("scripts", "../../scripts"), budget: st("budget").replace("scripts", "../../scripts"), e2e: st("e2e-web").replace("scripts", "../../scripts") } }));
   w("apps/auth-web/package.json", JSON.stringify({ name: "@meowerse/auth-web", version: "0.0.0", scripts: { e2e: st("e2e-auth-web").replace("scripts", "../../scripts") } }));
   w("apps/meowsenger-web/package.json", JSON.stringify({ name: "@meowerse/meowsenger-web", version: "0.0.0", scripts: { build: st("build-meowsenger-web").replace("scripts", "../../scripts") } }));
