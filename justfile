@@ -72,6 +72,9 @@ deploy-auth: (deploy "auth")
 # Deploy auth-bot (Telegram webhook Worker) via the shared deploy script; deploy auth first.
 deploy-auth-bot: (deploy "auth-bot")
 
+# Deploy ingest (diagnostic log Worker; one-time setup in workers/ingest/README.md).
+deploy-ingest: (deploy "ingest")
+
 # Deploy meowsenger (one Worker: builds the UI + serves assets + BFF) via the shared deploy script.
 deploy-meowsenger: (deploy "meowsenger")
 

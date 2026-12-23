@@ -21,7 +21,7 @@ Consumers:
 
 ## Deploy order and schema compatibility
 
-`deployOrder` is `api`, `worker`, `web`, `auth`, `auth-bot`, `meowsenger`.
+`deployOrder` is `api`, `worker`, `web`, `auth`, `auth-bot`, `meowsenger`, `ingest`.
 The workflow loops the plan's steps in that order. **Auth deploys before
 auth-bot and before Meowsenger.** `dependsOn` in `services.json` is enforced
 by `service-info.py validate` (acyclic graph, at most 4 dependency layers,

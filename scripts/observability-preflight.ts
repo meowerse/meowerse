@@ -4,7 +4,7 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
-export const WORKERS = ["api", "auth", "auth-bot", "edge", "meowsenger"] as const;
+export const WORKERS = ["api", "auth", "auth-bot", "edge", "ingest", "meowsenger"] as const;
 export const ROOT_SINKS = [
   "logpush",
   "tail_consumers",

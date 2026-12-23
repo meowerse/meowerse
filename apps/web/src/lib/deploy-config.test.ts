@@ -27,8 +27,8 @@ const services = JSON.parse(read("infra/services.json")) as {
 describe("deploy config", () => {
   it("has one authoritative service map covering all services and common root inputs", () => {
     expect(services.version).toBe(1);
-    expect(Object.keys(services.services).sort()).toEqual(["api", "auth", "auth-bot", "meowsenger", "web", "worker"]);
-    expect(services.deployOrder).toEqual(["api", "worker", "web", "auth", "auth-bot", "meowsenger"]);
+    expect(Object.keys(services.services).sort()).toEqual(["api", "auth", "auth-bot", "ingest", "meowsenger", "web", "worker"]);
+    expect(services.deployOrder).toEqual(["api", "worker", "web", "auth", "auth-bot", "meowsenger", "ingest"]);
     expect(services.deployOrder.indexOf("auth")).toBeLessThan(services.deployOrder.indexOf("auth-bot"));
     for (const p of ["bun.lock", "package.json", "tsconfig.base.json", "bunfig.toml", "turbo.json"]) {
       expect(services.commonPaths).toContain(p);
@@ -85,6 +85,7 @@ describe("deploy config", () => {
       auth: "workers/auth",
       "auth-bot": "workers/auth-bot",
       meowsenger: "workers/meowsenger",
+      ingest: "workers/ingest",
     };
     for (const [name, dir] of Object.entries(dirs)) {
       const pkg = JSON.parse(read(`${dir}/package.json`)) as { scripts: Record<string, string> };

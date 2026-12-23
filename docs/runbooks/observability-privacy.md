@@ -1,7 +1,7 @@
 # Worker observability and privacy configuration
 
 All deployed Meowerse Workers declare an explicit privacy-safe `observability` block in
-`workers/*/wrangler.jsonc` (api, auth, auth-bot, edge, meowsenger):
+`workers/*/wrangler.jsonc` (api, auth, auth-bot, edge, ingest, meowsenger):
 
 ```jsonc
 "observability": {
@@ -48,6 +48,7 @@ bun run --filter @meowerse/api-worker test
 bun run --filter @meowerse/auth-worker test
 bun run --filter @meowerse/meowsenger-worker test
 bun run --filter @meowerse/auth-bot test
+bun run --filter @meowerse/ingest-worker test
 ```
 
 ## Residual owner verification (after review and deploy)

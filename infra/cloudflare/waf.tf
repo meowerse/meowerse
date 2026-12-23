@@ -48,6 +48,8 @@ locals {
     # authbot: the Telegram account-link webhook worker, now in-zone (was *.workers.dev,
     # which bypassed this rule). Pure worker (no assets) → every path is a worker hit.
     "(http.host in {\"authbot.alxnko.eu.org\" \"authbot.alxnko.dev\"})",
+    # ingest: log upload/read API, pure worker.
+    "(http.host in {\"ingest.alxnko.eu.org\" \"ingest.alxnko.dev\"})",
     "((http.host in {\"auth.alxnko.eu.org\" \"auth.alxnko.dev\"}) and (starts_with(http.request.uri.path, \"/authorize\") or starts_with(http.request.uri.path, \"/login\") or starts_with(http.request.uri.path, \"/signup\") or starts_with(http.request.uri.path, \"/consent\") or starts_with(http.request.uri.path, \"/tg/\") or starts_with(http.request.uri.path, \"/api/\") or http.request.uri.path in {\"/logout\" \"/session/end\"}))",
     "((http.host in {\"meowsenger.alxnko.eu.org\" \"meowsenger.alxnko.dev\"}) and (starts_with(http.request.uri.path, \"/api/\") or starts_with(http.request.uri.path, \"/auth/\") or http.request.uri.path in {\"/ws\" \"/health\"}))",
   ])

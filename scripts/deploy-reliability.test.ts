@@ -108,6 +108,7 @@ test("service map is valid and workspace dependency closures are covered", () =>
     auth: ["workers/auth", "apps/auth-web"],
     "auth-bot": ["workers/auth-bot"],
     meowsenger: ["workers/meowsenger", "apps/meowsenger-web"],
+    ingest: ["workers/ingest"],
   };
   for (const [svc, roots] of Object.entries(rootByService)) {
     const needed = new Set(roots.flatMap((r) => closure(r)));
@@ -765,6 +766,33 @@ test("auth-bot preflight verifies secret names only and fails closed", () => {
     const broken = sp("bash", [join(INFRA, "cloudflare/preflight-auth-bot.sh")], ROOT, { WRANGLER_CMD: fake });
     expect(broken.status).toBe(1);
     expect(broken.stderr).toContain("could not list");
+  } finally {
+    cleanup(dir);
+  }
+});
+
+test("ingest preflight refuses the placeholder D1 id and missing secrets", () => {
+  const dir = mkdtempSync(join(tmpdir(), "meowerse-ingest-pf-"));
+  try {
+    const fake = join(dir, "fake-wrangler");
+    const config = join(dir, "wrangler.jsonc");
+    const secrets = (names: string[]) => {
+      const listing = JSON.stringify(names.map((name) => ({ name, type: "secret_text" })));
+      writeFileSync(fake, `#!/bin/sh\ncat <<'EOF'\n${listing}\nEOF\n`);
+      chmodSync(fake, 0o755);
+    };
+    const run = () =>
+      sp("bash", [join(INFRA, "cloudflare/preflight-ingest.sh")], ROOT, { WRANGLER_CMD: fake, WRANGLER_CONFIG: config });
+    secrets(["UPLOAD_TOKEN_PRESENTER", "READ_TOKEN"]);
+    writeFileSync(config, '{ "database_id": "00000000-0000-0000-0000-000000000000" }');
+    expect(run().stderr).toContain("placeholder");
+    writeFileSync(config, '{ "database_id": "11111111-1111-4111-8111-111111111111" }');
+    const ok = run();
+    expect(ok.status, ok.stderr).toBe(0);
+    secrets(["UPLOAD_TOKEN_PRESENTER"]);
+    const missing = run();
+    expect(missing.status).toBe(1);
+    expect(missing.stderr).toContain("READ_TOKEN");
   } finally {
     cleanup(dir);
   }

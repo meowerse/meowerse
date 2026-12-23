@@ -26,6 +26,23 @@ Keep the approved minimal, privacy-conscious stance:
   names and aggregate integer counts, never content, identifiers or free text. No new cookies,
   fingerprints, cross-site identifiers or log export destinations.
 
+### Exception: diagnostic logs from the owner's own desktop apps (owner decision 2026-12-23)
+
+The owner decided to collect diagnostic log batches remotely from the owner's own desktop apps, **on
+by default in the app**, through `workers/ingest`. First app: `presenter`.
+
+This exception covers **the owner's own desktop apps only**. It does **not** cover website visitors,
+Meowerse or MeowQuiz web users, or third-party software, and it does not change the rules above for
+them. Another app needs its own entry in `workers/ingest/src/index.ts` and in this section.
+
+| Item | Rule |
+|---|---|
+| Data | Gzip NDJSON log lines chosen by the app, a random install id, a batch id and the app version. The Worker stores the body as sent and does not filter it, so the app must keep secrets and personal data out of its log lines. |
+| Not collected | IP address (never stored or logged by the Worker), cookies, account ids. |
+| Storage | D1 `meowerse-ingest`; deleted by cron after 90 days, or earlier with `DELETE /v1/batches/:id`. |
+| Access | Read token held by the owner only. The upload token ships inside the app, so it is treated as public and can only write. |
+| Tests | `workers/ingest/test/index.test.ts`. |
+
 Cloudflare product behavior below was checked against the current Workers Logs documentation on
 2026-12-17 (`https://developers.cloudflare.com/workers/observability/logs/workers-logs/`). It can
 change; verify account-level settings in the dashboard before relying on retention or redaction.

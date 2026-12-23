@@ -186,6 +186,20 @@
         "wrangler": "4.173.1",
       },
     },
+    "workers/ingest": {
+      "name": "@meowerse/ingest-worker",
+      "version": "0.0.0",
+      "dependencies": {
+        "@meowerse/auth-shared": "workspace:*",
+      },
+      "devDependencies": {
+        "@cloudflare/workers-types": "^4.20260702.1",
+        "@types/node": "^26.6.6",
+        "@vitest/coverage-v8": "^5.1.1",
+        "vitest": "^5.1.1",
+        "wrangler": "4.173.1",
+      },
+    },
     "workers/lifecycle-int": {
       "name": "@meowerse/lifecycle-int",
       "version": "0.0.0",
@@ -546,6 +560,8 @@
     "@meowerse/auth-worker": ["@meowerse/auth-worker@workspace:workers/auth"],
 
     "@meowerse/edge-worker": ["@meowerse/edge-worker@workspace:workers/edge"],
+
+    "@meowerse/ingest-worker": ["@meowerse/ingest-worker@workspace:workers/ingest"],
 
     "@meowerse/lifecycle-int": ["@meowerse/lifecycle-int@workspace:workers/lifecycle-int"],
 
