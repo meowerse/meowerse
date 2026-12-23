@@ -80,7 +80,8 @@ resource "cloudflare_ruleset" "api_rate_limit" {
 # The alxnko.dev zone's http_ratelimit entrypoint was created outside Terraform (2026-09-19,
 # same rule/expression as above), so it is IMPORTED, not created: a plain resource would
 # conflict (one entrypoint per zone+phase). Config mirrors the live ruleset exactly
-# (name "default", same expression incl. the eu.org hosts) so adoption is a no-op.
+# (name "default") so adoption changes nothing else. The expression has gained hosts since (ingest), so
+# the next apply updates the rule in place.
 
 import {
   for_each = var.enable_waf && var.cloudflare_zone_id_dev != "" ? { dev = true } : {}

@@ -32,7 +32,7 @@ terraform apply     # infra only: deploy_apps defaults to false
 `deploy_apps` defaults to **false**, so an infra reconcile never redeploys the apps/workers
 (`deploy.tf`). To also deploy services whose source changed: `terraform apply -var deploy_apps=true`
 (this is what `just deploy-all` runs; needs bun + wrangler + `.env`). The Terraform service map is
-read from `../services.json` (api, worker, web, auth, auth-bot, meowsenger, ingest) with common root build
+read from `../services.json` (api, worker, web, auth, auth-bot, meowsenger) with common root build
 inputs included in each hash. `dependsOn` is enforced via Terraform dependency layers
 (`deploy_0..3`; layer 1 waits for layer 0), so auth deploys before auth-bot and meowsenger;
 independent services within one layer can deploy in parallel and `infra/deploy-record.ts` locks

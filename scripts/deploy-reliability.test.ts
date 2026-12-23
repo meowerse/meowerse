@@ -108,7 +108,6 @@ test("service map is valid and workspace dependency closures are covered", () =>
     auth: ["workers/auth", "apps/auth-web"],
     "auth-bot": ["workers/auth-bot"],
     meowsenger: ["workers/meowsenger", "apps/meowsenger-web"],
-    ingest: ["workers/ingest"],
   };
   for (const [svc, roots] of Object.entries(rootByService)) {
     const needed = new Set(roots.flatMap((r) => closure(r)));

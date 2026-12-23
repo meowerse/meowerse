@@ -21,7 +21,7 @@ Consumers:
 
 ## Deploy order and schema compatibility
 
-`deployOrder` is `api`, `worker`, `web`, `auth`, `auth-bot`, `meowsenger`, `ingest`.
+`deployOrder` is `api`, `worker`, `web`, `auth`, `auth-bot`, `meowsenger`.
 The workflow loops the plan's steps in that order. **Auth deploys before
 auth-bot and before Meowsenger.** `dependsOn` in `services.json` is enforced
 by `service-info.py validate` (acyclic graph, at most 4 dependency layers,
@@ -60,6 +60,9 @@ Never deploy code ahead of its schema:
 - **Auth-bot:** `preflight-auth-bot.sh` requires all four Worker secrets:
   `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET`, `INTERNAL_HMAC_KEY`,
   `PATH_SECRET`.
+- **Ingest:** `preflight-ingest.sh` requires a real D1 id and the secrets
+  `UPLOAD_TOKEN_PRESENTER` and `READ_TOKEN`. The service joins `services.json`
+  only after the D1 database exists (`workers/ingest/README.md`).
 - Terraform `deploy-apps=true` (`just deploy-all`) runs ordered dependency
   layers through `terraform_data` local-exec; independent services in the same
   layer can execute in parallel, while `deploy-record.ts` locks the shared

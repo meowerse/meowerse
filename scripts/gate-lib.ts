@@ -209,9 +209,11 @@ export const EXTRA_FILE_TO_PKGS: { prefix: string; pkg: string }[] = [
   { prefix: "infra/cloudflare/deploy-web.sh", pkg: "@meowerse/web" },
   { prefix: "infra/cloudflare/deploy-auth.sh", pkg: "@meowerse/web" },
   { prefix: "infra/cloudflare/deploy-auth-bot.sh", pkg: "@meowerse/web" },
+  { prefix: "infra/cloudflare/deploy-ingest.sh", pkg: "@meowerse/web" },
   { prefix: "infra/cloudflare/deploy-meowsenger.sh", pkg: "@meowerse/web" },
   { prefix: "infra/cloudflare/preflight-auth.sh", pkg: "@meowerse/web" },
   { prefix: "infra/cloudflare/preflight-auth-bot.sh", pkg: "@meowerse/web" },
+  { prefix: "infra/cloudflare/preflight-ingest.sh", pkg: "@meowerse/web" },
   { prefix: "infra/cloudflare/preflight-meowsenger.sh", pkg: "@meowerse/web" },
 ];
 

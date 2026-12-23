@@ -18,8 +18,12 @@ body: gzip of UTF-8 NDJSON, one JSON object per line, one optional trailing newl
 
 Do not set `Content-Encoding`: the body is stored exactly as sent.
 
-Limits: 1 MiB compressed, 4 MiB decompressed, 30 stored batches per install per rolling hour, and
-for all apps together 1000 batches and 4 MiB per UTC day.
+Limits: 256 KiB compressed, 1 MiB decompressed; per install 30 stored batches per rolling hour and
+1 MiB compressed per UTC day; for all apps together 1000 batches and 4 MiB compressed per UTC day.
+
+**Clients must upload one batch at a time, at least 2 s apart, and honour 429.** The edge rate limit
+(30 requests per 10 s per IP) is one counter shared with the other hosts in the zone: a client that
+drains a backlog at full speed also gets that IP blocked from login, chat and the API.
 
 | Status | Meaning | Client action |
 |---|---|---|
@@ -29,9 +33,11 @@ for all apps together 1000 batches and 4 MiB per UTC day.
 | 401 | wrong token or unknown app | keep, stop until the app is updated |
 | 413 | over a size limit | split or drop |
 | 429 `retry-after: 3600` | install or daily limit | keep, retry later |
-| 5xx, network error | | keep, retry with backoff |
+| 5xx | | retry with backoff; if the same batch gets 5xx 3 times, split it or drop it |
+| network error | | keep, retry with backoff |
 
-Error responses have no body. The WAF may also answer 429 to more than 30 requests in 10 s per IP.
+Error responses have no body. A 429 from the edge rate limit has no useful `retry-after`: wait 10 s.
+A batch too heavy for the Worker's CPU limit also shows as 5xx, hence the split-or-drop rule.
 
 ## Reading
 
@@ -43,7 +49,9 @@ Bearer `READ_TOKEN`. No CORS.
 
 From any machine: put `INGEST_URL=https://ingest.alxnko.dev` and `INGEST_READ_TOKEN=...` in
 `~/.meowerse-logs.env`, then `bun scripts/logs-pull.ts`. Files land in `~/meowerse-logs`
-(`--out` to change; `--app presenter` to filter).
+(`--out` to change; `--app presenter` to filter). It waits between requests and on 429, skips files
+it already has, and reports (exit 1) any batch that kept failing; delete the `.cursor-*` file in the
+output folder to try those again.
 
 ## One-time setup (owner)
 
@@ -56,12 +64,37 @@ bunx wrangler secret put UPLOAD_TOKEN_PRESENTER  # openssl rand -hex 32
 bunx wrangler secret put READ_TOKEN              # a different random value
 ```
 
-`secret put` on a Worker that does not exist yet asks to create it: accept. Then, from the repo root,
-`just deploy-ingest` (applies `schema.sql`, then deploys). Apply `infra/cloudflare/waf.tf` with
-Terraform to add the edge rate limit for the two hosts.
+`secret put` on a Worker that does not exist yet asks to create it: accept. Then, in this order:
+
+1. Apply `infra/cloudflare/waf.tf` with Terraform, so the hosts are never public without the edge
+   rate limit.
+2. Add the service to `infra/services.json`. It is left out until the D1 database exists, because a
+   placeholder id would fail this preflight and stop other services in `just deploy-all`. Add
+   `"ingest"` to the end of `deployOrder`, and to `services`:
+
+   ```json
+   "ingest": {
+     "paths": ["workers/ingest", "packages/auth-shared"],
+     "deployScript": "infra/cloudflare/deploy-ingest.sh",
+     "preflightScripts": ["infra/cloudflare/preflight-ingest.sh"],
+     "schemaPreflight": null,
+     "requiredEnv": ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"],
+     "provider": "cloudflare-worker",
+     "dependsOn": [],
+     "smoke": "curl -s -o /dev/null -w '%{http_code}' https://ingest.alxnko.dev/v1/batches (expect 401)"
+   }
+   ```
+
+   In the same commit add `ingest` to the service lists in `apps/web/src/lib/deploy-config.test.ts`
+   and `scripts/deploy-reliability.test.ts` (`rootByService`), and a `deploy-ingest` recipe to the
+   `justfile`.
+3. From the repo root, `bash infra/run-deploy.sh ingest` (applies `schema.sql`, then deploys).
+4. Before shipping the app, upload a full-size batch and check the Worker's CPU time.
 
 ## Abuse
 
 The upload token is extractable from the app, so assume a stranger has it. They can only write. Install
-ids are client-chosen, so the daily caps are the real bound: the worst case is one day of rejected real
-uploads and junk that ages out in 90 days. Rotate with `secret put` plus an app release.
+ids are client-chosen, so only the global daily caps bound an attacker (per-install caps only contain a
+faulty client). They can use up each day's quota, **every day**, blocking real uploads until the token
+is rotated (`secret put`) and a new app release ships. Their requests also count against the
+account-wide Workers quota; the edge rate limit only bounds that per IP. Junk ages out in 90 days.

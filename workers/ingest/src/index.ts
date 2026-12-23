@@ -10,10 +10,12 @@ export interface Env {
 const APPS = { presenter: "UPLOAD_TOKEN_PRESENTER" } as const;
 
 export const LIMITS = {
-  bytes: 1 << 20, // compressed body
-  // shortcut: parsing 4 MiB may exceed the free plan's 10 ms CPU, lower it if error 1102 shows up
-  rawBytes: 4 << 20,
+  bytes: 256 << 10, // compressed body
+  // shortcut: CPU for a full batch is unmeasured against the free plan's 10 ms, lower it if error 1102 shows up
+  rawBytes: 1 << 20,
   perInstallPerHour: 30,
+  // So one looping install cannot use up the global day.
+  perInstallDailyBytes: 1 << 20,
   dailyBatches: 1000,
   // 90 days x 4 MiB (~380 MB) leaves room for indexes under D1's 500 MB per-database free limit.
   dailyBytes: 4 << 20,
@@ -107,6 +109,8 @@ async function upload(req: Request, env: Env, app: string): Promise<Response> {
     `INSERT INTO batches (app, install_id, batch_id, app_version, received_at, bytes, body)
      SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7
      WHERE (SELECT COUNT(*) FROM batches WHERE app = ?1 AND install_id = ?2 AND received_at > ?8) < ?9
+       AND (SELECT COALESCE(SUM(bytes), 0) FROM batches
+            WHERE app = ?1 AND install_id = ?2 AND received_at >= ?5 - ?5 % 86400000) + ?6 <= ?12
        AND ?6 <= ?11
        AND NOT EXISTS (SELECT 1 FROM usage WHERE day = ?5 / 86400000 AND (n >= ?10 OR bytes + ?6 > ?11))
      ON CONFLICT (app, install_id, batch_id) DO NOTHING
@@ -115,6 +119,7 @@ async function upload(req: Request, env: Env, app: string): Promise<Response> {
     .bind(
       app, install, batch, version, now, body.byteLength, body,
       now - 3_600_000, LIMITS.perInstallPerHour, LIMITS.dailyBatches, LIMITS.dailyBytes,
+      LIMITS.perInstallDailyBytes,
     )
     .first();
   if (stored) return json({ status: "stored" }, 201);

@@ -146,6 +146,18 @@ describe("idempotency and limits", () => {
     expect((await send({ batch: uuid(999) })).status).toBe(201);
   });
 
+  it("caps one install's bytes per day without affecting others", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.UTC(2027, 0, 1, 12) });
+    fake.db
+      .prepare("INSERT INTO batches (app, install_id, batch_id, app_version, received_at, bytes, body) VALUES ('presenter', ?, ?, '1', ?, ?, x'00')")
+      .run(INSTALL, uuid(50), Date.UTC(2027, 0, 1), LIMITS.perInstallDailyBytes - NDJSON.length);
+    expect((await send()).status).toBe(201); // exactly reaches the cap
+    expect((await send({ batch: uuid(2) })).status).toBe(429);
+    expect((await send({ install: uuid(5), batch: uuid(2) })).status).toBe(201);
+    vi.setSystemTime(Date.UTC(2027, 0, 2));
+    expect((await send({ batch: uuid(2) })).status).toBe(201);
+  });
+
   it.each([
     ["batch", LIMITS.dailyBatches - 1, 0],
     ["byte", 0, LIMITS.dailyBytes - NDJSON.length],
