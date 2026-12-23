@@ -7,7 +7,7 @@
     "bunfig.toml",
     "turbo.json"
   ],
-  "deployOrder": ["api", "worker", "web", "auth", "auth-bot", "meowsenger"],
+  "deployOrder": ["api", "worker", "web", "auth", "auth-bot", "meowsenger", "ingest"],
   "services": {
     "api": {
       "paths": ["workers/api", "packages/ts-shared"],
@@ -68,6 +68,16 @@
       "provider": "cloudflare-worker",
       "dependsOn": ["auth"],
       "smoke": "curl -fsS https://meowsenger.alxnko.dev/health"
+    },
+    "ingest": {
+      "paths": ["workers/ingest", "packages/auth-shared"],
+      "deployScript": "infra/cloudflare/deploy-ingest.sh",
+      "preflightScripts": ["infra/cloudflare/preflight-ingest.sh"],
+      "schemaPreflight": null,
+      "requiredEnv": ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"],
+      "provider": "cloudflare-worker",
+      "dependsOn": [],
+      "smoke": "curl -s -o /dev/null -w '%{http_code}' https://ingest.alxnko.dev/v1/batches (expect 401)"
     }
   }
 }

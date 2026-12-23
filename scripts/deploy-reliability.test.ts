@@ -108,6 +108,7 @@ test("service map is valid and workspace dependency closures are covered", () =>
     auth: ["workers/auth", "apps/auth-web"],
     "auth-bot": ["workers/auth-bot"],
     meowsenger: ["workers/meowsenger", "apps/meowsenger-web"],
+    ingest: ["workers/ingest"],
   };
   for (const [svc, roots] of Object.entries(rootByService)) {
     const needed = new Set(roots.flatMap((r) => closure(r)));
@@ -938,6 +939,7 @@ test("justfile and package deploy entries consult the canonical service map/shar
     auth: "workers/auth",
     "auth-bot": "workers/auth-bot",
     meowsenger: "workers/meowsenger",
+    ingest: "workers/ingest",
   };
   for (const [svc, dir] of Object.entries(pkgDirs)) {
     const pkg = JSON.parse(readFileSync(join(ROOT, dir, "package.json"), "utf8")) as { scripts: Record<string, string> };
