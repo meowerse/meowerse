@@ -53,6 +53,10 @@ locals {
     "((http.host in {\"auth.alxnko.eu.org\" \"auth.alxnko.dev\"}) and (starts_with(http.request.uri.path, \"/authorize\") or starts_with(http.request.uri.path, \"/login\") or starts_with(http.request.uri.path, \"/signup\") or starts_with(http.request.uri.path, \"/consent\") or starts_with(http.request.uri.path, \"/tg/\") or starts_with(http.request.uri.path, \"/api/\") or http.request.uri.path in {\"/logout\" \"/session/end\"}))",
     "((http.host in {\"meowsenger.alxnko.eu.org\" \"meowsenger.alxnko.dev\"}) and (starts_with(http.request.uri.path, \"/api/\") or starts_with(http.request.uri.path, \"/auth/\") or http.request.uri.path in {\"/ws\" \"/health\"}))",
   ])
+
+  # Live on the alxnko.eu.org zone only (added 2026-12-16 outside Terraform for MeowQuiz's public
+  # library); kept so an apply does not remove it. An eu.org rule never sees .dev-zone traffic.
+  waf_quiz_library_clause = "((http.host in {\"quiz.alxnko.dev\"}) and (starts_with(http.request.uri.path, \"/api/library/public/\")))"
 }
 
 resource "cloudflare_ruleset" "api_rate_limit" {
@@ -64,8 +68,8 @@ resource "cloudflare_ruleset" "api_rate_limit" {
 
   rules = [{
     ref         = "api_per_ip_flood"
-    description = "Per-IP flood block on worker paths (protects the free-tier request quota; assets + server-to-server OIDC excluded)"
-    expression  = local.waf_ratelimit_expression
+    description = "Per-IP flood block on worker paths (protects the free-tier request quota; assets + server-to-server OIDC excluded) plus public text library discovery paths"
+    expression  = join(" or ", [local.waf_ratelimit_expression, local.waf_quiz_library_clause])
     action      = "block"
     ratelimit = {
       characteristics     = ["ip.src", "cf.colo.id"]
