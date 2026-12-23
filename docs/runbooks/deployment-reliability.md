@@ -40,7 +40,7 @@ Every deploy script calls `infra/deploy-guard.sh <service>` and then
 (`bash`, from repo root), then runs `schemaPreflight` when non-null. Unknown
 service, missing script, or any nonzero exit refuses the deploy. Package
 `bun run deploy` scripts (`workers/api`, `workers/auth`, `workers/auth-bot`,
-`workers/edge`, `workers/meowsenger`) all route through these shared scripts;
+`workers/edge`, `workers/meowsenger`, and `workers/ingest` once enabled) all route through these shared scripts;
 only a direct manual `wrangler deploy` bypasses the guard/preflights.
 
 Never deploy code ahead of its schema:
@@ -199,7 +199,7 @@ Owner-only follow-ups after review/merge:
    planned services; Turso secrets are scoped to Auth's deploy script and the
    Auth schema preflight fails explicitly if they are missing).
 3. Confirm Cloudflare Worker secrets by name (`preflight-auth.sh`,
-   `preflight-auth-bot.sh`, `preflight-meowsenger.sh`) and real journal D1 id.
+   `preflight-auth-bot.sh`, `preflight-meowsenger.sh`, `preflight-ingest.sh`) and real journal D1 id.
 4. Run one real owner-approved deployment from a clean worktree via the shared
    script/workflow, verify provider ID capture in the uploaded artifact
    (`deploy-state.json`), and verify a rollback target from the previous
