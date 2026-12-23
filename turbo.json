@@ -109,6 +109,8 @@
         "../../infra/cloudflare/deploy-auth.sh",
         "../../infra/cloudflare/deploy-auth-bot.sh",
         "../../infra/cloudflare/deploy-meowsenger.sh",
+        "../../infra/cloudflare/deploy-ingest.sh",
+        "../../infra/cloudflare/preflight-ingest.sh",
         "../../infra/cloudflare/preflight-auth.sh",
         "../../infra/cloudflare/preflight-auth-bot.sh",
         "../../infra/cloudflare/preflight-meowsenger.sh"

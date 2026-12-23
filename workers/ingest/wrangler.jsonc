@@ -1,0 +1,38 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  // meowerse INGEST: diagnostic log batches from the owner's own desktop apps.
+  // Contract, limits and one-time setup: workers/ingest/README.md.
+  //
+  // SECRETS (never in this file):
+  //   wrangler secret put UPLOAD_TOKEN_PRESENTER  (ships inside the app: write-only)
+  //   wrangler secret put READ_TOKEN              (owner only; MUST differ)
+  "name": "meowerse-ingest",
+  "main": "src/index.ts",
+  "compatibility_date": "2025-06-01",
+  // Privacy-safe Workers Logs: no invocation logs (headers include IP), no destinations.
+  "observability": {
+    "enabled": true,
+    "redact_query_string": true,
+    "head_sampling_rate": 1,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1,
+      "invocation_logs": false,
+      "persist": true,
+      "destinations": []
+    },
+    "traces": { "enabled": false }
+  },
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [
+    { "pattern": "ingest.alxnko.dev", "custom_domain": true },
+    { "pattern": "ingest.alxnko.eu.org", "custom_domain": true }
+  ],
+  // Created 2026-12-23; the deploy preflight refuses the all-zero placeholder.
+  "d1_databases": [
+    { "binding": "DB", "database_name": "meowerse-ingest", "database_id": "6625109e-c5d1-486e-b858-962a0b7b379e" }
+  ],
+  // Daily retention purge.
+  "triggers": { "crons": ["41 3 * * *"] }
+}

@@ -48,9 +48,15 @@ locals {
     # authbot: the Telegram account-link webhook worker, now in-zone (was *.workers.dev,
     # which bypassed this rule). Pure worker (no assets) → every path is a worker hit.
     "(http.host in {\"authbot.alxnko.eu.org\" \"authbot.alxnko.dev\"})",
+    # ingest: log upload/read API, pure worker.
+    "(http.host in {\"ingest.alxnko.eu.org\" \"ingest.alxnko.dev\"})",
     "((http.host in {\"auth.alxnko.eu.org\" \"auth.alxnko.dev\"}) and (starts_with(http.request.uri.path, \"/authorize\") or starts_with(http.request.uri.path, \"/login\") or starts_with(http.request.uri.path, \"/signup\") or starts_with(http.request.uri.path, \"/consent\") or starts_with(http.request.uri.path, \"/tg/\") or starts_with(http.request.uri.path, \"/api/\") or http.request.uri.path in {\"/logout\" \"/session/end\"}))",
     "((http.host in {\"meowsenger.alxnko.eu.org\" \"meowsenger.alxnko.dev\"}) and (starts_with(http.request.uri.path, \"/api/\") or starts_with(http.request.uri.path, \"/auth/\") or http.request.uri.path in {\"/ws\" \"/health\"}))",
   ])
+
+  # Live on the alxnko.eu.org zone only (added 2026-12-16 outside Terraform for MeowQuiz's public
+  # library); kept so an apply does not remove it. An eu.org rule never sees .dev-zone traffic.
+  waf_quiz_library_clause = "((http.host in {\"quiz.alxnko.dev\"}) and (starts_with(http.request.uri.path, \"/api/library/public/\")))"
 }
 
 resource "cloudflare_ruleset" "api_rate_limit" {
@@ -62,8 +68,8 @@ resource "cloudflare_ruleset" "api_rate_limit" {
 
   rules = [{
     ref         = "api_per_ip_flood"
-    description = "Per-IP flood block on worker paths (protects the free-tier request quota; assets + server-to-server OIDC excluded)"
-    expression  = local.waf_ratelimit_expression
+    description = "Per-IP flood block on worker paths (protects the free-tier request quota; assets + server-to-server OIDC excluded) plus public text library discovery paths"
+    expression  = join(" or ", [local.waf_ratelimit_expression, local.waf_quiz_library_clause])
     action      = "block"
     ratelimit = {
       characteristics     = ["ip.src", "cf.colo.id"]
@@ -78,7 +84,8 @@ resource "cloudflare_ruleset" "api_rate_limit" {
 # The alxnko.dev zone's http_ratelimit entrypoint was created outside Terraform (2026-09-19,
 # same rule/expression as above), so it is IMPORTED, not created: a plain resource would
 # conflict (one entrypoint per zone+phase). Config mirrors the live ruleset exactly
-# (name "default", same expression incl. the eu.org hosts) so adoption is a no-op.
+# (name "default") so adoption changes nothing else. The expression has gained hosts since (ingest), so
+# the next apply updates the rule in place.
 
 import {
   for_each = var.enable_waf && var.cloudflare_zone_id_dev != "" ? { dev = true } : {}

@@ -37,6 +37,7 @@ workers/         Cloudflare Workers (TypeScript + wrangler)
   meowsenger/    BFF + serves apps/meowsenger-web assets (D1 + Durable Objects)
   edge/          edge worker (PATH_SECRET)
   auth-bot/      Telegram bot worker
+  ingest/        diagnostic logs from the owner's desktop apps (D1)
 packages/        Shared libraries
   ts-shared/     slugify etc. (bun test)
   auth-shared/   PKCE / telegram / scopes / password-policy

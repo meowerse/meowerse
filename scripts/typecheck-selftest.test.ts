@@ -7,7 +7,7 @@ import { availableParallelism } from "node:os";
 import { join } from "node:path";
 
 const ROOT = join(import.meta.dir, "..");
-const WORKERS = ["api", "auth", "auth-bot", "edge", "meowsenger"];
+const WORKERS = ["api", "auth", "auth-bot", "edge", "ingest", "meowsenger"];
 const made: string[] = [];
 afterAll(() => made.forEach((d) => rmSync(d, { recursive: true, force: true })));
 
