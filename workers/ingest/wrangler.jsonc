@@ -29,9 +29,9 @@
     { "pattern": "ingest.alxnko.dev", "custom_domain": true },
     { "pattern": "ingest.alxnko.eu.org", "custom_domain": true }
   ],
-  // Placeholder id until `wrangler d1 create meowerse-ingest`; the deploy preflight refuses it.
+  // Created 2026-12-23; the deploy preflight refuses the all-zero placeholder.
   "d1_databases": [
-    { "binding": "DB", "database_name": "meowerse-ingest", "database_id": "00000000-0000-0000-0000-000000000000" }
+    { "binding": "DB", "database_name": "meowerse-ingest", "database_id": "6625109e-c5d1-486e-b858-962a0b7b379e" }
   ],
   // Daily retention purge.
   "triggers": { "crons": ["41 3 * * *"] }
