@@ -112,7 +112,7 @@ async function upload(req: Request, env: Env, app: string): Promise<Response> {
        AND (SELECT COALESCE(SUM(bytes), 0) FROM batches
             WHERE app = ?1 AND install_id = ?2 AND received_at >= ?5 - ?5 % 86400000) + ?6 <= ?12
        AND ?6 <= ?11
-       AND NOT EXISTS (SELECT 1 FROM usage WHERE day = ?5 / 86400000 AND (n >= ?10 OR bytes + ?6 > ?11))
+       AND NOT EXISTS (SELECT 1 FROM usage WHERE day = CAST(?5 AS INTEGER) / 86400000 AND (n >= ?10 OR bytes + ?6 > ?11))
      ON CONFLICT (app, install_id, batch_id) DO NOTHING
      RETURNING id`,
   )

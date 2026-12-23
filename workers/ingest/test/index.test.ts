@@ -163,6 +163,7 @@ describe("idempotency and limits", () => {
     ["byte", 0, LIMITS.dailyBytes - NDJSON.length],
   ])("caps the global daily %s total", async (_name, n, bytes) => {
     vi.useFakeTimers({ toFake: ["Date"], now: Date.UTC(2027, 0, 1) });
+    vi.setSystemTime(Date.UTC(2027, 0, 1, 12, 34)); // any time of day, not only midnight
     fake.db.prepare("INSERT INTO usage VALUES (?, ?, ?)").run(Math.floor(Date.now() / 86_400_000), n, bytes);
     expect((await send()).status).toBe(201); // exactly reaches the cap
     expect((await send({ install: uuid(7), batch: uuid(2) })).status).toBe(429);
