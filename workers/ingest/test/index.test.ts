@@ -35,7 +35,10 @@ const NDJSON = gzipSync('{"level":"info","msg":"a"}\n{"level":"error","msg":"b"}
 
 let fake: ReturnType<typeof fakeD1>;
 let env: Env;
+let background: Promise<unknown>[];
+const ctx = { waitUntil: (p: Promise<unknown>) => void background.push(p) } as unknown as ExecutionContext;
 beforeEach(() => {
+  background = [];
   fake = fakeD1();
   env = { DB: fake.d1, READ_TOKEN: READ, UPLOAD_TOKEN_PRESENTER: UPLOAD };
 });
@@ -61,11 +64,13 @@ const send = (o: Opts = {}) =>
       duplex: "half",
     } as RequestInit),
     env,
+    ctx,
   );
 const call = (path: string, token: string | null = READ, method = "GET") =>
   worker.fetch(
     new Request(`https://ingest.test${path}`, { method, headers: token ? { authorization: `Bearer ${token}` } : {} }),
     env,
+    ctx,
   );
 const count = () => (fake.db.prepare("SELECT COUNT(*) AS n FROM batches").get() as { n: number }).n;
 
@@ -196,17 +201,61 @@ describe("read, delete and retention", () => {
     expect((await call("/")).status).toBe(404);
   });
 
-  it("the cron deletes only batches older than the retention window", async () => {
-    const day = 86_400_000;
-    const start = Date.UTC(2027, 0, 1);
+  const day = 86_400_000;
+  const start = Date.UTC(2027, 0, 1);
+  const ids = () => fake.db.prepare("SELECT batch_id FROM batches ORDER BY id").all().map((r) => r.batch_id);
+
+  it("the day's first uploads purge batches and usage older than the retention window", async () => {
     vi.useFakeTimers({ toFake: ["Date"], now: start });
     await send({ batch: uuid(1) });
     vi.setSystemTime(start + 2 * day);
     await send({ batch: uuid(2) });
+    background = [];
     vi.setSystemTime(start + (LIMITS.retentionDays + 1) * day);
-    await worker.scheduled({} as ScheduledController, env);
-    expect(fake.db.prepare("SELECT batch_id FROM batches").all()).toEqual([{ batch_id: uuid(2) }]);
-    expect(fake.db.prepare("SELECT COUNT(*) AS n FROM usage").get()).toEqual({ n: 1 });
+    expect((await send({ batch: uuid(3) })).status).toBe(201);
+    await Promise.all(background);
+    expect(ids()).toEqual([uuid(2), uuid(3)]);
+    expect(fake.db.prepare("SELECT COUNT(*) AS n FROM usage").get()).toEqual({ n: 2 });
+    for (let i = 4; i < 8; i++) await send({ batch: uuid(i) });
+    expect(background.length).toBeLessThanOrEqual(2);
+    background = [];
+    await send({ batch: uuid(8) });
+    await send({ batch: uuid(8) }); // duplicate
+    expect(background).toEqual([]);
+  });
+
+  it("clears a backlog a week at a time and keeps unexpired rows", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: start });
+    for (const [n, d] of [[1, 0], [2, 10], [3, 20]] as const) {
+      vi.setSystemTime(start + d * day);
+      await send({ batch: uuid(n) });
+    }
+    for (const [n, left] of [[4, [2, 3, 4]], [5, [3, 4, 5]], [6, [4, 5, 6]]] as const) {
+      vi.setSystemTime(start + (LIMITS.retentionDays + 25 + n) * day);
+      await send({ batch: uuid(n) });
+      await Promise.all(background);
+      expect(ids()).toEqual(left.map(uuid));
+    }
+  });
+
+  it("does not list or serve expired batches before any purge", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: start });
+    await send({ batch: uuid(1) });
+    vi.setSystemTime(start + 1);
+    await send({ batch: uuid(2) });
+    vi.setSystemTime(start + LIMITS.retentionDays * day + 1);
+    const list = (await (await call("/v1/batches")).json()) as { batches: { batchId: string }[] };
+    expect(list.batches.map((b) => b.batchId)).toEqual([uuid(2)]);
+    expect((await call("/v1/batches/1")).status).toBe(404);
+    expect((await call("/v1/batches/2")).status).toBe(200);
+  });
+
+  it("a failing purge does not fail the upload and logs only the error class", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    env.DB = { prepare: fake.d1.prepare, batch: async () => { throw new TypeError("secret detail"); } } as unknown as D1Database;
+    expect((await send()).status).toBe(201);
+    await Promise.all(background);
+    expect(log.mock.calls).toEqual([["ingest_purge_error", "TypeError"]]);
   });
 
   it("a database failure is a bare 500 that logs only the error class", async () => {

@@ -98,3 +98,11 @@ ids are client-chosen, so only the global daily caps bound an attacker (per-inst
 faulty client). They can use up each day's quota, **every day**, blocking real uploads until the token
 is rotated (`secret put`) and a new app release ships. Their requests also count against the
 account-wide Workers quota; the edge rate limit only bounds that per IP. Junk ages out in 90 days.
+
+## Retention
+
+Reads never return a batch older than 90 days. Rows are deleted in the background by the first
+stored upload of a UTC day (no cron: the free plan's slots are all used), so with no uploads expired
+rows stay on disk, unreadable through the API. Each run removes at most a week of the oldest rows,
+so a large backlog clears over several days. A failed purge logs `ingest_purge_error` and is retried
+by a later first upload.

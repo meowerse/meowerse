@@ -82,7 +82,7 @@ async function checkNdjson(body: Uint8Array<ArrayBuffer>): Promise<0 | 400 | 413
   }
 }
 
-async function upload(req: Request, env: Env, app: string): Promise<Response> {
+async function upload(req: Request, env: Env, ctx: ExecutionContext, app: string): Promise<Response> {
   const secret = Object.hasOwn(APPS, app) ? env[APPS[app as keyof typeof APPS]] : undefined;
   if (!bearer(req, secret)) return empty(401);
   const install = req.headers.get("x-install-id") ?? "";
@@ -114,15 +114,19 @@ async function upload(req: Request, env: Env, app: string): Promise<Response> {
        AND ?6 <= ?11
        AND NOT EXISTS (SELECT 1 FROM usage WHERE day = CAST(?5 AS INTEGER) / 86400000 AND (n >= ?10 OR bytes + ?6 > ?11))
      ON CONFLICT (app, install_id, batch_id) DO NOTHING
-     RETURNING id`,
+     RETURNING id, NOT EXISTS (SELECT 1 FROM usage WHERE day = CAST(?5 AS INTEGER) / 86400000 AND n > 1) AS first`,
   )
     .bind(
       app, install, batch, version, now, body.byteLength, body,
       now - 3_600_000, LIMITS.perInstallPerHour, LIMITS.dailyBatches, LIMITS.dailyBytes,
       LIMITS.perInstallDailyBytes,
     )
-    .first();
-  if (stored) return json({ status: "stored" }, 201);
+    .first<{ first: number }>();
+  if (stored) {
+    // Retention purge, on the day's first stored batch (or two): the free plan has no cron slot left.
+    if (stored.first) ctx.waitUntil(purge(env, now).catch((error) => logError("ingest_purge_error", error)));
+    return json({ status: "stored" }, 201);
+  }
   if (await exists()) return json({ status: "duplicate" });
   return empty(429, { "retry-after": "3600" });
 }
@@ -130,6 +134,9 @@ async function upload(req: Request, env: Env, app: string): Promise<Response> {
 async function read(req: Request, env: Env, url: URL, id: string | undefined): Promise<Response> {
   // A read token equal to an upload token (which ships in an exe) is a misconfiguration: deny.
   if (!bearer(req, env.READ_TOKEN) || Object.values(APPS).some((k) => env[k] === env.READ_TOKEN)) return empty(401);
+
+  // Expired batches are hidden even while no upload has purged them.
+  const cutoff = Date.now() - LIMITS.retentionDays * DAY;
 
   if (id === undefined) {
     if (req.method !== "GET") return empty(404);
@@ -139,9 +146,9 @@ async function read(req: Request, env: Env, url: URL, id: string | undefined): P
     const { results } = await env.DB.prepare(
       `SELECT id, app, install_id AS installId, batch_id AS batchId, app_version AS appVersion,
               received_at AS receivedAt, bytes
-       FROM batches WHERE id > ?1 AND (?2 IS NULL OR app = ?2) ORDER BY id LIMIT ?3`,
+       FROM batches WHERE id > ?1 AND (?2 IS NULL OR app = ?2) AND +received_at >= ?4 ORDER BY id LIMIT ?3`,
     )
-      .bind(Number(since), app, LIMITS.page + 1)
+      .bind(Number(since), app, LIMITS.page + 1, cutoff)
       .all<{ id: number }>();
     const batches = results.slice(0, LIMITS.page);
     return json({ batches, cursor: batches.at(-1)?.id ?? Number(since), more: results.length > LIMITS.page });
@@ -149,8 +156,8 @@ async function read(req: Request, env: Env, url: URL, id: string | undefined): P
 
   if (!INT.test(id)) return empty(404);
   if (req.method === "GET") {
-    const row = await env.DB.prepare("SELECT body FROM batches WHERE id = ?1")
-      .bind(Number(id))
+    const row = await env.DB.prepare("SELECT body FROM batches WHERE id = ?1 AND received_at >= ?2")
+      .bind(Number(id), cutoff)
       .first<{ body: ArrayBuffer | number[] }>();
     if (!row) return empty(404);
     return new Response(new Uint8Array(row.body), {
@@ -167,27 +174,29 @@ async function read(req: Request, env: Env, url: URL, id: string | undefined): P
 export async function purge(env: Env, now = Date.now()): Promise<void> {
   const cutoff = now - LIMITS.retentionDays * DAY;
   await env.DB.batch([
-    env.DB.prepare("DELETE FROM batches WHERE received_at < ?1").bind(cutoff),
+    // At most a week of the oldest rows per run: one unbounded DELETE over a backlog could exceed D1's limits for ever.
+    env.DB.prepare(
+      "DELETE FROM batches WHERE received_at < MIN(?1, (SELECT MIN(received_at) FROM batches) + ?2)",
+    ).bind(cutoff, 7 * DAY),
     env.DB.prepare("DELETE FROM usage WHERE day < ?1").bind(Math.floor(cutoff / DAY)),
   ]);
 }
 
+// Class name only: driver messages may echo bound values.
+const logError = (code: string, error: unknown) => console.error(code, error instanceof Error ? error.name : "unknown");
+
 export default {
-  async fetch(req: Request, env: Env): Promise<Response> {
+  async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     try {
       const url = new URL(req.url);
       const ingest = /^\/v1\/ingest\/([^/]+)$/.exec(url.pathname);
-      if (ingest && req.method === "POST") return await upload(req, env, ingest[1]!);
+      if (ingest && req.method === "POST") return await upload(req, env, ctx, ingest[1]!);
       const batches = /^\/v1\/batches(?:\/([^/]+))?$/.exec(url.pathname);
       if (batches) return await read(req, env, url, batches[1]);
       return empty(404);
     } catch (error) {
-      // Class name only: driver messages may echo bound values.
-      console.error("ingest_error", error instanceof Error ? error.name : "unknown");
+      logError("ingest_error", error);
       return empty(500);
     }
-  },
-  async scheduled(_event: ScheduledController, env: Env): Promise<void> {
-    await purge(env);
   },
 };
