@@ -39,7 +39,7 @@ them. Another app needs its own entry in `workers/ingest/src/index.ts` and in th
 |---|---|
 | Data | Gzip NDJSON log lines chosen by the app, a random install id, a batch id and the app version. The Worker stores the body as sent and does not filter it, so the app must keep secrets and personal data out of its log lines. |
 | Not collected | IP address (never stored or logged by the Worker), cookies, account ids. |
-| Storage | D1 `meowerse-ingest`; deleted by cron after 90 days, or earlier with `DELETE /v1/batches/:id`. |
+| Storage | D1 `meowerse-ingest`; unreadable after 90 days and deleted by the next day's first upload, or earlier with `DELETE /v1/batches/:id`. |
 | Access | Read token held by the owner only. The upload token ships inside the app, so it is treated as public and can only write. |
 | Tests | `workers/ingest/test/index.test.ts`. |
 
