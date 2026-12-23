@@ -224,6 +224,20 @@ describe("read, delete and retention", () => {
     expect(background).toEqual([]);
   });
 
+  it("clears a backlog a week at a time and keeps unexpired rows", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: start });
+    for (const [n, d] of [[1, 0], [2, 10], [3, 20]] as const) {
+      vi.setSystemTime(start + d * day);
+      await send({ batch: uuid(n) });
+    }
+    for (const [n, left] of [[4, [2, 3, 4]], [5, [3, 4, 5]], [6, [4, 5, 6]]] as const) {
+      vi.setSystemTime(start + (LIMITS.retentionDays + 25 + n) * day);
+      await send({ batch: uuid(n) });
+      await Promise.all(background);
+      expect(ids()).toEqual(left.map(uuid));
+    }
+  });
+
   it("does not list or serve expired batches before any purge", async () => {
     vi.useFakeTimers({ toFake: ["Date"], now: start });
     await send({ batch: uuid(1) });

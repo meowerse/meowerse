@@ -174,7 +174,10 @@ async function read(req: Request, env: Env, url: URL, id: string | undefined): P
 export async function purge(env: Env, now = Date.now()): Promise<void> {
   const cutoff = now - LIMITS.retentionDays * DAY;
   await env.DB.batch([
-    env.DB.prepare("DELETE FROM batches WHERE received_at < ?1").bind(cutoff),
+    // At most a week of the oldest rows per run: one unbounded DELETE over a backlog could exceed D1's limits for ever.
+    env.DB.prepare(
+      "DELETE FROM batches WHERE received_at < MIN(?1, (SELECT MIN(received_at) FROM batches) + ?2)",
+    ).bind(cutoff, 7 * DAY),
     env.DB.prepare("DELETE FROM usage WHERE day < ?1").bind(Math.floor(cutoff / DAY)),
   ]);
 }

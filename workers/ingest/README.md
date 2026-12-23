@@ -103,5 +103,6 @@ account-wide Workers quota; the edge rate limit only bounds that per IP. Junk ag
 
 Reads never return a batch older than 90 days. Rows are deleted in the background by the first
 stored upload of a UTC day (no cron: the free plan's slots are all used), so with no uploads expired
-rows stay on disk, unreadable through the API. A failed purge logs `ingest_purge_error` and runs
-again the next day.
+rows stay on disk, unreadable through the API. Each run removes at most a week of the oldest rows,
+so a large backlog clears over several days. A failed purge logs `ingest_purge_error` and is retried
+by a later first upload.
