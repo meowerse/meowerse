@@ -14,7 +14,7 @@
   "scripts": {
     "build": "turbo run build",
     "test": "turbo run test",
-    "test:root": "bun test scripts/gate.test.ts scripts/observability-config.test.ts scripts/deploy-reliability.test.ts scripts/logs-pull.test.ts",
+    "test:root": "bun test scripts/gate.test.ts scripts/observability-config.test.ts scripts/deploy-reliability.test.ts scripts/logs-pull.test.ts scripts/waf-config.test.ts",
     "observability:preflight": "bun scripts/observability-preflight.ts",
     "lint": "turbo run lint",
     "typecheck": "turbo run typecheck",
