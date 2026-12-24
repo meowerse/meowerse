@@ -80,4 +80,4 @@ deploy-meowsenger: (deploy "meowsenger")
 
 # Deploy everything changed via Terraform (infra + apps). `tf apply` UX.
 deploy-all:
-    bash -c 'cd infra/cloudflare && set -a; source ../../.env; set +a; export TF_VAR_cloudflare_account_id="$CLOUDFLARE_ACCOUNT_ID" TF_VAR_cloudflare_zone_id="$CLOUDFLARE_ZONE_ID" TF_VAR_cloudflare_zone_id_dev="$CLOUDFLARE_ZONE_ID_DEV"; terraform apply -var deploy_apps=true'
+    bash -c 'cd infra/cloudflare && set -a; source ../../.env; set +a; export TF_VAR_cloudflare_account_id="$CLOUDFLARE_ACCOUNT_ID" TF_VAR_cloudflare_zone_id="$CLOUDFLARE_ZONE_ID" TF_VAR_cloudflare_zone_id_dev="${CLOUDFLARE_ZONE_ID_DEV:?add it to .env: without it terraform deletes the alxnko.dev rate limit and cache rules}"; terraform apply -var deploy_apps=true'
