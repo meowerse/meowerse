@@ -13,7 +13,7 @@
     "@meowerse/auth-shared": "workspace:*"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^4.20260702.1",
+    "@cloudflare/workers-types": "^5.20261217.1",
     "@meowerse/auth-worker": "workspace:*",
     "@meowerse/meowsenger-worker": "workspace:*",
     "@types/node": "^26.6.6",
