@@ -7,6 +7,19 @@
     "at": "local",
     "sha": "3d1675a"
   },
+  "ingest": {
+    "sha": "6847e550f907a8834df848dac3c1de15c66a7a7d",
+    "sourceCommit": "6847e550f907a8834df848dac3c1de15c66a7a7d",
+    "deployedHead": "66166be5148bb9b708dd8418556585ea2621a4b1",
+    "provider": "cloudflare-worker",
+    "providerId": "f7a06025-494e-4e6e-8155-f4f0f5a75330",
+    "providerIdKind": "env-provided",
+    "providerIdStatus": "captured",
+    "artifactFingerprint": "sha256:6ae35c7226f6a5f0603fdaa69045dfa5a1773ac6308d2585381c7210f1568d14",
+    "actor": "local:alxnko",
+    "run": "local",
+    "at": "2026-12-24T04:37:26.673Z"
+  },
   "meowsenger": {
     "at": "local",
     "sha": "d518703"
