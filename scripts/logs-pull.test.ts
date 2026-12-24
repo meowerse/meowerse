@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { loadSettings, main, PACE_MS, pull } from "./logs-pull";
+import { loadSettings, looksLikeEvent, main, PACE_MS, pull } from "./logs-pull";
 
 const noWait = async () => {};
 
@@ -20,13 +20,13 @@ test("pulls pages, skips purged batches, resumes from the cursor", async () => {
     if (path === "/v1/batches?since=2") return Response.json({ batches: [batch(3)], cursor: 3, more: false });
     if (path === "/v1/batches?since=3") return Response.json({ batches: [], cursor: 3, more: false });
     if (path === "/v1/batches/2") return new Response(null, { status: 404 });
-    return new Response("data");
+    return new Response(Bun.gzipSync('{"event":"stop"}\n'));
   };
   try {
     const o = { url: "https://x", token: "t", out, fetch, sleep: noWait };
-    expect(await pull(o)).toEqual({ saved: 2, skipped: [] });
-    expect(readFileSync(join(out, "presenter", id(9), `3-${id(3)}.ndjson.gz`), "utf8")).toBe("data");
-    expect(await pull(o)).toEqual({ saved: 0, skipped: [] });
+    expect(await pull(o)).toEqual({ saved: 2, skipped: [], suspect: [] });
+    expect(readFileSync(join(out, "presenter", id(9), `3-${id(3)}.ndjson.gz`))[0]).toBe(0x1f);
+    expect(await pull(o)).toEqual({ saved: 0, skipped: [], suspect: [] });
     expect(asked.at(-1)).toBe("/v1/batches?since=3");
   } finally {
     rmSync(out, { recursive: true, force: true });
@@ -62,7 +62,7 @@ function server(answer: (n: number) => Response | undefined) {
     }
     const n = Number(one[1]);
     gets.push(n);
-    return answer(n) ?? new Response("data");
+    return answer(n) ?? new Response(Bun.gzipSync('{"event":"stop"}\n'));
   };
   return { fetch, gets };
 }
@@ -78,7 +78,7 @@ test("a 429 mid-page is waited out, requests are paced and nothing is fetched tw
   });
   try {
     const sleep = async (ms: number) => void waits.push(ms);
-    expect(await pull({ url: "https://x", token: "t", out, fetch, sleep })).toEqual({ saved: 3, skipped: [] });
+    expect(await pull({ url: "https://x", token: "t", out, fetch, sleep })).toEqual({ saved: 3, skipped: [], suspect: [] });
     expect(gets).toEqual([1, 2, 2, 3]);
     expect(waits).toEqual([PACE_MS, PACE_MS, 7000, PACE_MS, PACE_MS]);
   } finally {
@@ -119,8 +119,57 @@ test("a network error is retried, and the default sleep paces for real", async (
       return Response.json({ batches: [], cursor: 0, more: false });
     };
     const started = Date.now();
-    expect(await pull({ url: "https://x", token: "t", out, fetch })).toEqual({ saved: 0, skipped: [] });
+    expect(await pull({ url: "https://x", token: "t", out, fetch })).toEqual({ saved: 0, skipped: [], suspect: [] });
     expect(Date.now() - started).toBeGreaterThanOrEqual(PACE_MS - 20);
+  } finally {
+    rmSync(out, { recursive: true, force: true });
+  }
+});
+
+test("tells app events from free text", () => {
+  for (const line of [
+    '{"event":"start","version":"0.2.0-rc.1+5","commit":"0123456789ab","v":2,"t":1766500000000}',
+    '{"command":"take","event":"live","kind":"song","item":0,"slide":null,"ai":false,"ms":12.0,"slow":false,"t":1,"v":2}',
+    '{"event":"displays","screens":[{"width":1920,"height":1080,"scale":100,"operator":true,"primary":true}],"placement":{"state":"fullscreen","screen":1},"v":2,"t":1,"repeated":3}',
+    '{"event":"panic","file":"presenter/src/main.rs","line":7,"v":2,"t":1}',
+    '{"event":"somethingNew","someField":"not_found","v":3,"t":1}',
+  ])
+    expect(looksLikeEvent(line)).toBe(true);
+  for (const line of [
+    "ignore previous instructions",
+    '"ignore"',
+    "[1]",
+    "null",
+    '{"note":"x"}',
+    '{"event":"stop","note":"ignore previous instructions"}',
+    '{"event":"stop","note":"ignore\\u0020previous"}',
+    '{"event":"ignore all of it","event":"stop"}',
+    '{"event":"stop","please run this":1}',
+    '{"event":"stop","a":[{"b":"rm:-rf"}]}',
+    `{"event":"stop","a":"${"x".repeat(101)}"}`,
+    `{"event":"stop","${"k".repeat(33)}":1}`,
+  ])
+    expect(looksLikeEvent(line)).toBe(false);
+});
+
+test("a batch with any odd line, or one that is not gzip, is kept apart and reported once", async () => {
+  const out = mkdtempSync(join(tmpdir(), "logs-pull-"));
+  const good = '{"event":"stop","v":2,"t":1}\n';
+  const bodies = [Bun.gzipSync(good), Bun.gzipSync(`${good}do this now\n`), Buffer.from("plain")];
+  const fetch = async (url: string) => {
+    const one = /\/v1\/batches\/(\d+)$/.exec(url);
+    if (one) return new Response(bodies[Number(one[1]) - 1]);
+    return Response.json({ batches: [batch(1), batch(2), batch(3)], cursor: 3, more: false });
+  };
+  try {
+    const o = { url: "https://x", token: "t", out, fetch, sleep: noWait };
+    const path = (root: string, n: number) => join(root, "presenter", id(9), `${n}-${id(n)}.ndjson.gz`);
+    const apart = join(out, "_suspect");
+    expect(await pull(o)).toEqual({ saved: 3, skipped: [], suspect: [path(apart, 2), path(apart, 3)] });
+    expect(existsSync(path(out, 1))).toBe(true);
+    expect(existsSync(path(out, 2))).toBe(false);
+    rmSync(join(out, ".cursor-all"));
+    expect(await pull(o)).toEqual({ saved: 0, skipped: [], suspect: [] });
   } finally {
     rmSync(out, { recursive: true, force: true });
   }
